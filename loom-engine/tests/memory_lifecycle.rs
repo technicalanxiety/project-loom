@@ -1346,3 +1346,366 @@ mod conflict_merge {
         assert_eq!(resolved, Some(false));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Salience, archival, and fact recency (ADR-013)
+// ---------------------------------------------------------------------------
+
+mod lifecycle_state {
+    use super::*;
+    use loom_engine::db::entities::update_entity_state;
+    use loom_engine::db::facts::update_fact_state;
+    use loom_engine::pipeline::offline::state::{
+        decay_salience, record_selection, reinforce_facts,
+    };
+    use loom_engine::pipeline::online::rank::score_recency;
+    use loom_engine::pipeline::online::retrieve::{
+        execute_fact_lookup, execute_graph_neighborhood, CandidatePayload,
+    };
+    use loom_engine::worker::scheduler::run_tier_management;
+    use pgvector::Vector;
+
+    fn axis(i: usize) -> Vector {
+        let mut v = vec![0.0f32; 768];
+        v[i] = 1.0;
+        Vector::from(v)
+    }
+
+    /// A fact with serving state and an embedding along `axis(7)`.
+    async fn embedded_fact(pool: &PgPool, ns: &str, subject: Uuid, object: Uuid) -> Uuid {
+        let f = fact(pool, ns, subject, "uses", object).await;
+        update_fact_state(pool, f.id, Some(&axis(7)), 0.5, "warm", 0, None, false)
+            .await
+            .expect("fact state");
+        f.id
+    }
+
+    async fn fact_state(pool: &PgPool, id: Uuid) -> (f64, i32, Option<String>, bool) {
+        sqlx::query_as(
+            "SELECT salience_score, access_count, tier, last_accessed IS NOT NULL
+             FROM loom_fact_state WHERE fact_id = $1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("fact state row")
+    }
+
+    async fn tier(pool: &PgPool, id: Uuid) -> String {
+        fact_state(pool, id).await.2.expect("tier set")
+    }
+
+    async fn set_config(pool: &PgPool, ns: &str, decay: f64, ttl_days: i32) {
+        sqlx::query(
+            "INSERT INTO loom_namespace_config (namespace, salience_daily_decay, archival_ttl_days)
+             VALUES ($1, $2, $3)",
+        )
+        .bind(ns)
+        .bind(decay)
+        .bind(ttl_days)
+        .execute(pool)
+        .await
+        .expect("namespace config");
+    }
+
+    async fn backdate_access(pool: &PgPool, id: Uuid, days: i32) {
+        sqlx::query(
+            "UPDATE loom_fact_state SET last_accessed = now() - make_interval(days => $2)
+             WHERE fact_id = $1",
+        )
+        .bind(id)
+        .bind(days)
+        .execute(pool)
+        .await
+        .expect("backdate access");
+    }
+
+    async fn fact_lookup_ids(pool: &PgPool, ns: &str) -> Vec<Uuid> {
+        execute_fact_lookup(pool, &axis(7), ns, &[])
+            .await
+            .expect("fact lookup")
+            .into_iter()
+            .map(|c| c.id)
+            .collect()
+    }
+
+    // -- Salience moves ------------------------------------------------------
+
+    #[tokio::test]
+    async fn selection_bumps_salience_and_access() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let a = entity(&pool, &ns, "A").await;
+        let b = entity(&pool, &ns, "B").await;
+        let f = embedded_fact(&pool, &ns, a, b).await;
+        update_entity_state(&pool, a, None, 0.5, "warm", 0, None)
+            .await
+            .expect("entity state");
+
+        // An id that is neither a fact nor an entity (e.g. an episode) is ignored.
+        record_selection(&pool, &[f, a, Uuid::new_v4()])
+            .await
+            .expect("record selection");
+        record_selection(&pool, &[f]).await.expect("record again");
+
+        let (salience, access, _, accessed) = fact_state(&pool, f).await;
+        // 0.5 → 0.55 → 0.595
+        assert!((salience - 0.595).abs() < 1e-9, "fact salience {salience}");
+        assert_eq!(access, 2);
+        assert!(accessed);
+
+        let (e_salience, e_access): (f64, i32) = sqlx::query_as(
+            "SELECT salience_score, access_count FROM loom_entity_state WHERE entity_id = $1",
+        )
+        .bind(a)
+        .fetch_one(&pool)
+        .await
+        .expect("entity state row");
+        assert!(
+            (e_salience - 0.55).abs() < 1e-9,
+            "entity salience {e_salience}"
+        );
+        assert_eq!(e_access, 1);
+    }
+
+    #[tokio::test]
+    async fn salience_decays_by_elapsed_days_and_is_idempotent() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        set_config(&pool, &ns, 0.9, 90).await;
+        let a = entity(&pool, &ns, "A").await;
+        let b = entity(&pool, &ns, "B").await;
+        let f = embedded_fact(&pool, &ns, a, b).await;
+        let pinned = embedded_fact(&pool, &ns, b, a).await;
+
+        sqlx::query(
+            "UPDATE loom_fact_state
+             SET salience_score = 0.8, salience_decayed_at = now() - INTERVAL '10 days',
+                 pinned = (fact_id = $2)
+             WHERE fact_id = ANY($1)",
+        )
+        .bind(vec![f, pinned])
+        .bind(pinned)
+        .execute(&pool)
+        .await
+        .expect("seed salience");
+
+        decay_salience(&pool).await.expect("decay");
+        let expected = 0.8 * 0.9f64.powi(10);
+        let after_one = fact_state(&pool, f).await.0;
+        assert!(
+            (after_one - expected).abs() < 1e-4,
+            "{after_one} vs {expected}"
+        );
+        assert!((fact_state(&pool, pinned).await.0 - 0.8).abs() < 1e-12);
+
+        // A second run the same day does not decay again.
+        decay_salience(&pool).await.expect("decay again");
+        assert_eq!(fact_state(&pool, f).await.0, after_one);
+    }
+
+    #[tokio::test]
+    async fn never_decayed_row_only_gets_stamped() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let a = entity(&pool, &ns, "A").await;
+        let b = entity(&pool, &ns, "B").await;
+        let f = embedded_fact(&pool, &ns, a, b).await;
+
+        decay_salience(&pool).await.expect("decay");
+        let (salience, stamped): (f64, bool) = sqlx::query_as(
+            "SELECT salience_score, salience_decayed_at IS NOT NULL
+             FROM loom_fact_state WHERE fact_id = $1",
+        )
+        .bind(f)
+        .fetch_one(&pool)
+        .await
+        .expect("row");
+        assert!((salience - 0.5).abs() < 1e-12);
+        assert!(stamped);
+    }
+
+    // -- Archival ------------------------------------------------------------
+
+    #[tokio::test]
+    async fn tier_management_archives_unused_facts_out_of_fact_lookup() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let a = entity(&pool, &ns, "A").await;
+        let b = entity(&pool, &ns, "B").await;
+        let c = entity(&pool, &ns, "C").await;
+        let stale = embedded_fact(&pool, &ns, a, b).await;
+        let used = embedded_fact(&pool, &ns, a, c).await;
+        let never_selected = embedded_fact(&pool, &ns, b, c).await;
+        // Checked before backdating: tests run in parallel and any of them may
+        // run tier management.
+        assert_eq!(fact_lookup_ids(&pool, &ns).await.len(), 3);
+        backdate_access(&pool, stale, 91).await;
+        backdate_access(&pool, used, 89).await;
+        // Never selected: aged from creation.
+        sqlx::query("UPDATE loom_facts SET created_at = now() - INTERVAL '100 days' WHERE id = $1")
+            .bind(never_selected)
+            .execute(&pool)
+            .await
+            .expect("backdate creation");
+
+        run_tier_management(&pool).await.expect("tier management");
+
+        assert_eq!(tier(&pool, stale).await, "archived");
+        assert_eq!(tier(&pool, never_selected).await, "archived");
+        assert_eq!(tier(&pool, used).await, "warm");
+
+        // Archived is not deleted: the fact row is untouched.
+        assert_current(&reload(&pool, stale).await);
+
+        let after = fact_lookup_ids(&pool, &ns).await;
+        assert_eq!(after, vec![used]);
+    }
+
+    #[tokio::test]
+    async fn archival_respects_pins_supersession_and_namespace_ttl() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let a = entity(&pool, &ns, "A").await;
+        let b = entity(&pool, &ns, "B").await;
+        let c = entity(&pool, &ns, "C").await;
+        let pinned = embedded_fact(&pool, &ns, a, b).await;
+        let old = embedded_fact(&pool, &ns, a, c).await;
+        let new = embedded_fact(&pool, &ns, b, c).await;
+        sqlx::query("UPDATE loom_fact_state SET pinned = true WHERE fact_id = $1")
+            .bind(pinned)
+            .execute(&pool)
+            .await
+            .expect("pin");
+        supersede_fact(&pool, old, new).await.expect("supersede");
+        for id in [pinned, old, new] {
+            backdate_access(&pool, id, 120).await;
+        }
+
+        // A longer namespace TTL keeps a 120-day-old fact warm.
+        let long_ns = unique_ns();
+        set_config(&pool, &long_ns, 0.95, 365).await;
+        let la = entity(&pool, &long_ns, "A").await;
+        let lb = entity(&pool, &long_ns, "B").await;
+        let long_lived = embedded_fact(&pool, &long_ns, la, lb).await;
+        backdate_access(&pool, long_lived, 120).await;
+
+        run_tier_management(&pool).await.expect("tier management");
+
+        assert_eq!(tier(&pool, pinned).await, "warm");
+        assert_eq!(
+            tier(&pool, old).await,
+            "warm",
+            "superseded facts are left alone"
+        );
+        assert_eq!(tier(&pool, new).await, "archived");
+        assert_eq!(tier(&pool, long_lived).await, "warm");
+    }
+
+    #[tokio::test]
+    async fn archived_fact_is_reachable_by_graph_and_revived_by_selection() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let a = entity(&pool, &ns, "Archivist").await;
+        let b = entity(&pool, &ns, "B").await;
+        let f = embedded_fact(&pool, &ns, a, b).await;
+        backdate_access(&pool, f, 91).await;
+        run_tier_management(&pool).await.expect("tier management");
+        assert_eq!(tier(&pool, f).await, "archived");
+
+        // Naming the entity still reaches the fact.
+        let graph = execute_graph_neighborhood(&pool, &ns, &["archivist".to_string()])
+            .await
+            .expect("graph");
+        assert!(
+            graph.iter().any(|c| c.id == f),
+            "graph should reach archived fact"
+        );
+
+        record_selection(&pool, &[f]).await.expect("select");
+        let (_, access, t, _) = fact_state(&pool, f).await;
+        assert_eq!(t.as_deref(), Some("warm"));
+        assert_eq!(access, 1);
+        assert_eq!(fact_lookup_ids(&pool, &ns).await, vec![f]);
+
+        // And it is not re-archived on the next run.
+        run_tier_management(&pool).await.expect("tier management");
+        assert_eq!(tier(&pool, f).await, "warm");
+    }
+
+    #[tokio::test]
+    async fn restatement_revives_archived_fact_without_counting_as_access() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let a = entity(&pool, &ns, "A").await;
+        let b = entity(&pool, &ns, "B").await;
+        let f = embedded_fact(&pool, &ns, a, b).await;
+        backdate_access(&pool, f, 91).await;
+        run_tier_management(&pool).await.expect("tier management");
+        assert_eq!(tier(&pool, f).await, "archived");
+
+        // A new episode states the same triple: it merges into the same row.
+        let again = insert_fact(
+            &pool,
+            &NewFact {
+                subject_id: a,
+                predicate: "uses".to_string(),
+                object_id: b,
+                namespace: ns.clone(),
+                source_episodes: vec![Uuid::new_v4()],
+                evidence_status: "extracted".to_string(),
+                evidence_strength: Some("explicit".to_string()),
+                properties: None,
+            },
+        )
+        .await
+        .expect("restate");
+        assert!(!again.created);
+        assert_eq!(again.fact.id, f);
+
+        reinforce_facts(&pool, &[f]).await.expect("reinforce");
+        let (salience, access, t, _) = fact_state(&pool, f).await;
+        assert_eq!(t.as_deref(), Some("warm"));
+        assert_eq!(access, 0);
+        assert!((salience - 0.5).abs() < 1e-12);
+        run_tier_management(&pool).await.expect("tier management");
+        assert_eq!(tier(&pool, f).await, "warm");
+    }
+
+    // -- Fact recency --------------------------------------------------------
+
+    #[tokio::test]
+    async fn fact_recency_comes_from_valid_from_or_last_access() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let a = entity(&pool, &ns, "A").await;
+        let b = entity(&pool, &ns, "B").await;
+        let c = entity(&pool, &ns, "C").await;
+        let fresh = embedded_fact(&pool, &ns, a, b).await;
+        let old = embedded_fact(&pool, &ns, a, c).await;
+        let old_but_used = embedded_fact(&pool, &ns, b, c).await;
+        sqlx::query(
+            "UPDATE loom_facts SET valid_from = now() - INTERVAL '60 days' WHERE id = ANY($1)",
+        )
+        .bind(vec![old, old_but_used])
+        .execute(&pool)
+        .await
+        .expect("backdate valid_from");
+        backdate_access(&pool, old_but_used, 1).await;
+
+        let candidates = execute_fact_lookup(&pool, &axis(7), &ns, &[])
+            .await
+            .expect("fact lookup");
+        let recency = |id: Uuid| {
+            let c = candidates.iter().find(|c| c.id == id).expect("candidate");
+            assert!(matches!(c.payload, CandidatePayload::Fact(_)));
+            score_recency(c)
+        };
+
+        let (r_fresh, r_old, r_used) = (recency(fresh), recency(old), recency(old_but_used));
+        assert!(r_fresh > 0.99, "fresh {r_fresh}");
+        // Two 30-day half-lives.
+        assert!((r_old - 0.25).abs() < 0.01, "old {r_old}");
+        assert!(r_used > 0.97, "used {r_used}");
+    }
+}

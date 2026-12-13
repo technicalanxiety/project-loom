@@ -226,15 +226,15 @@ pub async fn initialize_fact_serving_state(
 /// Default salience score for newly created items.
 pub const DEFAULT_SALIENCE: f64 = 0.5;
 
-/// Decay factor applied to existing salience on each access.
+/// Share of the current salience kept on each selection.
 ///
-/// On each access the salience is updated as:
+/// On each selection the salience is updated as:
 /// ```text
-/// new_salience = old_salience * SALIENCE_DECAY + SALIENCE_ACCESS_BOOST
+/// new_salience = old_salience * SALIENCE_ACCESS_RETENTION + SALIENCE_ACCESS_BOOST
 /// ```
-/// This ensures salience grows with access but decays over time when not
-/// accessed.
-const SALIENCE_DECAY: f64 = 0.9;
+/// so repeated selection converges on 1.0. Time decay is separate; see
+/// [`decay_salience`].
+const SALIENCE_ACCESS_RETENTION: f64 = 0.9;
 
 /// Boost added to salience on each access.
 const SALIENCE_ACCESS_BOOST: f64 = 0.1;
@@ -252,47 +252,163 @@ const SALIENCE_ACCESS_BOOST: f64 = 0.1;
 ///
 /// The new salience score after the access.
 pub fn compute_salience_on_access(current_salience: f64) -> f64 {
-    let new_salience = current_salience * SALIENCE_DECAY + SALIENCE_ACCESS_BOOST;
+    let new_salience = current_salience * SALIENCE_ACCESS_RETENTION + SALIENCE_ACCESS_BOOST;
     new_salience.clamp(0.0, 1.0)
 }
 
-/// Record an access event for a fact, updating salience, access count, and
-/// last_accessed timestamp in the serving state table.
+/// Record that items were selected into a compiled context package.
+///
+/// For every id that is a fact or entity: bumps salience
+/// ([`compute_salience_on_access`]), increments `access_count`, and stamps
+/// `last_accessed`. An archived fact that gets selected (it can still be
+/// reached by graph traversal) returns to the warm tier. Ids of other
+/// memory types match no row and are ignored.
 ///
 /// # Errors
 ///
-/// Returns [`StateError::Fact`] if the database update fails.
-pub async fn record_fact_access(
-    pool: &PgPool,
-    fact_id: Uuid,
-    current_salience: f64,
-    current_access_count: i32,
-) -> Result<(), StateError> {
-    let new_salience = compute_salience_on_access(current_salience);
-    let new_access_count = current_access_count + 1;
-    let now = chrono::Utc::now();
-
-    facts_db::update_fact_state(
-        pool,
-        fact_id,
-        None, // don't change embedding
-        new_salience,
-        "warm", // tier unchanged by access alone
-        new_access_count,
-        Some(now),
-        false, // pinned unchanged
+/// Returns [`StateError::Sqlx`] if either update fails.
+pub async fn record_selection(pool: &PgPool, ids: &[Uuid]) -> Result<(), StateError> {
+    sqlx::query(
+        r#"
+        UPDATE loom_fact_state
+        SET salience_score = LEAST(1.0, COALESCE(salience_score, $2) * $3 + $4),
+            access_count = COALESCE(access_count, 0) + 1,
+            last_accessed = now(),
+            tier = CASE WHEN tier = 'archived' THEN 'warm' ELSE tier END,
+            updated_at = now()
+        WHERE fact_id = ANY($1)
+        "#,
     )
+    .bind(ids)
+    .bind(DEFAULT_SALIENCE)
+    .bind(SALIENCE_ACCESS_RETENTION)
+    .bind(SALIENCE_ACCESS_BOOST)
+    .execute(pool)
     .await?;
 
-    tracing::debug!(
-        fact_id = %fact_id,
-        old_salience = current_salience,
-        new_salience,
-        access_count = new_access_count,
-        "fact salience updated on access"
-    );
+    sqlx::query(
+        r#"
+        UPDATE loom_entity_state
+        SET salience_score = LEAST(1.0, COALESCE(salience_score, $2) * $3 + $4),
+            access_count = COALESCE(access_count, 0) + 1,
+            last_accessed = now(),
+            updated_at = now()
+        WHERE entity_id = ANY($1)
+        "#,
+    )
+    .bind(ids)
+    .bind(DEFAULT_SALIENCE)
+    .bind(SALIENCE_ACCESS_RETENTION)
+    .bind(SALIENCE_ACCESS_BOOST)
+    .execute(pool)
+    .await?;
 
     Ok(())
+}
+
+/// Mark existing facts as restated by a new episode.
+///
+/// A restatement is fresh evidence, so it restarts the archival clock
+/// (`last_accessed`) and brings an archived fact back to warm. It does not
+/// count as a selection: salience and `access_count` are untouched.
+///
+/// # Errors
+///
+/// Returns [`StateError::Sqlx`] if the update fails.
+pub async fn reinforce_facts(pool: &PgPool, fact_ids: &[Uuid]) -> Result<(), StateError> {
+    if fact_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        r#"
+        UPDATE loom_fact_state
+        SET last_accessed = now(),
+            tier = CASE WHEN tier = 'archived' THEN 'warm' ELSE tier END,
+            updated_at = now()
+        WHERE fact_id = ANY($1)
+        "#,
+    )
+    .bind(fact_ids)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Default per-day salience retention when a namespace has no config row.
+pub const DEFAULT_SALIENCE_DAILY_DECAY: f64 = 0.95;
+
+/// Decay salience of every live, unpinned entity and fact by the time
+/// elapsed since its last decay.
+///
+/// `salience *= salience_daily_decay ^ days_since(salience_decayed_at)`,
+/// with the factor read from `loom_namespace_config` (default
+/// [`DEFAULT_SALIENCE_DAILY_DECAY`]). Because the exponent is elapsed time,
+/// running this twice in a day, or missing a day, gives the same result as
+/// one run per day. Rows decayed within the last hour are skipped, so
+/// back-to-back runs do not nudge them. A row never decayed before only
+/// gets its stamp set.
+/// Pinned rows keep their salience but have the stamp advanced, so
+/// unpinning does not apply the whole pinned period at once.
+///
+/// Returns the number of rows whose stamp was advanced.
+///
+/// # Errors
+///
+/// Returns [`StateError::Sqlx`] if either update fails.
+pub async fn decay_salience(pool: &PgPool) -> Result<u64, StateError> {
+    let facts = sqlx::query(
+        r#"
+        UPDATE loom_fact_state fs
+        SET salience_score = CASE
+                WHEN fs.pinned THEN fs.salience_score
+                ELSE COALESCE(fs.salience_score, $1) * POWER(
+                    COALESCE(c.salience_daily_decay, $2),
+                    EXTRACT(EPOCH FROM now() - COALESCE(fs.salience_decayed_at, now()))::float8
+                        / 86400.0
+                )
+            END,
+            salience_decayed_at = now()
+        FROM loom_facts f
+        LEFT JOIN loom_namespace_config c ON c.namespace = f.namespace
+        WHERE f.id = fs.fact_id
+          AND f.deleted_at IS NULL
+          AND (fs.salience_decayed_at IS NULL
+               OR fs.salience_decayed_at < now() - INTERVAL '1 hour')
+        "#,
+    )
+    .bind(DEFAULT_SALIENCE)
+    .bind(DEFAULT_SALIENCE_DAILY_DECAY)
+    .execute(pool)
+    .await?
+    .rows_affected();
+
+    let entities = sqlx::query(
+        r#"
+        UPDATE loom_entity_state es
+        SET salience_score = CASE
+                WHEN es.pinned THEN es.salience_score
+                ELSE COALESCE(es.salience_score, $1) * POWER(
+                    COALESCE(c.salience_daily_decay, $2),
+                    EXTRACT(EPOCH FROM now() - COALESCE(es.salience_decayed_at, now()))::float8
+                        / 86400.0
+                )
+            END,
+            salience_decayed_at = now()
+        FROM loom_entities e
+        LEFT JOIN loom_namespace_config c ON c.namespace = e.namespace
+        WHERE e.id = es.entity_id
+          AND e.deleted_at IS NULL
+          AND (es.salience_decayed_at IS NULL
+               OR es.salience_decayed_at < now() - INTERVAL '1 hour')
+        "#,
+    )
+    .bind(DEFAULT_SALIENCE)
+    .bind(DEFAULT_SALIENCE_DAILY_DECAY)
+    .execute(pool)
+    .await?
+    .rows_affected();
+
+    Ok(facts + entities)
 }
 
 // ---------------------------------------------------------------------------
@@ -801,56 +917,36 @@ pub async fn compute_namespace_hot_tier_tokens(
 // Tier management — warm tier archival
 // ---------------------------------------------------------------------------
 
-/// Archive superseded facts immediately.
+/// Move current, unpinned warm facts to the `archived` tier once they have
+/// gone `archival_ttl_days` (namespace config, default
+/// [`ARCHIVAL_STALE_DAYS`]) without being selected or restated. A fact
+/// never selected is aged from its creation.
 ///
-/// Sets `tier = 'warm'` on any fact state where the fact has been
-/// superseded (`superseded_by IS NOT NULL`). Archived facts remain
-/// searchable but are excluded from automatic retrieval.
+/// Archived facts are kept, and still reachable through graph traversal
+/// from a named entity, but similarity fact lookup skips them. Selection
+/// ([`record_selection`]) or restatement ([`reinforce_facts`]) brings one
+/// back to warm. Superseded and soft-deleted facts are left alone: they are
+/// already out of retrieval.
 ///
 /// Returns the number of facts archived.
-pub async fn archive_superseded_facts(pool: &PgPool) -> Result<usize, StateError> {
-    // Superseded facts should be in warm tier (not hot), which effectively
-    // archives them from auto-retrieval since the online pipeline filters
-    // by valid_until IS NULL for current facts.
+///
+/// # Errors
+///
+/// Returns [`StateError::Sqlx`] if the update fails.
+pub async fn archive_stale_facts(pool: &PgPool) -> Result<u64, StateError> {
     let archived = sqlx::query(
         r#"
-        UPDATE loom_fact_state
-        SET tier = 'warm', updated_at = now()
-        WHERE tier = 'hot'
-          AND fact_id IN (
-              SELECT id FROM loom_facts
-              WHERE superseded_by IS NOT NULL
-          )
-        "#,
-    )
-    .execute(pool)
-    .await?
-    .rows_affected();
-
-    if archived > 0 {
-        tracing::info!(count = archived, "superseded facts archived");
-    }
-    Ok(archived as usize)
-}
-
-/// Archive facts not accessed in 90 days.
-///
-/// Moves stale warm-tier facts to an effectively archived state by
-/// ensuring they remain in warm tier with stale access timestamps.
-/// The online pipeline's recency weighting naturally deprioritizes
-/// these items, and they are excluded from automatic retrieval.
-///
-/// Returns the number of facts identified as archival candidates.
-pub async fn archive_stale_facts(pool: &PgPool) -> Result<usize, StateError> {
-    // Facts not accessed in 90 days are already in warm tier. We ensure
-    // any that somehow got promoted to hot are demoted back.
-    let archived = sqlx::query(
-        r#"
-        UPDATE loom_fact_state
-        SET tier = 'warm', updated_at = now()
-        WHERE tier = 'hot'
-          AND pinned = false
-          AND (last_accessed IS NULL OR last_accessed < now() - make_interval(days => $1))
+        UPDATE loom_fact_state fs
+        SET tier = 'archived', updated_at = now()
+        FROM loom_facts f
+        LEFT JOIN loom_namespace_config c ON c.namespace = f.namespace
+        WHERE f.id = fs.fact_id
+          AND fs.tier = 'warm'
+          AND fs.pinned = false
+          AND f.valid_until IS NULL
+          AND f.deleted_at IS NULL
+          AND COALESCE(fs.last_accessed, f.created_at)
+              < now() - make_interval(days => COALESCE(c.archival_ttl_days, $1))
         "#,
     )
     .bind(ARCHIVAL_STALE_DAYS as i32)
@@ -858,37 +954,7 @@ pub async fn archive_stale_facts(pool: &PgPool) -> Result<usize, StateError> {
     .await?
     .rows_affected();
 
-    if archived > 0 {
-        tracing::info!(
-            count = archived,
-            days = ARCHIVAL_STALE_DAYS,
-            "stale facts archived"
-        );
-    }
-    Ok(archived as usize)
-}
-
-/// Check whether a fact should be considered archived.
-///
-/// A fact is archived if:
-/// - It has been superseded (`superseded_by` is `Some`), or
-/// - It has not been accessed in 90 days.
-///
-/// Archived facts remain searchable but are excluded from automatic
-/// retrieval in the online pipeline.
-pub fn is_fact_archived(superseded_by: Option<Uuid>, last_accessed: Option<DateTime<Utc>>) -> bool {
-    // Superseded facts are always archived.
-    if superseded_by.is_some() {
-        return true;
-    }
-    // Facts not accessed in 90 days are archived.
-    match last_accessed {
-        Some(accessed) => {
-            let days_since = (Utc::now() - accessed).num_days();
-            days_since >= ARCHIVAL_STALE_DAYS
-        }
-        None => true, // Never accessed = archived.
-    }
+    Ok(archived)
 }
 
 // ---------------------------------------------------------------------------
@@ -1206,45 +1272,6 @@ mod tests {
         let recent = chrono::Utc::now() - chrono::Duration::days(10);
         let days_since = (chrono::Utc::now() - recent).num_days();
         assert!(days_since <= DEMOTION_STALE_DAYS);
-    }
-
-    // -- Tier management: archival logic ------------------------------------
-
-    #[test]
-    fn superseded_fact_is_archived() {
-        assert!(is_fact_archived(
-            Some(uuid::Uuid::new_v4()),
-            Some(chrono::Utc::now())
-        ));
-    }
-
-    #[test]
-    fn fact_not_accessed_in_90_days_is_archived() {
-        let old = chrono::Utc::now() - chrono::Duration::days(91);
-        assert!(is_fact_archived(None, Some(old)));
-    }
-
-    #[test]
-    fn fact_never_accessed_is_archived() {
-        assert!(is_fact_archived(None, None));
-    }
-
-    #[test]
-    fn recently_accessed_fact_is_not_archived() {
-        let recent = chrono::Utc::now() - chrono::Duration::days(30);
-        assert!(!is_fact_archived(None, Some(recent)));
-    }
-
-    #[test]
-    fn fact_at_90_day_boundary_is_archived() {
-        let boundary = chrono::Utc::now() - chrono::Duration::days(90);
-        assert!(is_fact_archived(None, Some(boundary)));
-    }
-
-    #[test]
-    fn superseded_fact_archived_regardless_of_access() {
-        let recent = chrono::Utc::now();
-        assert!(is_fact_archived(Some(uuid::Uuid::new_v4()), Some(recent)));
     }
 
     // -- Tier management: budget enforcement --------------------------------

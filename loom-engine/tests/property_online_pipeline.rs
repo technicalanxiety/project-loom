@@ -612,6 +612,9 @@ mod hard_exclusion_by_weight {
                     evidence_status: "extracted".to_string(),
                     source_episodes: vec![Uuid::new_v4()],
                     namespace: "default".to_string(),
+                    valid_from: chrono::Utc::now(),
+                    last_accessed: None,
+                    salience: 0.5,
                 }),
             ),
             MemoryType::Procedural => (
@@ -809,6 +812,9 @@ mod four_dimension_weighted_ranking {
                 evidence_status: "extracted".to_string(),
                 source_episodes: vec![Uuid::new_v4()],
                 namespace: "default".to_string(),
+                valid_from: chrono::Utc::now(),
+                last_accessed: None,
+                salience: 0.5,
             }),
             provenance_mode: None,
         };
@@ -1009,8 +1015,8 @@ mod four_dimension_weighted_ranking {
 mod hot_tier_constraints {
     use super::*;
     use loom_engine::pipeline::offline::state::{
-        estimate_hot_tier_tokens, is_fact_archived, procedure_eligible_for_hot_tier,
-        qualifies_for_promotion, PROCEDURE_MIN_CONFIDENCE, PROCEDURE_MIN_EPISODES,
+        estimate_hot_tier_tokens, procedure_eligible_for_hot_tier, qualifies_for_promotion,
+        PROCEDURE_MIN_CONFIDENCE, PROCEDURE_MIN_EPISODES,
     };
 
     /// Strategy for generating a hot tier budget in [100, 2000].
@@ -1279,45 +1285,6 @@ mod hot_tier_constraints {
             );
         }
     }
-
-    proptest! {
-        #![proptest_config(ProptestConfig { cases: 20, .. ProptestConfig::default() })]
-
-        /// Test that archived fact detection is correct.
-        #[test]
-        fn archived_fact_detection(
-            has_superseded in proptest::bool::ANY,
-            days_since_access in 0i64..=120i64,
-        ) {
-            let superseded_by = if has_superseded {
-                Some(Uuid::new_v4())
-            } else {
-                None
-            };
-            let last_accessed = Some(chrono::Utc::now() - chrono::Duration::days(days_since_access));
-
-            let archived = is_fact_archived(superseded_by, last_accessed);
-
-            if has_superseded {
-                prop_assert!(
-                    archived,
-                    "Superseded fact should always be archived"
-                );
-            } else if days_since_access >= 90 {
-                prop_assert!(
-                    archived,
-                    "Fact not accessed in {} days should be archived",
-                    days_since_access
-                );
-            } else {
-                prop_assert!(
-                    !archived,
-                    "Fact accessed {} days ago should not be archived",
-                    days_since_access
-                );
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1364,6 +1331,9 @@ mod candidate_deduplication {
                 evidence_status: "extracted".to_string(),
                 source_episodes: vec![Uuid::new_v4()],
                 namespace: "default".to_string(),
+                valid_from: chrono::Utc::now(),
+                last_accessed: None,
+                salience: 0.5,
             }),
             provenance_mode: None,
         };
@@ -1737,6 +1707,9 @@ mod output_format_correctness {
                 evidence_status: "extracted".to_string(),
                 source_episodes: vec![Uuid::new_v4()],
                 namespace: "default".to_string(),
+                valid_from: chrono::Utc::now(),
+                last_accessed: None,
+                salience: 0.5,
             }),
             provenance_mode: None,
         };

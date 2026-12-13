@@ -6,7 +6,7 @@
 //! | Dimension     | Weight | Basis                                                |
 //! |---------------|--------|------------------------------------------------------|
 //! | **Relevance** | 0.40   | Weight-modified similarity score from retrieval       |
-//! | **Recency**   | 0.25   | Time-based decay from `occurred_at` / `valid_from`   |
+//! | **Recency**   | 0.25   | Time-based decay from `occurred_at`; for facts, the later of `valid_from` and `last_accessed` |
 //! | **Stability** | 0.20   | Non-superseded status, evidence authority, salience   |
 //! | **Provenance**| 0.15   | Source episode count, evidence status authority       |
 //!
@@ -118,7 +118,8 @@ pub fn score_relevance(weighted: &WeightedCandidate) -> f64 {
 ///
 /// Uses exponential decay based on the candidate's timestamp:
 /// - Episodes: `occurred_at`
-/// - Facts: `valid_from` (approximated by creation time)
+/// - Facts: the later of `valid_from` and `last_accessed` (last selection or
+///   restatement), so a fact in use stays fresh (ADR-013)
 /// - Graph: hop-based (closer hops are more "recent" in traversal terms)
 /// - Procedures: `last_observed` (approximated)
 ///
@@ -132,10 +133,12 @@ pub fn score_recency(candidate: &RetrievalCandidate) -> f64 {
             let age_days = (now - ep.occurred_at).num_hours().max(0) as f64 / 24.0;
             compute_recency_decay(age_days)
         }
-        CandidatePayload::Fact(_) => {
-            // Facts don't carry a timestamp in the candidate payload.
-            // Use a moderate default recency (assume relatively recent).
-            0.6
+        CandidatePayload::Fact(f) => {
+            let touched = f
+                .last_accessed
+                .map_or(f.valid_from, |a| a.max(f.valid_from));
+            let age_days = (now - touched).num_hours().max(0) as f64 / 24.0;
+            compute_recency_decay(age_days)
         }
         CandidatePayload::Graph(g) => {
             // Graph candidates: closer hops are more relevant.
@@ -179,9 +182,7 @@ pub fn score_stability(candidate: &RetrievalCandidate) -> f64 {
             let is_current = f.evidence_status != "superseded" && f.evidence_status != "deprecated";
             let base = if is_current { 0.5 } else { 0.1 };
             let authority = evidence_authority(&f.evidence_status) * 0.3;
-            // Default salience for facts (actual salience would come from
-            // fact_state, but we use a reasonable default here).
-            let salience = 0.5 * 0.2;
+            let salience = f.salience.clamp(0.0, 1.0) * 0.2;
             (base + authority + salience).clamp(0.0, 1.0)
         }
         CandidatePayload::Episode(_) => {
@@ -431,6 +432,9 @@ mod tests {
                 evidence_status: evidence_status.to_string(),
                 source_episodes: (0..source_episode_count).map(|_| Uuid::new_v4()).collect(),
                 namespace: "default".to_string(),
+                valid_from: chrono::Utc::now(),
+                last_accessed: None,
+                salience: 0.5,
             }),
             provenance_mode: None,
         };
@@ -578,6 +582,46 @@ mod tests {
             (decay - 0.5).abs() < 0.01,
             "at half-life, decay should be ~0.5: {decay}"
         );
+    }
+
+    fn fact_with(
+        valid_from_days_ago: i64,
+        accessed_days_ago: Option<i64>,
+        salience: f64,
+    ) -> RetrievalCandidate {
+        let mut wc = make_weighted_fact(0.8, 1.0, "extracted", 1);
+        if let CandidatePayload::Fact(f) = &mut wc.candidate.payload {
+            f.valid_from = Utc::now() - chrono::Duration::days(valid_from_days_ago);
+            f.last_accessed = accessed_days_ago.map(|d| Utc::now() - chrono::Duration::days(d));
+            f.salience = salience;
+        }
+        wc.candidate
+    }
+
+    #[test]
+    fn fact_recency_decays_from_valid_from() {
+        let fresh = score_recency(&fact_with(0, None, 0.5));
+        let at_half_life = score_recency(&fact_with(30, None, 0.5));
+        let old = score_recency(&fact_with(120, None, 0.5));
+        assert!(fresh > 0.99, "{fresh}");
+        assert!((at_half_life - 0.5).abs() < 0.01, "{at_half_life}");
+        assert!(old < 0.1, "{old}");
+    }
+
+    #[test]
+    fn fact_recency_uses_later_of_valid_from_and_last_access() {
+        let old_but_used = score_recency(&fact_with(120, Some(1), 0.5));
+        assert!(old_but_used > 0.95, "{old_but_used}");
+        // An access recorded before valid_from cannot age the fact.
+        let stale_access = score_recency(&fact_with(0, Some(60), 0.5));
+        assert!(stale_access > 0.99, "{stale_access}");
+    }
+
+    #[test]
+    fn fact_stability_follows_salience() {
+        let low = score_stability(&fact_with(0, None, 0.0));
+        let high = score_stability(&fact_with(0, None, 1.0));
+        assert!((high - low - 0.2).abs() < 1e-9, "low={low} high={high}");
     }
 
     #[test]
