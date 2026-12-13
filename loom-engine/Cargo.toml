@@ -24,7 +24,7 @@ sqlx = { version = "0.9", default-features = false, features = [
 ] }
 pgvector = { version = "0.4", features = ["sqlx"] }
 serde = { version = "1.0.207", features = ["derive"] }
-serde_json = "1.0.125"
+serde_json = { version = "1.0.125", features = ["preserve_order"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 # Use ring as the rustls crypto provider — avoids aws-lc-sys which can't
 # cross-compile to musl without a full sysroot.
@@ -47,7 +47,7 @@ tokio-stream = "0.1"
 # Used in src/llm/extraction.rs to constrain qwen2.5:14b output via Ollama's
 # OpenAI-compatible json_schema response format. See ADR-011. The `chrono`
 # feature is required for `DateTime<Utc>` fields on TemporalMarkers.
-schemars = { version = "0.8", features = ["chrono"] }
+schemars = { version = "0.8", features = ["chrono", "preserve_order"] }
 
 [dev-dependencies]
 proptest = "1"

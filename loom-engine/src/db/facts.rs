@@ -50,21 +50,33 @@ pub struct NewFact {
 /// Insert a new fact with provenance tracking.
 ///
 /// Accepts a pool reference and a `NewFact` struct. The database assigns
-/// `id`, `valid_from`, and `created_at` via defaults. If an earlier retry
-/// already wrote the same namespace/triple/provenance row, returns that row
-/// instead of creating another current fact.
-pub async fn insert_fact(pool: &PgPool, fact: &NewFact) -> Result<Fact, FactError> {
-    let row = sqlx::query_as::<_, Fact>(
+/// `id`, `valid_from`, and `created_at` via defaults.
+///
+/// There is one current row per namespace/triple (migration 022). Restating
+/// a current fact adds the new source episodes to it, and upgrades evidence
+/// to `explicit` if the new statement is explicit, instead of creating a
+/// duplicate. That also keeps a retried episode idempotent.
+pub async fn insert_fact(pool: &PgPool, fact: &NewFact) -> Result<InsertedFact, FactError> {
+    // `xmax = 0` is true only for a row this statement inserted.
+    let row = sqlx::query_as::<_, InsertedFact>(
         r#"
         INSERT INTO loom_facts (
             subject_id, predicate, object_id, namespace,
             source_episodes, evidence_status, evidence_strength, properties
         )
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-        ON CONFLICT (namespace, subject_id, predicate, object_id, source_episodes)
-        WHERE deleted_at IS NULL
-        DO UPDATE SET evidence_status = loom_facts.evidence_status
-        RETURNING *
+        ON CONFLICT (namespace, subject_id, predicate, object_id)
+        WHERE deleted_at IS NULL AND valid_until IS NULL
+        DO UPDATE SET
+            source_episodes = loom_facts.source_episodes || ARRAY(
+                SELECT ep FROM unnest(EXCLUDED.source_episodes) ep
+                WHERE ep <> ALL(loom_facts.source_episodes)
+            ),
+            evidence_strength = CASE
+                WHEN EXCLUDED.evidence_strength = 'explicit' THEN 'explicit'
+                ELSE COALESCE(loom_facts.evidence_strength, EXCLUDED.evidence_strength)
+            END
+        RETURNING *, (xmax = 0) AS created
         "#,
     )
     .bind(fact.subject_id)
@@ -79,6 +91,15 @@ pub async fn insert_fact(pool: &PgPool, fact: &NewFact) -> Result<Fact, FactErro
     .await?;
 
     Ok(row)
+}
+
+/// Result of [`insert_fact`]: the current row for the triple, and whether
+/// this call created it (`false` when it corroborated an existing fact).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct InsertedFact {
+    #[sqlx(flatten)]
+    pub fact: Fact,
+    pub created: bool,
 }
 
 // ---------------------------------------------------------------------------

@@ -29,7 +29,8 @@ const DEFAULT_TEST_DB_URL: &str = "postgres://loom_test:loom_test@localhost:5433
 
 /// Connect to the test database and run all pending migrations.
 async fn setup_test_pool() -> PgPool {
-    let db_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| DEFAULT_TEST_DB_URL.to_string());
+    let db_url =
+        std::env::var("DATABASE_URL_TEST").unwrap_or_else(|_| DEFAULT_TEST_DB_URL.to_string());
 
     let pool = PgPool::connect(&db_url)
         .await
@@ -160,8 +161,8 @@ mod episode_idempotency {
                 let first: (Uuid,) = sqlx::query_as(
                     r#"
                     INSERT INTO loom_episodes
-                        (source, source_event_id, content, content_hash, occurred_at, namespace)
-                    VALUES ($1, $2, $3, $4, $5, $6)
+                        (source, source_event_id, content, content_hash, occurred_at, namespace, ingestion_mode)
+                    VALUES ($1, $2, $3, $4, $5, $6, 'live_mcp_capture')
                     RETURNING id
                     "#,
                 )
@@ -185,8 +186,8 @@ mod episode_idempotency {
                 let dup_result: Result<(Uuid,), sqlx::Error> = sqlx::query_as(
                     r#"
                     INSERT INTO loom_episodes
-                        (source, source_event_id, content, content_hash, occurred_at, namespace)
-                    VALUES ($1, $2, $3, $4, $5, $6)
+                        (source, source_event_id, content, content_hash, occurred_at, namespace, ingestion_mode)
+                    VALUES ($1, $2, $3, $4, $5, $6, 'live_mcp_capture')
                     RETURNING id
                     "#,
                 )
@@ -247,8 +248,8 @@ mod episode_idempotency {
                 let first: (Uuid,) = sqlx::query_as(
                     r#"
                     INSERT INTO loom_episodes
-                        (source, content, content_hash, occurred_at, namespace)
-                    VALUES ($1, $2, $3, $4, $5)
+                        (source, content, content_hash, occurred_at, namespace, ingestion_mode)
+                    VALUES ($1, $2, $3, $4, $5, 'live_mcp_capture')
                     RETURNING id
                     "#,
                 )
@@ -324,8 +325,8 @@ mod episode_field_completeness {
                     sqlx::query_as(
                         r#"
                         INSERT INTO loom_episodes
-                            (source, content, content_hash, occurred_at, namespace)
-                        VALUES ($1, $2, $3, $4, $5)
+                            (source, content, content_hash, occurred_at, namespace, ingestion_mode)
+                        VALUES ($1, $2, $3, $4, $5, 'live_mcp_capture')
                         RETURNING id, source, content, content_hash, occurred_at, ingested_at, namespace
                         "#,
                     )

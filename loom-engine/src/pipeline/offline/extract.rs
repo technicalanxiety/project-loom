@@ -65,6 +65,147 @@ pub enum PipelineError {
     Database(String),
 }
 
+/// Most facts, or entities, without an embedding to embed in one pipeline
+/// run. Bounds the embedding load when a namespace has a large backlog.
+const EMBED_BATCH: i64 = 200;
+
+/// The text a fact is embedded as: a plain sentence, so it lands near the
+/// questions that ask about it ("Loom uses PostgreSQL").
+fn fact_embedding_text(subject: &str, predicate: &str, object: &str) -> String {
+    format!("{subject} {} {object}", predicate.replace('_', " "))
+}
+
+/// Embed live facts in `namespace` that have no serving embedding yet.
+///
+/// Fact-lookup retrieval only considers facts with an embedding. Working
+/// from "every fact still missing one" instead of "this episode's facts"
+/// backfills older facts and heals after a failed embedding call on a later
+/// run. An embedding failure is logged and left for that later run rather
+/// than failing the episode: the facts are already stored and reachable
+/// through graph retrieval, and failing would re-run LLM extraction.
+pub async fn embed_pending_facts(
+    pool: &PgPool,
+    client: &LlmClient,
+    config: &LlmConfig,
+    namespace: &str,
+) -> Result<usize, PipelineError> {
+    let pending: Vec<(Uuid, String, String, String)> = sqlx::query_as(
+        r#"
+        SELECT f.id, subj.name, f.predicate, obj.name
+        FROM loom_facts f
+        JOIN loom_fact_state fs ON fs.fact_id = f.id
+        JOIN loom_entities subj ON subj.id = f.subject_id
+        JOIN loom_entities obj ON obj.id = f.object_id
+        WHERE f.namespace = $1
+          AND f.deleted_at IS NULL
+          AND fs.embedding IS NULL
+        ORDER BY f.created_at DESC
+        LIMIT $2
+        "#,
+    )
+    .bind(namespace)
+    .bind(EMBED_BATCH)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| PipelineError::Database(e.to_string()))?;
+
+    let pending = pending
+        .into_iter()
+        .map(|(id, s, p, o)| (id, fact_embedding_text(&s, &p, &o)))
+        .collect::<Vec<_>>();
+    store_embeddings(
+        pool,
+        client,
+        config,
+        &pending,
+        "UPDATE loom_fact_state SET embedding = $2, updated_at = now() WHERE fact_id = $1",
+        "fact",
+    )
+    .await
+}
+
+/// Embed live entities in `namespace` whose serving embedding is missing:
+/// new entities whose embedding call failed, and all entities after
+/// migration 022 cleared the old episode-context embeddings. Same failure
+/// handling as [`embed_pending_facts`].
+pub async fn embed_pending_entities(
+    pool: &PgPool,
+    client: &LlmClient,
+    config: &LlmConfig,
+    namespace: &str,
+) -> Result<usize, PipelineError> {
+    let pending: Vec<(Uuid, String, String)> = sqlx::query_as(
+        r#"
+        SELECT e.id, e.name, e.entity_type
+        FROM loom_entities e
+        JOIN loom_entity_state es ON es.entity_id = e.id
+        WHERE e.namespace = $1
+          AND e.deleted_at IS NULL
+          AND es.embedding IS NULL
+        ORDER BY e.created_at DESC
+        LIMIT $2
+        "#,
+    )
+    .bind(namespace)
+    .bind(EMBED_BATCH)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| PipelineError::Database(e.to_string()))?;
+
+    let pending = pending
+        .into_iter()
+        .map(|(id, name, entity_type)| (id, embeddings::entity_embedding_text(&name, &entity_type)))
+        .collect::<Vec<_>>();
+    store_embeddings(
+        pool,
+        client,
+        config,
+        &pending,
+        "UPDATE loom_entity_state SET embedding = $2, updated_at = now() WHERE entity_id = $1",
+        "entity",
+    )
+    .await
+}
+
+/// Embed each `(id, text)` and store it with `update_sql` (`$1` id, `$2`
+/// vector). Stops at the first embedding failure and leaves the rest for a
+/// later run.
+async fn store_embeddings(
+    pool: &PgPool,
+    client: &LlmClient,
+    config: &LlmConfig,
+    pending: &[(Uuid, String)],
+    update_sql: &'static str,
+    kind: &'static str,
+) -> Result<usize, PipelineError> {
+    let mut embedded = 0;
+    for (id, text) in pending {
+        let vector = match embeddings::generate_embedding(client, config, text).await {
+            Ok(v) => Vector::from(v),
+            Err(e) => {
+                tracing::warn!(
+                    kind,
+                    id = %id,
+                    error = %e,
+                    remaining = pending.len() - embedded,
+                    "embedding failed; the rest will be embedded on a later run"
+                );
+                break;
+            }
+        };
+        sqlx::query(update_sql)
+            .bind(id)
+            .bind(&vector)
+            .execute(pool)
+            .await
+            .map_err(|e| PipelineError::Database(e.to_string()))?;
+        embedded += 1;
+    }
+
+    tracing::debug!(kind, embedded, pending = pending.len(), "embeddings stored");
+    Ok(embedded)
+}
+
 impl From<crate::db::episodes::EpisodeError> for PipelineError {
     fn from(err: crate::db::episodes::EpisodeError) -> Self {
         Self::Database(err.to_string())
@@ -173,20 +314,15 @@ pub async fn run_full_extraction_pipeline(
     // -- Step 3: Resolve each entity through 3-pass algorithm ---------------
     tracing::debug!(episode_id = %episode_id, "step 3: resolving entities");
 
+    // Pass 3 can only match entities that have an embedding.
+    embed_pending_entities(pool, client, config, namespace).await?;
+
     let mut entity_map: HashMap<String, Uuid> = HashMap::new();
     let mut resolution_results: Vec<ResolutionResult> = Vec::new();
 
     for extracted in &extracted_entities {
-        let result = resolve::resolve_entity(
-            pool,
-            client,
-            config,
-            extracted,
-            &episode.content,
-            episode_id,
-            namespace,
-        )
-        .await?;
+        let result =
+            resolve::resolve_entity(pool, client, config, extracted, episode_id, namespace).await?;
 
         // Track conflicts: new entities created due to semantic ambiguity.
         if result.method == "new" {
@@ -241,7 +377,8 @@ pub async fn run_full_extraction_pipeline(
     // -- Step 8: Initialize fact serving state ------------------------------
     tracing::debug!(episode_id = %episode_id, "step 8: initializing fact serving state");
 
-    state::initialize_fact_serving_state(pool, &fact_result.inserted_fact_ids).await?;
+    state::initialize_fact_serving_state(pool, &fact_result.created_fact_ids).await?;
+    embed_pending_facts(pool, client, config, namespace).await?;
 
     // -- Step 9: Flag candidate procedures ----------------------------------
     tracing::debug!(episode_id = %episode_id, "step 9: flagging candidate procedures");
@@ -574,8 +711,12 @@ pub struct FactOrchestrationResult {
     pub inserted_count: usize,
     /// Number of facts skipped due to invalid entity references.
     pub skipped_count: usize,
-    /// UUIDs of the inserted facts.
+    /// UUIDs of the facts this episode asserted: newly created ones plus
+    /// existing current facts it corroborated (merged into).
     pub inserted_fact_ids: Vec<Uuid>,
+    /// The subset of `inserted_fact_ids` that are new rows. Only these get
+    /// fresh serving state; merged facts keep theirs.
+    pub created_fact_ids: Vec<Uuid>,
     /// Predicate validation result (canonical vs custom counts).
     pub predicate_validation: Option<PredicateValidationResult>,
     /// Total number of old facts superseded by the new batch.
@@ -650,6 +791,7 @@ pub async fn orchestrate_fact_extraction(
 
     // Step 2: Validate entity references and insert valid facts.
     let mut inserted_fact_ids: Vec<Uuid> = Vec::new();
+    let mut created_fact_ids: Vec<Uuid> = Vec::new();
     let mut new_fact_details: Vec<NewFactDetails> = Vec::new();
     let mut valid_fact_indices: Vec<usize> = Vec::new();
     let mut skipped_count: usize = 0;
@@ -659,6 +801,16 @@ pub async fn orchestrate_fact_extraction(
         let object_id = entity_map.get(&fact.object);
 
         match (subject_id, object_id) {
+            (Some(&subj_id), Some(&obj_id)) if subj_id == obj_id => {
+                tracing::warn!(
+                    subject = %fact.subject,
+                    predicate = %fact.predicate,
+                    object = %fact.object,
+                    episode_id = %episode_id,
+                    "skipping self-referential fact"
+                );
+                skipped_count += 1;
+            }
             (Some(&subj_id), Some(&obj_id)) => {
                 // Validate cross-namespace isolation: subject, object, and
                 // fact must all be in the same namespace (Requirement 7.4).
@@ -690,7 +842,10 @@ pub async fn orchestrate_fact_extraction(
                     properties: None,
                 };
 
-                let inserted = facts_db::insert_fact(pool, &new_fact)
+                let facts_db::InsertedFact {
+                    fact: inserted,
+                    created,
+                } = facts_db::insert_fact(pool, &new_fact)
                     .await
                     .map_err(|e| FactExtractionPipelineError::Database(e.to_string()))?;
 
@@ -699,8 +854,12 @@ pub async fn orchestrate_fact_extraction(
                     subject = %fact.subject,
                     predicate = %fact.predicate,
                     object = %fact.object,
+                    created,
                     "fact inserted"
                 );
+                if created {
+                    created_fact_ids.push(inserted.id);
+                }
 
                 // Build supersession details from the inserted row.
                 let details = supersede::new_fact_details_from(&inserted);
@@ -770,6 +929,7 @@ pub async fn orchestrate_fact_extraction(
         inserted_count: inserted_fact_ids.len(),
         skipped_count,
         inserted_fact_ids,
+        created_fact_ids,
         predicate_validation,
         superseded_count,
         model,
@@ -1529,6 +1689,7 @@ mod tests {
             inserted_count: 0,
             skipped_count: 0,
             inserted_fact_ids: vec![],
+            created_fact_ids: vec![],
             predicate_validation: None,
             superseded_count: 0,
             model: "test-model".to_string(),
@@ -1549,6 +1710,7 @@ mod tests {
             inserted_count: 2,
             skipped_count: 1,
             inserted_fact_ids: vec![id1, id2],
+            created_fact_ids: vec![],
             predicate_validation: Some(PredicateValidationResult {
                 canonical_count: 1,
                 custom_count: 1,
@@ -1573,6 +1735,7 @@ mod tests {
             inserted_count: 3,
             skipped_count: 0,
             inserted_fact_ids: vec![Uuid::new_v4()],
+            created_fact_ids: vec![],
             predicate_validation: None,
             superseded_count: 0,
             model: "test".to_string(),
@@ -1589,6 +1752,7 @@ mod tests {
             inserted_count: 1,
             skipped_count: 2,
             inserted_fact_ids: vec![Uuid::new_v4()],
+            created_fact_ids: vec![],
             predicate_validation: Some(PredicateValidationResult {
                 canonical_count: 1,
                 custom_count: 0,
@@ -2002,5 +2166,13 @@ mod tests {
             confidence: 1.0,
         }];
         assert_eq!(count_conflict_flagged(&results), 0);
+    }
+
+    #[test]
+    fn fact_embedding_text_reads_as_a_sentence() {
+        assert_eq!(
+            fact_embedding_text("Loom", "implemented_by", "Rust"),
+            "Loom implemented by Rust"
+        );
     }
 }

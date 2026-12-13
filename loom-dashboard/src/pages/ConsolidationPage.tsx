@@ -19,6 +19,7 @@ export const ConsolidationPage: React.FC = () => {
   const [namespace, setNamespace] = useState<string>('');
   const { data: namespaces } = useNamespaces();
   const [running, setRunning] = useState(false);
+  const [runError, setRunError] = useState<string | null>(null);
 
   const { data, loading, error, refetch } = useApi<ConsolidationHealthResponse | null>(
     () => (namespace ? getConsolidationHealth(namespace) : Promise.resolve(null)),
@@ -29,10 +30,13 @@ export const ConsolidationPage: React.FC = () => {
     if (!namespace) return;
     try {
       setRunning(true);
+      setRunError(null);
       await runConsolidationNow(namespace);
       setTimeout(() => refetch(), 1000);
     } catch (err) {
-      // error state is managed by useApi on next reload
+      setRunError(
+        `Could not start consolidation: ${err instanceof Error ? err.message : String(err)}`,
+      );
     } finally {
       setRunning(false);
     }
@@ -91,10 +95,17 @@ export const ConsolidationPage: React.FC = () => {
             {data.latest_consolidation_run && (
               <div className="kpi">
                 <div className="kpi-eyebrow">Latest consolidation</div>
-                <div className="kpi-value">{relativeTime(data.latest_consolidation_run.started_at)}</div>
+                <div className="kpi-value">
+                  {relativeTime(data.latest_consolidation_run.started_at)}
+                </div>
                 <div
                   className="kpi-sub"
-                  style={{ color: data.latest_consolidation_run.status === 'completed' ? 'inherit' : 'var(--madder-600)' }}
+                  style={{
+                    color:
+                      data.latest_consolidation_run.status === 'completed'
+                        ? 'inherit'
+                        : 'var(--madder-600)',
+                  }}
                 >
                   {data.latest_consolidation_run.status}
                 </div>
@@ -106,7 +117,12 @@ export const ConsolidationPage: React.FC = () => {
                 <div className="kpi-value">{relativeTime(data.latest_pruning_run.started_at)}</div>
                 <div
                   className="kpi-sub"
-                  style={{ color: data.latest_pruning_run.status === 'completed' ? 'inherit' : 'var(--madder-600)' }}
+                  style={{
+                    color:
+                      data.latest_pruning_run.status === 'completed'
+                        ? 'inherit'
+                        : 'var(--madder-600)',
+                  }}
                 >
                   {data.latest_pruning_run.status}
                 </div>
@@ -114,12 +130,25 @@ export const ConsolidationPage: React.FC = () => {
             )}
           </div>
 
-          <div className="section-head" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <div
+            className="section-head"
+            style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
+          >
             <h3>Recent activity</h3>
-            <button onClick={handleRunNow} disabled={running} className="btn btn-primary">
+            <button
+              type="button"
+              onClick={handleRunNow}
+              disabled={running}
+              className="btn btn-primary"
+            >
               {running ? 'Running…' : 'Run consolidation now'}
             </button>
           </div>
+          {runError && (
+            <p className="error" role="alert">
+              {runError}
+            </p>
+          )}
 
           <table className="tbl">
             <thead>
@@ -180,8 +209,9 @@ function PageHeader() {
         <div className="page-eyebrow">Memory consolidation</div>
         <h2>Consolidation health</h2>
         <p>
-          Knowledge summary synthesis and stale-artifact pruning. Consolidation transforms clusters of facts into
-          higher-order summaries, and pruning removes low-value procedures and unresolved conflicts.
+          Knowledge summary synthesis and stale-artifact pruning. Consolidation transforms clusters
+          of facts into higher-order summaries, and pruning removes low-value procedures and
+          unresolved conflicts.
         </p>
       </div>
     </div>

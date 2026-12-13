@@ -255,6 +255,44 @@ pub fn deduplicate_candidates(
     (kept, rejected)
 }
 
+/// Drop fact candidates that a summary candidate already covers.
+///
+/// A summary is a compressed cluster of facts; sending both wastes budget
+/// and repeats the same knowledge. Facts cited in any summary's
+/// `source_facts` are rejected as `covered_by_summary`.
+pub fn suppress_summarized_facts(
+    candidates: Vec<RankedCandidate>,
+) -> (Vec<RankedCandidate>, Vec<RejectedItem>) {
+    let covered: HashSet<Uuid> = candidates
+        .iter()
+        .filter_map(|rc| match &rc.candidate.payload {
+            CandidatePayload::Summary(s) => Some(s.source_facts.iter().copied()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+
+    if covered.is_empty() {
+        return (candidates, Vec::new());
+    }
+
+    let (kept, dropped): (Vec<_>, Vec<_>) = candidates.into_iter().partition(|rc| {
+        !(matches!(rc.candidate.payload, CandidatePayload::Fact(_))
+            && covered.contains(&rc.candidate.id))
+    });
+
+    let rejected = dropped
+        .into_iter()
+        .map(|rc| RejectedItem {
+            id: rc.candidate.id,
+            memory_type: rc.candidate.memory_type.to_string(),
+            reason: "covered_by_summary".to_string(),
+        })
+        .collect();
+
+    (kept, rejected)
+}
+
 // ---------------------------------------------------------------------------
 // Budget trimming
 // ---------------------------------------------------------------------------
@@ -332,6 +370,8 @@ pub fn compile_package(input: CompilationInput) -> CompilationResult {
         .collect();
 
     let (deduped, mut all_rejected) = deduplicate_candidates(warm_candidates);
+    let (deduped, covered_rejected) = suppress_summarized_facts(deduped);
+    all_rejected.extend(covered_rejected);
 
     // Step 2: Compute hot tier token cost.
     let hot_tier_tokens: usize = input
@@ -508,11 +548,13 @@ pub fn format_structured(
                 ));
             }
             CandidatePayload::Graph(g) => {
-                if let Some(pred) = &g.predicate {
+                if let (Some(pred), Some(subject), Some(object)) =
+                    (&g.predicate, &g.subject_name, &g.object_name)
+                {
                     facts.push(format_structured_fact(
-                        &g.entity_name,
+                        subject,
                         pred,
-                        &g.entity_type,
+                        object,
                         "graph",
                         None,
                         &g.entity_id.to_string(),
@@ -529,7 +571,7 @@ pub fn format_structured(
             }
             CandidatePayload::Summary(s) => {
                 facts.push(format_structured_fact(
-                    &s.subject_entity_id.to_string(),
+                    &s.subject_name,
                     "summary",
                     &s.summary_text,
                     &s.evidence_status,
@@ -800,11 +842,13 @@ pub fn format_compact(
                 recent.push(obj);
             }
             CandidatePayload::Graph(g) => {
-                if let Some(pred) = &g.predicate {
+                if let (Some(pred), Some(subject), Some(object)) =
+                    (&g.predicate, &g.subject_name, &g.object_name)
+                {
                     let mut obj = serde_json::json!({
-                        "s": g.entity_name,
+                        "s": subject,
                         "p": pred,
-                        "o": g.entity_type,
+                        "o": object,
                         "e": "graph",
                         "t": "",
                     });
@@ -823,7 +867,7 @@ pub fn format_compact(
             }
             CandidatePayload::Summary(s) => {
                 let mut obj = serde_json::json!({
-                    "s": s.subject_entity_id.to_string(),
+                    "s": s.subject_name,
                     "p": "summary",
                     "o": s.summary_text,
                     "e": s.evidence_status,
@@ -998,6 +1042,86 @@ mod tests {
             },
             final_score: score * 0.4 + 0.6 * 0.25 + 0.7 * 0.20 + 0.5 * 0.15,
         }
+    }
+
+    fn ranked(candidate: RetrievalCandidate) -> RankedCandidate {
+        let score = candidate.score;
+        RankedCandidate {
+            candidate,
+            scores: RankingScore {
+                relevance: score,
+                recency: 0.6,
+                stability: 0.7,
+                provenance: 0.5,
+            },
+            final_score: score,
+        }
+    }
+
+    fn make_ranked_summary(source_facts: Vec<Uuid>) -> RankedCandidate {
+        let id = Uuid::new_v4();
+        ranked(RetrievalCandidate {
+            id,
+            score: 0.9,
+            source_profile: RetrievalProfile::FactLookup,
+            memory_type: MemoryType::Summary,
+            payload: CandidatePayload::Summary(
+                crate::pipeline::online::retrieve::SummaryCandidate {
+                    summary_id: id,
+                    subject_entity_id: Uuid::new_v4(),
+                    subject_name: "Loom".to_string(),
+                    source_facts: source_facts.clone(),
+                    summary_text: "Loom is a Rust service backed by PostgreSQL.".to_string(),
+                    fact_count: source_facts.len() as i32,
+                    evidence_status: "extracted".to_string(),
+                    namespace: "default".to_string(),
+                },
+            ),
+            provenance_mode: None,
+        })
+    }
+
+    #[test]
+    fn summary_suppresses_its_source_facts_only() {
+        let covered = make_ranked_fact(0.8);
+        let uncovered = make_ranked_fact(0.7);
+        let summary = make_ranked_summary(vec![covered.candidate.id]);
+        let covered_id = covered.candidate.id;
+        let uncovered_id = uncovered.candidate.id;
+
+        let (kept, rejected) = suppress_summarized_facts(vec![summary, covered, uncovered]);
+
+        let kept_ids: Vec<Uuid> = kept.iter().map(|rc| rc.candidate.id).collect();
+        assert!(!kept_ids.contains(&covered_id));
+        assert!(kept_ids.contains(&uncovered_id));
+        assert_eq!(kept.len(), 2);
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].reason, "covered_by_summary");
+    }
+
+    #[test]
+    fn graph_fact_renders_real_endpoints_not_entity_type() {
+        let rc = ranked(RetrievalCandidate {
+            id: Uuid::new_v4(),
+            score: 0.9,
+            source_profile: RetrievalProfile::GraphNeighborhood,
+            memory_type: MemoryType::Graph,
+            payload: CandidatePayload::Graph(crate::pipeline::online::retrieve::GraphCandidate {
+                entity_id: Uuid::new_v4(),
+                entity_name: "PostgreSQL".to_string(),
+                entity_type: "technology".to_string(),
+                fact_id: Some(Uuid::new_v4()),
+                predicate: Some("uses".to_string()),
+                subject_name: Some("Loom".to_string()),
+                object_name: Some("PostgreSQL".to_string()),
+                hop_depth: 1,
+            }),
+            provenance_mode: None,
+        });
+        let json = format_compact(&[], &[rc], "default", &TaskClass::Architecture);
+        assert!(json.contains("\"s\":\"Loom\""), "{json}");
+        assert!(json.contains("\"o\":\"PostgreSQL\""), "{json}");
+        assert!(!json.contains("technology"), "{json}");
     }
 
     fn make_ranked_episode(score: f64, content: &str) -> RankedCandidate {

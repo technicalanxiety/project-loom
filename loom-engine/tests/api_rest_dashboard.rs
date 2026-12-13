@@ -42,7 +42,8 @@ const TEST_BEARER_TOKEN: &str = "test-token";
 
 /// Build a test axum router connected to the test database.
 async fn build_test_app() -> Router {
-    let db_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| DEFAULT_TEST_DB_URL.to_string());
+    let db_url =
+        std::env::var("DATABASE_URL_TEST").unwrap_or_else(|_| DEFAULT_TEST_DB_URL.to_string());
 
     let config = AppConfig {
         database_url: db_url.clone(),
@@ -254,8 +255,9 @@ async fn api_learn_valid_body_returns_200_with_episode_id() {
     let body = serde_json::json!({
         "content": unique_content,
         "namespace": "test-ns",
-        "source": "claude-code",  // should be overridden to "manual"
-        "occurred_at": "2025-01-01T00:00:00Z"
+        "source": "claude-code",
+        "occurred_at": "2025-01-01T00:00:00Z",
+        "ingestion_mode": "live_mcp_capture"
     });
     let resp = post_authed(app, "/api/learn", body).await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -274,34 +276,32 @@ async fn api_learn_valid_body_returns_200_with_episode_id() {
     );
 }
 
-/// POST /api/learn — forces source to "manual" regardless of request body.
+/// POST /api/learn — stores the caller's source as sent (ADR-004: each REST
+/// caller tags its own episodes; only MCP hardcodes anything).
 #[tokio::test]
-async fn api_learn_forces_source_to_manual() {
+async fn api_learn_preserves_caller_source() {
     let app = build_test_app().await;
     let unique_content = format!("source override test {}", uuid::Uuid::new_v4());
     let body = serde_json::json!({
         "content": unique_content,
         "namespace": "test-ns",
-        "source": "github",  // should be overridden to "manual"
-        "occurred_at": "2025-01-01T00:00:00Z"
+        "source": "github",
+        "occurred_at": "2025-01-01T00:00:00Z",
+        "ingestion_mode": "live_mcp_capture"
     });
     let resp = post_authed(app, "/api/learn", body).await;
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // Verify the episode was stored with source="manual" by checking the DB
-    let db_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| DEFAULT_TEST_DB_URL.to_string());
+    let db_url =
+        std::env::var("DATABASE_URL_TEST").unwrap_or_else(|_| DEFAULT_TEST_DB_URL.to_string());
     let pool = sqlx::PgPool::connect(&db_url).await.unwrap();
-    let source: Option<String> =
-        sqlx::query_scalar("SELECT source FROM loom_episodes WHERE content LIKE $1 LIMIT 1")
-            .bind("source override test%".to_string())
-            .fetch_optional(&pool)
-            .await
-            .unwrap();
+    let source: String = sqlx::query_scalar("SELECT source FROM loom_episodes WHERE content = $1")
+        .bind(&unique_content)
+        .fetch_one(&pool)
+        .await
+        .expect("episode row must exist");
 
-    if let Some(s) = source {
-        assert_eq!(s, "manual", "source must be forced to 'manual'");
-    }
-    // If no row found (DB not available), the test passes silently
+    assert_eq!(source, "github", "source must be stored as sent");
 }
 
 /// POST /api/learn — missing auth returns 401.
@@ -775,7 +775,8 @@ async fn requeue_failed_episode_resets_state() {
 
     // Seed a failed episode directly via the DB layer so we can point the
     // requeue endpoint at a known-bad row.
-    let db_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| DEFAULT_TEST_DB_URL.to_string());
+    let db_url =
+        std::env::var("DATABASE_URL_TEST").unwrap_or_else(|_| DEFAULT_TEST_DB_URL.to_string());
     let pool = sqlx::PgPool::connect(&db_url).await.unwrap();
 
     let ep_input = NewEpisode {

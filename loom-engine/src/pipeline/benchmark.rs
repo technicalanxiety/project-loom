@@ -1166,7 +1166,7 @@ pub async fn reap_stale_benchmark_runs(
            UPDATE loom_benchmark_runs \
            SET status = 'failed' \
            WHERE status = 'running' \
-             AND created_at < NOW() - (INTERVAL '1 hour' * "
+             AND created_at < NOW() - (INTERVAL '1 hour' * ",
     );
     qb.push_bind(threshold_hours);
     qb.push(") RETURNING id) SELECT COUNT(*) FROM reaped");

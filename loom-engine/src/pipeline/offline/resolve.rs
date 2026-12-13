@@ -286,11 +286,14 @@ pub async fn pass2_alias_match(
 // Pass 3 — Semantic similarity
 // ---------------------------------------------------------------------------
 
-/// Attempt semantic similarity resolution using nomic-embed-text embeddings.
+/// Attempt semantic similarity resolution against stored entity embeddings.
 ///
-/// Generates a 768-dimension embedding for the entity name combined with a
-/// context snippet, then queries `loom_entity_state` by cosine similarity
-/// (pgvector) filtered to the same `entity_type` and `namespace`.
+/// `embedding` is the candidate's name-and-type embedding (see
+/// [`embeddings::entity_embedding_text`]). Queries `loom_entity_state` by
+/// cosine similarity (pgvector) filtered to the same `entity_type` and
+/// `namespace`, excluding entities already linked to `episode_id`: the
+/// extractor emits each entity of an episode once, so two names from the
+/// same episode are two things, however close their embeddings.
 ///
 /// **Threshold logic** (deliberately conservative — prefer fragmentation):
 ///
@@ -302,23 +305,16 @@ pub async fn pass2_alias_match(
 ///
 /// # Errors
 ///
-/// Returns [`ResolveError::Embedding`] if embedding generation fails, or
-/// [`ResolveError::Entity`] if the database query fails.
-#[tracing::instrument(skip(pool, client, config), fields(entity_name = %name))]
+/// Returns [`ResolveError::Entity`] if the database query fails.
+#[tracing::instrument(skip(pool, embedding), fields(entity_name = %name))]
 pub async fn pass3_semantic_match(
     pool: &PgPool,
-    client: &LlmClient,
-    config: &LlmConfig,
+    embedding: &pgvector::Vector,
     name: &str,
-    context: &str,
     entity_type: &str,
     namespace: &str,
+    episode_id: uuid::Uuid,
 ) -> Result<SemanticResult, ResolveError> {
-    // 1. Generate embedding for entity name + context.
-    let embedding_vec =
-        embeddings::generate_entity_embedding(client, config, name, context).await?;
-    let embedding = pgvector::Vector::from(embedding_vec);
-
     tracing::debug!(
         name = %name,
         entity_type = %entity_type,
@@ -332,11 +328,12 @@ pub async fn pass3_semantic_match(
     //    function already orders by similarity DESC.
     let candidates = entities::query_entities_by_embedding_similarity(
         pool,
-        &embedding,
+        embedding,
         entity_type,
         namespace,
         0.0, // fetch all non-zero candidates; we apply threshold in code
         SEMANTIC_LIMIT,
+        Some(episode_id),
     )
     .await?;
 
@@ -511,7 +508,7 @@ pub async fn log_resolution_conflict(
 /// Returns [`ResolveError`] if any database query, embedding generation,
 /// or entity insertion fails.
 #[tracing::instrument(
-    skip(pool, client, config, extracted, episode_content),
+    skip(pool, client, config, extracted),
     fields(
         entity_name = %extracted.name,
         entity_type = %extracted.entity_type,
@@ -524,7 +521,6 @@ pub async fn resolve_entity(
     client: &LlmClient,
     config: &LlmConfig,
     extracted: &ExtractedEntity,
-    episode_content: &str,
     episode_id: uuid::Uuid,
     namespace: &str,
 ) -> Result<ResolutionResult, ResolveError> {
@@ -540,16 +536,7 @@ pub async fn resolve_entity(
             resolution_method = "exact",
             "entity resolved via exact match"
         );
-        update_serving_state_and_link(
-            pool,
-            client,
-            config,
-            result.entity_id,
-            name,
-            episode_content,
-            episode_id,
-        )
-        .await?;
+        entities::append_source_episode(pool, result.entity_id, episode_id).await?;
         return Ok(result);
     }
 
@@ -564,31 +551,31 @@ pub async fn resolve_entity(
             resolution_method = "alias",
             "entity resolved via alias match"
         );
-        update_serving_state_and_link(
-            pool,
-            client,
-            config,
-            result.entity_id,
-            name,
-            episode_content,
-            episode_id,
-        )
-        .await?;
+        entities::append_source_episode(pool, result.entity_id, episode_id).await?;
         return Ok(result);
     }
 
     // -- Pass 3: Semantic match ---------------------------------------------
-    let semantic = match pass3_semantic_match(
-        pool,
-        client,
-        config,
-        name,
-        episode_content,
-        entity_type,
-        namespace,
-    )
-    .await
-    {
+    // The embedding is computed once: it is the merge probe here and, for a
+    // new entity, its stored serving embedding.
+    let (embedding, semantic) =
+        match embeddings::generate_entity_embedding(client, config, name, entity_type).await {
+            Ok(v) => {
+                let embedding = pgvector::Vector::from(v);
+                let semantic = pass3_semantic_match(
+                    pool,
+                    &embedding,
+                    name,
+                    entity_type,
+                    namespace,
+                    episode_id,
+                )
+                .await;
+                (Some(embedding), semantic)
+            }
+            Err(e) => (None, Err(ResolveError::Embedding(e))),
+        };
+    let semantic = match semantic {
         Ok(result) => result,
         Err(e) => {
             // Semantic similarity API failure: fall back to creating a new
@@ -669,17 +656,25 @@ pub async fn resolve_entity(
         }
     };
 
-    // -- Post-resolution: update serving state and link episode --------------
-    update_serving_state_and_link(
-        pool,
-        client,
-        config,
-        result.entity_id,
-        name,
-        episode_content,
-        episode_id,
-    )
-    .await?;
+    // -- Post-resolution ----------------------------------------------------
+    // A merge only links the episode; serving state (salience, access count,
+    // tier) belongs to the existing entity and is not reset. A new entity gets
+    // its serving state here; if the embedding call failed, it is stored
+    // without one and the pipeline's pending-embedding step fills it in.
+    if result.method == "new" {
+        entities::update_entity_state(
+            pool,
+            result.entity_id,
+            embedding.as_ref(),
+            0.5,    // default salience score
+            "warm", // default tier
+            0,      // initial access count
+            None,   // no last_accessed yet
+        )
+        .await?;
+    } else {
+        entities::append_source_episode(pool, result.entity_id, episode_id).await?;
+    }
 
     Ok(result)
 }
@@ -727,55 +722,6 @@ async fn create_new_entity(
     );
 
     Ok(entity)
-}
-
-/// Update entity serving state (embedding + salience) and link the entity
-/// to the source episode.
-///
-/// Generates a fresh embedding for the entity name + episode context,
-/// upserts the serving state in `loom_entity_state`, and appends the
-/// episode to the entity's `source_episodes` array.
-async fn update_serving_state_and_link(
-    pool: &PgPool,
-    client: &LlmClient,
-    config: &LlmConfig,
-    entity_id: uuid::Uuid,
-    entity_name: &str,
-    episode_content: &str,
-    episode_id: uuid::Uuid,
-) -> Result<(), ResolveError> {
-    // Generate embedding for entity serving state.
-    let embedding_vec =
-        embeddings::generate_entity_embedding(client, config, entity_name, episode_content).await?;
-    let embedding = pgvector::Vector::from(embedding_vec);
-
-    // Upsert entity serving state with default salience and warm tier.
-    entities::update_entity_state(
-        pool,
-        entity_id,
-        Some(&embedding),
-        0.5,    // default salience score
-        "warm", // default tier
-        0,      // initial access count
-        None,   // no last_accessed yet
-    )
-    .await?;
-
-    tracing::debug!(
-        entity_id = %entity_id,
-        "entity serving state updated (embedding + salience)"
-    );
-
-    // Link entity to source episode.
-    entities::append_source_episode(pool, entity_id, episode_id).await?;
-
-    tracing::debug!(
-        entity_id = %entity_id,
-        episode_id = %episode_id,
-        "entity linked to source episode"
-    );
-
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------

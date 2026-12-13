@@ -30,7 +30,9 @@ the user asks you to capture something, capture exactly what they
 pointed at, nothing extra.
 
 Copilot prompts for confirmation before every MCP write. `loom_learn`
-is a write; `loom_think` and `loom_recall` are reads.
+and `loom_forget` are writes; `loom_think` and `loom_recall` are reads.
+Call `loom_forget` only when the user explicitly asks to forget or delete
+a memory; it cannot be undone.
 
 ## Namespace
 

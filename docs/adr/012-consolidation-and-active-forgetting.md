@@ -61,7 +61,8 @@ configurable schedule (default: nightly at 02:00 per namespace).
    tracking for warm-tier retrieval.
 
 5. **Invalidation.** When a source fact is superseded during online
-   extraction, any `loom_summaries` row that references that fact's UUID in
+   extraction (only facts on single-valued predicates are ever superseded;
+   see "Supersession" below), any `loom_summaries` row that references that fact's UUID in
    its `source_facts` array has `invalidated_at` stamped. Invalidated summaries
    are excluded from retrieval but retained for the TTL window (default 30
    days) before pruning phase soft-deletes them.
@@ -70,11 +71,12 @@ configurable schedule (default: nightly at 02:00 per namespace).
 
 Runs in the same daily cycle immediately after consolidation:
 
-- **Stale procedures.** Soft-delete procedures where
-  `last_matched_at + pruning_procedure_ttl_days` (default 90 days) has
-  elapsed. The new `last_matched_at` and `decay_eligible_at` columns
-  (migration 020) track this without touching the existing procedures table
-  structure.
+- **Stale procedures.** Soft-delete procedures below promotion confidence
+  (< 0.8) where `last_observed + pruning_procedure_ttl_days` (default 90
+  days) has elapsed. `last_observed` is the timestamp reinforcement updates.
+  Migration 020 originally added `last_matched_at` and `decay_eligible_at`
+  for this, but nothing wrote them and the query referenced a nonexistent
+  `created_at`, so pruning never ran; migration 021 dropped both columns.
 
 - **Auto-resolved conflicts.** Resolution conflicts older than
   `pruning_conflict_ttl_days` (default 60 days) that are still unresolved
@@ -86,6 +88,82 @@ Runs in the same daily cycle immediately after consolidation:
 - **Invalidated summaries.** Summaries where
   `invalidated_at + summary_invalidation_ttl_days` (default 30 days) has
   elapsed are soft-deleted.
+
+The three steps are independent. A failure in one is recorded in the run's
+`error_detail` (status `failed`) and the other steps still run. The run is
+exercised against real Postgres in `tests/memory_lifecycle.rs`.
+
+### Supersession
+
+A new fact retires an existing current fact with the same subject and
+predicate only when the predicate is single-valued
+(`loom_predicates.single_valued`, migration 021). The column defaults to
+`false`, and predicates outside the registry (extractor-invented custom
+predicates) are treated as many-valued. A missed supersession can be
+corrected later; a wrong one hides a fact that is still true. Facts produced
+by the same extraction never supersede each other. Migration 021 also
+restored facts that the earlier any-predicate rule had retired.
+
+### Entity and fact identity
+
+Migration 022 fixed two identity bugs that undermined both consolidation
+and forgetting:
+
+- **Entities.** Pass-3 semantic resolution compares `"{name} ({type})"`
+  embeddings, and never merges into an entity already linked to the same
+  episode: the extractor emits each entity of an episode once, so two names
+  from one episode are two things. The old `"{name}: {episode}"` embedding
+  scored distinct same-episode entities at 0.97+ (above the 0.92 threshold)
+  and real aliases at ~0.68, so it produced only false merges, and the facts
+  about the merged-away entity were written against the wrong one. A merge
+  (exact, alias or semantic) now only links the episode; it no longer resets
+  the entity's salience, access count and tier. The migration cleared all
+  stored entity embeddings; the pipeline embeds any entity without one before
+  resolving, so each namespace re-embeds on its next episode.
+- **Facts.** There is one current row per `(namespace, subject, predicate,
+  object)` (`idx_facts_current_triple`). Restating a current fact adds the
+  episode to its `source_episodes` (and upgrades evidence to `explicit` if
+  the new statement is explicit) instead of inserting a duplicate; only a
+  genuinely new row gets fresh serving state. This replaces the per-episode
+  key from migration 017 and still makes retries idempotent. The migration
+  merged existing duplicates into their oldest row and repointed summaries
+  and `superseded_by` at it. Forgetting one of several episodes that stated a
+  fact now detaches that episode and keeps the fact.
+
+### Summaries in recall
+
+Summaries are read back, not just written. `loom_think` fact-lookup
+retrieval (`execute_summary_lookup` in `pipeline/online/retrieve.rs`) pulls
+up to five current summaries (not invalidated, not deleted, subject entity
+not deleted) by embedding similarity, ranked with the `summary` weight. When
+a summary makes the package, compilation drops the individual facts it cites
+(`suppress_summarized_facts`, rejection reason `covered_by_summary`) so the
+same knowledge is not spent twice against the token budget.
+
+### Forgetting on request (`db/forget.rs`)
+
+Automated pruning is one half of forgetting; the other is the user saying
+"forget that". `loom_forget` (MCP) and `DELETE /dashboard/api/episodes/{id}`
+/ `DELETE /dashboard/api/facts/{id}` run one transaction, scoped to a
+namespace:
+
+- **Episode.** The row is purged rather than removed: content, embedding,
+  metadata, participants, tags and last error are cleared, `content_hash`
+  becomes `forgotten:<id>` (so the same text can be learned again later),
+  and `deleted_at` / `deletion_reason` are set. The tombstone keeps the
+  audit trail without keeping the words. Facts and procedures sourced only
+  from the episode are soft-deleted; multi-source ones drop it from
+  `source_episodes`. Summaries citing a deleted fact are invalidated and
+  age out through the normal TTL. Entities left with no source episodes and
+  no live facts are soft-deleted.
+- **Fact.** Soft-deleted; summaries citing it are invalidated.
+
+An episode in `processing` is refused (409): extraction would write facts
+after the purge. Soft-deleted facts are excluded from `loom_recall` even
+with `include_historical`, so forgotten knowledge cannot come back through
+recall. The soft-deleted fact and entity rows keep structure (subject,
+predicate, object ids, names) for audit; the verbatim text lives only in
+episodes, which is what gets purged.
 
 ### Scheduling
 

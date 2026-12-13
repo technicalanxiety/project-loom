@@ -19,8 +19,9 @@ pub enum ConsolidationError {
 
 /// Data required to insert a new consolidation log entry.
 ///
-/// Mirrors the caller-provided columns of `loom_consolidation_log`. The database
-/// assigns `id` and `started_at` via defaults.
+/// Mirrors the caller-provided columns of `loom_consolidation_log`. Written
+/// once a run has finished: `started_at`, `completed_at` and `status` are
+/// derived at insert time from `duration_ms` and `error_detail`.
 #[derive(Debug)]
 pub struct NewConsolidationLog {
     /// Namespace this run executed in.
@@ -49,10 +50,9 @@ pub struct NewConsolidationLog {
 // Insert
 // ---------------------------------------------------------------------------
 
-/// Insert a new consolidation log entry at the start of a run.
+/// Insert a log entry for a finished consolidation or pruning run.
 ///
-/// Called at the beginning of a consolidation or pruning cycle to record
-/// that a run has started. Status defaults to 'running'.
+/// Status is `'failed'` when `error_detail` is set, otherwise `'completed'`.
 pub async fn insert_consolidation_log(
     pool: &PgPool,
     log: &NewConsolidationLog,
@@ -63,9 +63,15 @@ pub async fn insert_consolidation_log(
             namespace, run_type,
             clusters_found, summaries_created, summaries_refreshed,
             procedures_pruned, conflicts_resolved, summaries_invalidated,
-            error_detail, duration_ms
+            error_detail, duration_ms,
+            started_at, completed_at, status
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        VALUES (
+            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+            now() - (COALESCE($10, 0) * INTERVAL '1 millisecond'),
+            now(),
+            CASE WHEN $9::text IS NULL THEN 'completed' ELSE 'failed' END
+        )
         RETURNING *
         "#,
     )
@@ -96,12 +102,11 @@ pub async fn get_consolidation_log(
     pool: &PgPool,
     id: Uuid,
 ) -> Result<Option<ConsolidationLog>, ConsolidationError> {
-    let row = sqlx::query_as::<_, ConsolidationLog>(
-        "SELECT * FROM loom_consolidation_log WHERE id = $1"
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
+    let row =
+        sqlx::query_as::<_, ConsolidationLog>("SELECT * FROM loom_consolidation_log WHERE id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
 
     Ok(row)
 }

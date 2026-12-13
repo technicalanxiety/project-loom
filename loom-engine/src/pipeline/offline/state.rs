@@ -981,6 +981,7 @@ mod tests {
             inserted_count: 5,
             skipped_count: 1,
             inserted_fact_ids: vec![uuid::Uuid::new_v4(); 5],
+            created_fact_ids: vec![],
             predicate_validation: Some(PredicateValidationResult {
                 canonical_count: 3,
                 custom_count: 2,

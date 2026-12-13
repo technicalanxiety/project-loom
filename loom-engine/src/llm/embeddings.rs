@@ -83,15 +83,17 @@ pub async fn generate_embedding(
     Ok(embedding)
 }
 
-/// Generate a 768-dimension embedding for an entity by combining its name
-/// and a context snippet.
+/// The text an entity is embedded as for semantic resolution.
 ///
-/// The name and context are joined as `"{name}: {context}"` to produce a
-/// single input string that captures both the entity identity and its
-/// surrounding context from the source episode. The composed string is
-/// truncated to [`EMBED_CHAR_LIMIT`] before sending — episode content passed
-/// as context can be arbitrarily large and the Ollama `truncate: true` hint
-/// is not reliably honored across all server versions.
+/// Name and type only. Embedding the source episode alongside the name made
+/// every entity from one episode near-identical (Caddy and React scored
+/// 0.98 from "a React app served by Caddy") while real aliases scored ~0.68,
+/// so the 0.92 merge threshold only ever produced false merges.
+pub fn entity_embedding_text(name: &str, entity_type: &str) -> String {
+    format!("{name} ({entity_type})")
+}
+
+/// Generate a 768-dimension embedding for an entity from its name and type.
 ///
 /// # Errors
 ///
@@ -101,24 +103,9 @@ pub async fn generate_entity_embedding(
     client: &LlmClient,
     config: &LlmConfig,
     name: &str,
-    context: &str,
+    entity_type: &str,
 ) -> Result<Vec<f32>, EmbeddingError> {
-    let input = format!("{name}: {context}");
-    let truncated = truncate_for_embedding(&input);
-    if truncated.len() < input.len() {
-        tracing::warn!(
-            entity_name = %name,
-            original_chars = input.chars().count(),
-            truncated_chars = EMBED_CHAR_LIMIT,
-            "entity embedding input exceeds context window — truncating"
-        );
-    }
-    tracing::debug!(
-        entity_name = %name,
-        context_len = truncated.len(),
-        "generating entity embedding"
-    );
-    generate_embedding(client, config, truncated).await
+    generate_embedding(client, config, &entity_embedding_text(name, entity_type)).await
 }
 
 /// Generate a 768-dimension embedding for episode content.
@@ -301,9 +288,7 @@ mod tests {
             .await;
 
         let (client, config) = test_config(&server.uri());
-        let result =
-            generate_entity_embedding(&client, &config, "Rust", "A systems programming language")
-                .await;
+        let result = generate_entity_embedding(&client, &config, "Rust", "technology").await;
 
         let vec = result.expect("should succeed");
         assert_eq!(vec.len(), 768);

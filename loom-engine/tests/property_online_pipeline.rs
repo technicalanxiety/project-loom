@@ -575,6 +575,7 @@ mod hard_exclusion_by_weight {
                 MemoryType::Episodic,
                 MemoryType::Semantic,
                 MemoryType::Procedural,
+                MemoryType::Summary,
             ][..],
         )
         .prop_map(|m| m.clone())
@@ -618,6 +619,21 @@ mod hard_exclusion_by_weight {
                     observation_count: 5,
                     namespace: "default".to_string(),
                 }),
+            ),
+            MemoryType::Summary => (
+                RetrievalProfile::FactLookup,
+                CandidatePayload::Summary(
+                    loom_engine::pipeline::online::retrieve::SummaryCandidate {
+                        summary_id: Uuid::new_v4(),
+                        subject_entity_id: Uuid::new_v4(),
+                        subject_name: "subject".to_string(),
+                        source_facts: vec![Uuid::new_v4()],
+                        summary_text: "summary".to_string(),
+                        fact_count: 1,
+                        evidence_status: "extracted".to_string(),
+                        namespace: "default".to_string(),
+                    },
+                ),
             ),
         };
 

@@ -24,9 +24,10 @@ ChatGPT's MCP support lives behind Developer Mode.
    select the Loom app.
 
 ChatGPT shows a confirmation dialog before any write (non-read-only)
-tool call. `loom_learn` is a write; `loom_think` and `loom_recall` are
-reads. Loom declares the `readOnlyHint` tool annotation so ChatGPT can
-distinguish them.
+tool call. `loom_learn` and `loom_forget` are writes (`loom_forget` is
+declared destructive); `loom_think` and `loom_recall` are reads. Loom
+declares the `readOnlyHint` and `destructiveHint` tool annotations so
+ChatGPT can distinguish them.
 
 The server hardcodes `ingestion_mode = live_mcp_capture` at the MCP
 boundary.

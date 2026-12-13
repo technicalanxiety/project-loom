@@ -171,7 +171,7 @@ async fn initialize_uses_default_version_when_client_omits() {
 // ===========================================================================
 
 #[tokio::test]
-async fn tools_list_returns_all_three_loom_tools() {
+async fn tools_list_returns_all_four_loom_tools() {
     let body = json!({
         "jsonrpc": "2.0",
         "id": 2,
@@ -183,12 +183,22 @@ async fn tools_list_returns_all_three_loom_tools() {
 
     let json = body_json(resp).await;
     let tools = json["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 3);
+    assert_eq!(tools.len(), 4);
 
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"loom_learn"));
     assert!(names.contains(&"loom_think"));
     assert!(names.contains(&"loom_recall"));
+    assert!(names.contains(&"loom_forget"));
+
+    // Clients (ChatGPT) gate confirmation dialogs on these hints.
+    let annotation = |name: &str, hint: &str| {
+        tools.iter().find(|t| t["name"] == name).unwrap()["annotations"][hint].as_bool()
+    };
+    assert_eq!(annotation("loom_think", "readOnlyHint"), Some(true));
+    assert_eq!(annotation("loom_recall", "readOnlyHint"), Some(true));
+    assert_eq!(annotation("loom_learn", "readOnlyHint"), Some(false));
+    assert_eq!(annotation("loom_forget", "destructiveHint"), Some(true));
 
     // Every tool must have an inputSchema with type=object.
     for tool in tools {

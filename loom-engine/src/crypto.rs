@@ -22,6 +22,10 @@ use std::sync::Once;
 pub fn ensure_crypto_provider() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
+        // rustls deprecated ring's provider (no post-quantum KX) in favour of
+        // aws-lc-rs. Loom deliberately stays on ring to avoid aws-lc-sys's
+        // C/CMake build; revisit if PQ key exchange becomes a requirement.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }

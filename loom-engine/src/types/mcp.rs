@@ -103,6 +103,23 @@ pub struct RecallRequest {
     pub include_historical: bool,
 }
 
+/// Request payload for the `loom_forget` endpoint. Exactly one of
+/// `episode_id` or `fact_id` must be set.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForgetRequest {
+    /// Namespace the item belongs to.
+    pub namespace: String,
+    /// Episode to purge, with cascade to knowledge derived only from it.
+    #[serde(default)]
+    pub episode_id: Option<Uuid>,
+    /// Single fact to delete.
+    #[serde(default)]
+    pub fact_id: Option<Uuid>,
+    /// Why it was forgotten; stored on the episode tombstone.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // Responses
 // ---------------------------------------------------------------------------

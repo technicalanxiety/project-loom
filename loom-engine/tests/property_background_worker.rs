@@ -292,6 +292,7 @@ mod extraction_metrics_completeness {
                     inserted_count: fact_count,
                     skipped_count: 0,
                     inserted_fact_ids: (0..fact_count).map(|_| Uuid::new_v4()).collect(),
+                    created_fact_ids: vec![],
                     predicate_validation: Some(PredicateValidationResult {
                         canonical_count: canonical,
                         custom_count: custom,

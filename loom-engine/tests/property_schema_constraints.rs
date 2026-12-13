@@ -37,7 +37,8 @@ const VALID_ENTITY_TYPES: &[&str] = &[
 /// Uses `DATABASE_URL` env var if set, otherwise falls back to the default
 /// test database URL for docker-compose.test.yml.
 async fn setup_test_pool() -> PgPool {
-    let db_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| DEFAULT_TEST_DB_URL.to_string());
+    let db_url =
+        std::env::var("DATABASE_URL_TEST").unwrap_or_else(|_| DEFAULT_TEST_DB_URL.to_string());
 
     let pool = PgPool::connect(&db_url)
         .await
@@ -109,8 +110,8 @@ mod episode_uniqueness {
                 // First insertion should succeed
                 let first_result = sqlx::query(
                     r#"
-                    INSERT INTO loom_episodes (source, source_event_id, content, content_hash, occurred_at, namespace)
-                    VALUES ($1, $2, $3, $4, $5, $6)
+                    INSERT INTO loom_episodes (source, source_event_id, content, content_hash, occurred_at, namespace, ingestion_mode)
+                    VALUES ($1, $2, $3, $4, $5, $6, 'live_mcp_capture')
                     RETURNING id
                     "#,
                 )
@@ -132,8 +133,8 @@ mod episode_uniqueness {
                 // Duplicate insertion with same (source, source_event_id) should fail
                 let duplicate_result = sqlx::query(
                     r#"
-                    INSERT INTO loom_episodes (source, source_event_id, content, content_hash, occurred_at, namespace)
-                    VALUES ($1, $2, $3, $4, $5, $6)
+                    INSERT INTO loom_episodes (source, source_event_id, content, content_hash, occurred_at, namespace, ingestion_mode)
+                    VALUES ($1, $2, $3, $4, $5, $6, 'live_mcp_capture')
                     RETURNING id
                     "#,
                 )

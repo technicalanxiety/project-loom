@@ -1,0 +1,933 @@
+//! Integration tests for the memory lifecycle (supersession, pruning,
+//! summary recall, forgetting), run against the real test database.
+//!
+//! Supersession and pruning both shipped with bugs that only show up
+//! against Postgres: pruning referenced a column `loom_procedures` does not
+//! have, and supersession retired facts for every predicate. These tests run
+//! the production functions end to end; do not replace them with simulated
+//! logic.
+//!
+//! Requires the test database to be running:
+//! ```sh
+//! docker compose -f docker-compose.test.yml up -d postgres-test
+//! ```
+
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use loom_engine::db::consolidation::insert_consolidation_log;
+use loom_engine::db::entities::{insert_entity, NewEntity};
+use loom_engine::db::facts::{get_fact_by_id, insert_fact, NewFact};
+use loom_engine::db::procedures::{insert_procedure, NewProcedure};
+use loom_engine::pipeline::offline::supersede::{
+    new_fact_details_from, resolve_supersessions_batch,
+};
+use loom_engine::types::fact::Fact;
+use loom_engine::worker::consolidator::run_pruning_phase;
+
+const DEFAULT_TEST_DB_URL: &str = "postgres://loom_test:loom_test@localhost:5433/loom_test";
+
+async fn setup_test_pool() -> PgPool {
+    let db_url =
+        std::env::var("DATABASE_URL_TEST").unwrap_or_else(|_| DEFAULT_TEST_DB_URL.to_string());
+    let pool = PgPool::connect(&db_url)
+        .await
+        .expect("Failed to connect to test database");
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .expect("Failed to run migrations");
+    pool
+}
+
+fn unique_ns() -> String {
+    format!("test-ns-{}", Uuid::new_v4())
+}
+
+async fn entity(pool: &PgPool, ns: &str, name: &str) -> Uuid {
+    insert_entity(
+        pool,
+        &NewEntity {
+            name: format!("{name}-{}", Uuid::new_v4()),
+            entity_type: "project".to_string(),
+            namespace: ns.to_string(),
+            properties: None,
+            source_episodes: None,
+        },
+    )
+    .await
+    .expect("insert entity")
+    .id
+}
+
+async fn fact(pool: &PgPool, ns: &str, subject: Uuid, predicate: &str, object: Uuid) -> Fact {
+    insert_fact(
+        pool,
+        &NewFact {
+            subject_id: subject,
+            predicate: predicate.to_string(),
+            object_id: object,
+            namespace: ns.to_string(),
+            source_episodes: vec![Uuid::new_v4()],
+            evidence_status: "extracted".to_string(),
+            evidence_strength: Some("explicit".to_string()),
+            properties: None,
+        },
+    )
+    .await
+    .expect("insert fact")
+    .fact
+}
+
+async fn reload(pool: &PgPool, id: Uuid) -> Fact {
+    get_fact_by_id(pool, id)
+        .await
+        .expect("get fact")
+        .expect("fact exists")
+}
+
+fn assert_current(f: &Fact) {
+    assert!(f.valid_until.is_none(), "fact {} should be current", f.id);
+    assert!(
+        f.superseded_by.is_none(),
+        "fact {} should not be superseded",
+        f.id
+    );
+    assert_ne!(f.evidence_status, "superseded");
+}
+
+// ---------------------------------------------------------------------------
+// Supersession
+// ---------------------------------------------------------------------------
+
+mod supersession {
+    use super::*;
+
+    #[tokio::test]
+    async fn cardinality_is_seeded() {
+        let pool = setup_test_pool().await;
+        let rows: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT predicate, single_valued FROM loom_predicates
+             WHERE predicate IN ('uses', 'depends_on', 'owned_by', 'replaced_by', 'scoped_as')",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("query predicates");
+
+        for (predicate, single) in rows {
+            let expected = matches!(predicate.as_str(), "owned_by" | "replaced_by" | "scoped_as");
+            assert_eq!(single, expected, "single_valued for {predicate}");
+        }
+    }
+
+    #[tokio::test]
+    async fn many_valued_predicate_keeps_both_facts() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let loom = entity(&pool, &ns, "Loom").await;
+        let postgres = entity(&pool, &ns, "PostgreSQL").await;
+        let rust = entity(&pool, &ns, "Rust").await;
+
+        let old = fact(&pool, &ns, loom, "uses", postgres).await;
+        let new = fact(&pool, &ns, loom, "uses", rust).await;
+
+        let count = resolve_supersessions_batch(&pool, &[new_fact_details_from(&new)])
+            .await
+            .expect("resolve");
+
+        assert_eq!(count, 0);
+        assert_current(&reload(&pool, old.id).await);
+        assert_current(&reload(&pool, new.id).await);
+    }
+
+    #[tokio::test]
+    async fn custom_predicate_is_many_valued() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let s = entity(&pool, &ns, "Subject").await;
+        let a = entity(&pool, &ns, "A").await;
+        let b = entity(&pool, &ns, "B").await;
+        let predicate = format!("custom_{}", Uuid::new_v4().simple());
+
+        let old = fact(&pool, &ns, s, &predicate, a).await;
+        let new = fact(&pool, &ns, s, &predicate, b).await;
+
+        resolve_supersessions_batch(&pool, &[new_fact_details_from(&new)])
+            .await
+            .expect("resolve");
+
+        assert_current(&reload(&pool, old.id).await);
+    }
+
+    #[tokio::test]
+    async fn single_valued_predicate_supersedes_prior_fact() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let service = entity(&pool, &ns, "Service").await;
+        let alice = entity(&pool, &ns, "Alice").await;
+        let bob = entity(&pool, &ns, "Bob").await;
+
+        let old = fact(&pool, &ns, service, "owned_by", alice).await;
+        let new = fact(&pool, &ns, service, "owned_by", bob).await;
+
+        let count = resolve_supersessions_batch(&pool, &[new_fact_details_from(&new)])
+            .await
+            .expect("resolve");
+
+        assert_eq!(count, 1);
+        let old = reload(&pool, old.id).await;
+        assert_eq!(old.superseded_by, Some(new.id));
+        assert_eq!(old.evidence_status, "superseded");
+        assert!(old.valid_until.is_some());
+        assert_current(&reload(&pool, new.id).await);
+    }
+
+    #[tokio::test]
+    async fn same_batch_siblings_do_not_supersede_each_other() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let service = entity(&pool, &ns, "Service").await;
+        let alice = entity(&pool, &ns, "Alice").await;
+        let bob = entity(&pool, &ns, "Bob").await;
+
+        // Both from one extraction, even on a single-valued predicate.
+        let a = fact(&pool, &ns, service, "owned_by", alice).await;
+        let b = fact(&pool, &ns, service, "owned_by", bob).await;
+
+        let count = resolve_supersessions_batch(
+            &pool,
+            &[new_fact_details_from(&a), new_fact_details_from(&b)],
+        )
+        .await
+        .expect("resolve");
+
+        assert_eq!(count, 0);
+        assert_current(&reload(&pool, a.id).await);
+        assert_current(&reload(&pool, b.id).await);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pruning
+// ---------------------------------------------------------------------------
+
+mod pruning {
+    use super::*;
+
+    async fn procedure(pool: &PgPool, ns: &str, days_since_observed: i32) -> Uuid {
+        let p = insert_procedure(
+            pool,
+            &NewProcedure {
+                pattern: format!("pattern-{}", Uuid::new_v4()),
+                category: None,
+                namespace: ns.to_string(),
+                source_episodes: vec![Uuid::new_v4()],
+                evidence_status: "extracted".to_string(),
+                confidence: 0.3,
+            },
+        )
+        .await
+        .expect("insert procedure");
+
+        sqlx::query(
+            "UPDATE loom_procedures
+             SET last_observed = now() - (INTERVAL '1 day' * $2)
+             WHERE id = $1",
+        )
+        .bind(p.id)
+        .bind(days_since_observed as i64)
+        .execute(pool)
+        .await
+        .expect("age procedure");
+        p.id
+    }
+
+    async fn is_deleted(pool: &PgPool, table: &str, id: Uuid) -> bool {
+        let sql = match table {
+            "loom_procedures" => "SELECT deleted_at IS NOT NULL FROM loom_procedures WHERE id = $1",
+            "loom_summaries" => "SELECT deleted_at IS NOT NULL FROM loom_summaries WHERE id = $1",
+            other => panic!("is_deleted: unsupported table {other}"),
+        };
+        sqlx::query_scalar::<_, bool>(sql)
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("read deleted_at")
+    }
+
+    #[tokio::test]
+    async fn pruning_cycle_runs_every_step_and_logs() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+
+        let stale_proc = procedure(&pool, &ns, 100).await;
+        let fresh_proc = procedure(&pool, &ns, 10).await;
+
+        let stale_conflict: Uuid = sqlx::query_scalar(
+            "INSERT INTO loom_resolution_conflicts
+               (entity_name, entity_type, namespace, candidates, created_at)
+             VALUES ('X', 'project', $1, '[]'::jsonb, now() - INTERVAL '61 days')
+             RETURNING id",
+        )
+        .bind(&ns)
+        .fetch_one(&pool)
+        .await
+        .expect("insert conflict");
+
+        let subject = entity(&pool, &ns, "Subject").await;
+        let stale_summary: Uuid = sqlx::query_scalar(
+            "INSERT INTO loom_summaries
+               (namespace, subject_entity_id, summary_text, source_facts, fact_count,
+                synthesis_model, synthesis_prompt_ver, invalidated_at)
+             VALUES ($1, $2, 'summary', '{}', 0, 'test', 'test', now() - INTERVAL '31 days')
+             RETURNING id",
+        )
+        .bind(&ns)
+        .bind(subject)
+        .fetch_one(&pool)
+        .await
+        .expect("insert summary");
+
+        let log = run_pruning_phase(&pool, &ns, 90, 60, 30).await;
+
+        assert_eq!(log.error_detail, None, "pruning reported errors");
+        assert_eq!(log.procedures_pruned, Some(1));
+        assert_eq!(log.conflicts_resolved, Some(1));
+        assert_eq!(log.summaries_invalidated, Some(1));
+
+        assert!(is_deleted(&pool, "loom_procedures", stale_proc).await);
+        assert!(!is_deleted(&pool, "loom_procedures", fresh_proc).await);
+        assert!(is_deleted(&pool, "loom_summaries", stale_summary).await);
+        let resolved: bool =
+            sqlx::query_scalar("SELECT resolved FROM loom_resolution_conflicts WHERE id = $1")
+                .bind(stale_conflict)
+                .fetch_one(&pool)
+                .await
+                .expect("read conflict");
+        assert!(resolved);
+
+        let row = insert_consolidation_log(&pool, &log)
+            .await
+            .expect("pruning log insert");
+        assert_eq!(row.status, "completed");
+        assert!(row.completed_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn failed_run_is_logged_as_failed() {
+        let pool = setup_test_pool().await;
+        let mut log = run_pruning_phase(&pool, &unique_ns(), 90, 60, 30).await;
+        log.error_detail = Some("procedures: simulated".to_string());
+
+        let row = insert_consolidation_log(&pool, &log)
+            .await
+            .expect("log insert");
+        assert_eq!(row.status, "failed");
+        assert_eq!(row.error_detail.as_deref(), Some("procedures: simulated"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Summary recall
+// ---------------------------------------------------------------------------
+
+mod summary_recall {
+    use super::*;
+    use loom_engine::pipeline::online::retrieve::{
+        execute_profiles, CandidatePayload, MemoryType, RetrievalProfile,
+    };
+    use loom_engine::types::classification::TaskClass;
+    use pgvector::Vector;
+
+    /// A unit vector along one axis, so cosine similarity is exact.
+    fn axis(i: usize) -> Vector {
+        let mut v = vec![0.0f32; 768];
+        v[i] = 1.0;
+        Vector::from(v)
+    }
+
+    async fn summary(
+        pool: &PgPool,
+        ns: &str,
+        subject: Uuid,
+        embedding: Vector,
+        invalidated: bool,
+    ) -> Uuid {
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO loom_summaries
+               (namespace, subject_entity_id, summary_text, source_facts, fact_count,
+                synthesis_model, synthesis_prompt_ver, invalidated_at)
+             VALUES ($1, $2, 'Loom is a Rust engine backed by PostgreSQL.', '{}', 2,
+                     'test', 'test', CASE WHEN $3 THEN now() END)
+             RETURNING id",
+        )
+        .bind(ns)
+        .bind(subject)
+        .bind(invalidated)
+        .fetch_one(pool)
+        .await
+        .expect("insert summary");
+        sqlx::query("INSERT INTO loom_summary_state (summary_id, embedding, token_count) VALUES ($1, $2, 20)")
+            .bind(id)
+            .bind(embedding)
+            .execute(pool)
+            .await
+            .expect("insert summary state");
+        id
+    }
+
+    #[tokio::test]
+    async fn fact_lookup_returns_current_summaries_only() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let loom = entity(&pool, &ns, "Loom").await;
+
+        let current = summary(&pool, &ns, loom, axis(0), false).await;
+        let invalidated = summary(&pool, &ns, loom, axis(0), true).await;
+
+        let result = execute_profiles(
+            &pool,
+            &[RetrievalProfile::FactLookup],
+            &axis(0),
+            &ns,
+            &["Loom".to_string()],
+            &TaskClass::Architecture,
+        )
+        .await
+        .expect("execute profiles");
+
+        let summaries: Vec<_> = result
+            .candidates
+            .iter()
+            .filter(|c| c.memory_type == MemoryType::Summary)
+            .collect();
+        assert_eq!(summaries.len(), 1, "exactly the current summary");
+        assert_eq!(summaries[0].id, current);
+        assert_ne!(summaries[0].id, invalidated);
+        match &summaries[0].payload {
+            CandidatePayload::Summary(s) => assert!(s.subject_name.starts_with("Loom")),
+            other => panic!("expected summary payload, got {other:?}"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Forgetting
+// ---------------------------------------------------------------------------
+
+mod forgetting {
+    use super::*;
+    use loom_engine::db::episodes::{insert_episode, NewEpisode};
+    use loom_engine::db::forget::{forget_episode, forget_fact, ForgetError};
+
+    async fn episode(pool: &PgPool, ns: &str, content: &str) -> Uuid {
+        insert_episode(
+            pool,
+            &NewEpisode {
+                source: "test".to_string(),
+                source_id: None,
+                source_event_id: Some(format!("evt-{}", Uuid::new_v4())),
+                content: content.to_string(),
+                content_hash: format!("hash-{}", Uuid::new_v4()),
+                occurred_at: chrono::Utc::now(),
+                namespace: ns.to_string(),
+                metadata: Some(serde_json::json!({"session": "secret-session"})),
+                participants: Some(vec!["jason".to_string()]),
+                ingestion_mode: "live_mcp_capture".to_string(),
+                parser_version: None,
+                parser_source_schema: None,
+            },
+        )
+        .await
+        .expect("insert episode")
+        .id
+    }
+
+    async fn entity_from(pool: &PgPool, ns: &str, name: &str, episodes: Vec<Uuid>) -> Uuid {
+        insert_entity(
+            pool,
+            &NewEntity {
+                name: format!("{name}-{}", Uuid::new_v4()),
+                entity_type: "technology".to_string(),
+                namespace: ns.to_string(),
+                properties: None,
+                source_episodes: Some(episodes),
+            },
+        )
+        .await
+        .expect("insert entity")
+        .id
+    }
+
+    async fn fact_from(
+        pool: &PgPool,
+        ns: &str,
+        subject: Uuid,
+        object: Uuid,
+        episodes: Vec<Uuid>,
+    ) -> Uuid {
+        insert_fact(
+            pool,
+            &NewFact {
+                subject_id: subject,
+                predicate: "uses".to_string(),
+                object_id: object,
+                namespace: ns.to_string(),
+                source_episodes: episodes,
+                evidence_status: "extracted".to_string(),
+                evidence_strength: None,
+                properties: None,
+            },
+        )
+        .await
+        .expect("insert fact")
+        .fact
+        .id
+    }
+
+    async fn summary_citing(pool: &PgPool, ns: &str, subject: Uuid, facts: &[Uuid]) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO loom_summaries
+               (namespace, subject_entity_id, summary_text, source_facts, fact_count,
+                synthesis_model, synthesis_prompt_ver)
+             VALUES ($1, $2, 'summary', $3, $4, 'test', 'test')
+             RETURNING id",
+        )
+        .bind(ns)
+        .bind(subject)
+        .bind(facts)
+        .bind(facts.len() as i32)
+        .fetch_one(pool)
+        .await
+        .expect("insert summary")
+    }
+
+    #[tokio::test]
+    async fn forgetting_an_episode_purges_content_and_cascades() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let forgotten = episode(&pool, &ns, "Loom uses a secret database").await;
+        let kept = episode(&pool, &ns, "Loom uses Rust").await;
+
+        let loom = entity_from(&pool, &ns, "Loom", vec![forgotten, kept]).await;
+        let secret_db = entity_from(&pool, &ns, "SecretDB", vec![forgotten]).await;
+        let rust = entity_from(&pool, &ns, "Rust", vec![kept]).await;
+
+        let sole = fact_from(&pool, &ns, loom, secret_db, vec![forgotten]).await;
+        let shared = fact_from(&pool, &ns, loom, rust, vec![forgotten, kept]).await;
+        let summary = summary_citing(&pool, &ns, loom, &[sole, shared]).await;
+
+        let report = forget_episode(&pool, &ns, forgotten, "user asked")
+            .await
+            .expect("forget");
+
+        assert_eq!(report.episodes_purged, 1);
+        assert_eq!(report.facts_deleted, 1);
+        assert_eq!(report.facts_detached, 1);
+        assert_eq!(report.summaries_invalidated, 1);
+        assert_eq!(report.entities_deleted, 1);
+
+        let (content, has_embedding, metadata, participants, reason): (
+            String,
+            bool,
+            serde_json::Value,
+            Option<Vec<String>>,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT content, embedding IS NOT NULL, metadata, participants, deletion_reason
+             FROM loom_episodes WHERE id = $1 AND deleted_at IS NOT NULL",
+        )
+        .bind(forgotten)
+        .fetch_one(&pool)
+        .await
+        .expect("tombstone row");
+        assert_eq!(content, "");
+        assert!(!has_embedding);
+        assert_eq!(metadata, serde_json::json!({}));
+        assert_eq!(participants, None);
+        assert_eq!(reason.as_deref(), Some("user asked"));
+
+        assert!(reload(&pool, sole).await.deleted_at.is_some());
+        let shared = reload(&pool, shared).await;
+        assert!(shared.deleted_at.is_none());
+        assert_eq!(shared.source_episodes, vec![kept]);
+
+        let invalidated: bool = sqlx::query_scalar(
+            "SELECT invalidated_at IS NOT NULL FROM loom_summaries WHERE id = $1",
+        )
+        .bind(summary)
+        .fetch_one(&pool)
+        .await
+        .expect("summary");
+        assert!(invalidated);
+
+        let deleted: Vec<(Uuid, bool)> = sqlx::query_as(
+            "SELECT id, deleted_at IS NOT NULL FROM loom_entities WHERE id = ANY($1)",
+        )
+        .bind(vec![loom, secret_db, rust])
+        .fetch_all(&pool)
+        .await
+        .expect("entities");
+        for (id, is_deleted) in deleted {
+            assert_eq!(is_deleted, id == secret_db, "entity {id}");
+        }
+
+        // Forgetting twice is a clean not-found, not a silent success.
+        assert!(matches!(
+            forget_episode(&pool, &ns, forgotten, "again").await,
+            Err(ForgetError::NotFound(..))
+        ));
+    }
+
+    #[tokio::test]
+    async fn forgetting_respects_namespace_isolation() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let ep = episode(&pool, &ns, "private").await;
+
+        assert!(matches!(
+            forget_episode(&pool, &unique_ns(), ep, "wrong ns").await,
+            Err(ForgetError::NotFound(..))
+        ));
+
+        let content: String = sqlx::query_scalar("SELECT content FROM loom_episodes WHERE id = $1")
+            .bind(ep)
+            .fetch_one(&pool)
+            .await
+            .expect("episode");
+        assert_eq!(content, "private");
+    }
+
+    #[tokio::test]
+    async fn episode_mid_processing_is_refused() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let ep = episode(&pool, &ns, "in flight").await;
+        sqlx::query("UPDATE loom_episodes SET processing_status = 'processing' WHERE id = $1")
+            .bind(ep)
+            .execute(&pool)
+            .await
+            .expect("mark processing");
+
+        assert!(matches!(
+            forget_episode(&pool, &ns, ep, "too soon").await,
+            Err(ForgetError::Processing(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn forgetting_a_fact_invalidates_its_summaries() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let a = entity(&pool, &ns, "A").await;
+        let b = entity(&pool, &ns, "B").await;
+        let f = fact(&pool, &ns, a, "uses", b).await;
+        let summary = summary_citing(&pool, &ns, a, &[f.id]).await;
+
+        let report = forget_fact(&pool, &ns, f.id).await.expect("forget fact");
+        assert_eq!(report.facts_deleted, 1);
+        assert_eq!(report.summaries_invalidated, 1);
+        assert!(reload(&pool, f.id).await.deleted_at.is_some());
+
+        let invalidated: bool = sqlx::query_scalar(
+            "SELECT invalidated_at IS NOT NULL FROM loom_summaries WHERE id = $1",
+        )
+        .bind(summary)
+        .fetch_one(&pool)
+        .await
+        .expect("summary");
+        assert!(invalidated);
+
+        assert!(matches!(
+            forget_fact(&pool, &ns, f.id).await,
+            Err(ForgetError::NotFound(..))
+        ));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fact embeddings
+// ---------------------------------------------------------------------------
+
+mod fact_embeddings {
+    use super::*;
+    use loom_engine::config::LlmConfig;
+    use loom_engine::llm::client::LlmClient;
+    use loom_engine::pipeline::offline::extract::embed_pending_facts;
+    use loom_engine::pipeline::offline::state::initialize_fact_serving_state;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// Fact lookup retrieval only sees facts with a serving embedding. The
+    /// pipeline used to initialize serving state without one, so fact lookup
+    /// returned nothing in production.
+    #[tokio::test]
+    async fn extraction_embeds_facts_for_fact_lookup() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let a = entity(&pool, &ns, "Loom").await;
+        let b = entity(&pool, &ns, "Rust").await;
+        let f = fact(&pool, &ns, a, "implemented_by", b).await;
+        initialize_fact_serving_state(&pool, &[f.id])
+            .await
+            .expect("init state");
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{ "embedding": vec![0.01f32; 768] }]
+            })))
+            .mount(&server)
+            .await;
+        let config = LlmConfig {
+            ollama_url: server.uri(),
+            extraction_model: "test".to_string(),
+            classification_model: "test".to_string(),
+            embedding_model: "nomic-embed-text".to_string(),
+            azure_openai_url: None,
+            azure_openai_key: None,
+        };
+        let client = LlmClient::new(&config).expect("client");
+
+        let embedded = embed_pending_facts(&pool, &client, &config, &ns)
+            .await
+            .expect("embed");
+        assert_eq!(embedded, 1);
+
+        let has_embedding: bool = sqlx::query_scalar(
+            "SELECT embedding IS NOT NULL FROM loom_fact_state WHERE fact_id = $1",
+        )
+        .bind(f.id)
+        .fetch_one(&pool)
+        .await
+        .expect("fact state");
+        assert!(has_embedding);
+
+        // Nothing left to embed: the next run does no work.
+        let again = embed_pending_facts(&pool, &client, &config, &ns)
+            .await
+            .expect("embed again");
+        assert_eq!(again, 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entity resolution
+// ---------------------------------------------------------------------------
+
+mod entity_resolution {
+    use super::*;
+    use loom_engine::config::LlmConfig;
+    use loom_engine::llm::client::LlmClient;
+    use loom_engine::pipeline::offline::resolve::resolve_entity;
+    use loom_engine::types::entity::ExtractedEntity;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// An embedder that returns the same vector for every input: the worst
+    /// case, where every candidate scores a perfect 1.0.
+    async fn constant_embedder() -> (MockServer, LlmClient, LlmConfig) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{ "embedding": vec![0.01f32; 768] }]
+            })))
+            .mount(&server)
+            .await;
+        let config = LlmConfig {
+            ollama_url: server.uri(),
+            extraction_model: "test".to_string(),
+            classification_model: "test".to_string(),
+            embedding_model: "nomic-embed-text".to_string(),
+            azure_openai_url: None,
+            azure_openai_key: None,
+        };
+        let client = LlmClient::new(&config).expect("client");
+        (server, client, config)
+    }
+
+    fn extracted(name: &str) -> ExtractedEntity {
+        ExtractedEntity {
+            name: name.to_string(),
+            entity_type: "technology".to_string(),
+            aliases: vec![],
+            properties: serde_json::json!({}),
+        }
+    }
+
+    /// Regression: "a React app served by Caddy" merged Caddy into React
+    /// because both embedded as near-identical. Two names the extractor
+    /// emitted for one episode are two entities, whatever the similarity.
+    #[tokio::test]
+    async fn same_episode_entities_never_merge() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let (_server, client, config) = constant_embedder().await;
+        let episode = Uuid::new_v4();
+
+        let react = resolve_entity(&pool, &client, &config, &extracted("React"), episode, &ns)
+            .await
+            .expect("resolve React");
+        let caddy = resolve_entity(&pool, &client, &config, &extracted("Caddy"), episode, &ns)
+            .await
+            .expect("resolve Caddy");
+
+        assert_eq!(caddy.method, "new");
+        assert_ne!(caddy.entity_id, react.entity_id);
+    }
+
+    /// The guard is per episode: semantic resolution still merges across
+    /// episodes, and a merge does not reset the existing entity's state.
+    #[tokio::test]
+    async fn cross_episode_semantic_merge_keeps_serving_state() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let (_server, client, config) = constant_embedder().await;
+
+        let k8s = resolve_entity(
+            &pool,
+            &client,
+            &config,
+            &extracted("Kubernetes"),
+            Uuid::new_v4(),
+            &ns,
+        )
+        .await
+        .expect("resolve Kubernetes");
+        sqlx::query(
+            "UPDATE loom_entity_state SET salience_score = 0.9, access_count = 7 WHERE entity_id = $1",
+        )
+        .bind(k8s.entity_id)
+        .execute(&pool)
+        .await
+        .expect("bump state");
+
+        let second = Uuid::new_v4();
+        let merged = resolve_entity(&pool, &client, &config, &extracted("K8s"), second, &ns)
+            .await
+            .expect("resolve K8s");
+        assert_eq!(merged.method, "semantic");
+        assert_eq!(merged.entity_id, k8s.entity_id);
+
+        let (salience, access, episodes): (f64, i32, Vec<Uuid>) = sqlx::query_as(
+            "SELECT es.salience_score, es.access_count, e.source_episodes
+             FROM loom_entities e JOIN loom_entity_state es ON es.entity_id = e.id
+             WHERE e.id = $1",
+        )
+        .bind(k8s.entity_id)
+        .fetch_one(&pool)
+        .await
+        .expect("entity state");
+        assert!((salience - 0.9).abs() < 1e-9);
+        assert_eq!(access, 7);
+        assert!(episodes.contains(&second));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// One current fact per triple
+// ---------------------------------------------------------------------------
+
+mod fact_merge {
+    use super::*;
+    use loom_engine::db::forget::forget_episode;
+
+    fn new_fact(ns: &str, s: Uuid, o: Uuid, episode: Uuid, strength: &str) -> NewFact {
+        NewFact {
+            subject_id: s,
+            predicate: "uses".to_string(),
+            object_id: o,
+            namespace: ns.to_string(),
+            source_episodes: vec![episode],
+            evidence_status: "extracted".to_string(),
+            evidence_strength: Some(strength.to_string()),
+            properties: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn restated_fact_merges_sources_into_one_row() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let loom = entity(&pool, &ns, "Loom").await;
+        let pg = entity(&pool, &ns, "PostgreSQL").await;
+        let (ep1, ep2) = (Uuid::new_v4(), Uuid::new_v4());
+
+        let first = insert_fact(&pool, &new_fact(&ns, loom, pg, ep1, "implied"))
+            .await
+            .expect("first");
+        let second = insert_fact(&pool, &new_fact(&ns, loom, pg, ep2, "explicit"))
+            .await
+            .expect("second");
+        // A retry of episode 2 changes nothing.
+        let retry = insert_fact(&pool, &new_fact(&ns, loom, pg, ep2, "explicit"))
+            .await
+            .expect("retry");
+
+        assert!(first.created);
+        assert!(!second.created);
+        assert!(!retry.created);
+        assert_eq!(second.fact.id, first.fact.id);
+        assert_eq!(retry.fact.source_episodes, vec![ep1, ep2]);
+        assert_eq!(retry.fact.evidence_strength.as_deref(), Some("explicit"));
+
+        let current: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM loom_facts
+             WHERE namespace = $1 AND deleted_at IS NULL AND valid_until IS NULL",
+        )
+        .bind(&ns)
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+        assert_eq!(current, 1);
+    }
+
+    /// With sources merged, forgetting one of two episodes that stated a fact
+    /// keeps the fact and only drops that episode from its provenance.
+    #[tokio::test]
+    async fn forgetting_one_source_keeps_a_corroborated_fact() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let mut episodes = Vec::new();
+        for text in ["Loom uses PostgreSQL", "Loom still uses PostgreSQL"] {
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO loom_episodes
+                   (source, content, content_hash, occurred_at, namespace, ingestion_mode)
+                 VALUES ('test', $1, $2, now(), $3, 'live_mcp_capture')
+                 RETURNING id",
+            )
+            .bind(text)
+            .bind(format!("hash-{}", Uuid::new_v4()))
+            .bind(&ns)
+            .fetch_one(&pool)
+            .await
+            .expect("episode");
+            episodes.push(id);
+        }
+        let loom = entity(&pool, &ns, "Loom").await;
+        let pg = entity(&pool, &ns, "PostgreSQL").await;
+        for &ep in &episodes {
+            insert_fact(&pool, &new_fact(&ns, loom, pg, ep, "explicit"))
+                .await
+                .expect("insert");
+        }
+
+        let report = forget_episode(&pool, &ns, episodes[0], "test")
+            .await
+            .expect("forget");
+        assert_eq!(report.facts_deleted, 0);
+        assert_eq!(report.facts_detached, 1);
+
+        let sources: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT source_episodes FROM loom_facts
+             WHERE namespace = $1 AND deleted_at IS NULL",
+        )
+        .bind(&ns)
+        .fetch_one(&pool)
+        .await
+        .expect("fact");
+        assert_eq!(sources, vec![episodes[1]]);
+    }
+}

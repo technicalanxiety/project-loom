@@ -23,7 +23,8 @@ const DEFAULT_TEST_DB_URL: &str = "postgres://loom_test:loom_test@localhost:5433
 /// Uses `DATABASE_URL` env var if set, otherwise falls back to the default
 /// test database URL for docker-compose.test.yml.
 async fn setup_test_pool() -> PgPool {
-    let db_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| DEFAULT_TEST_DB_URL.to_string());
+    let db_url =
+        std::env::var("DATABASE_URL_TEST").unwrap_or_else(|_| DEFAULT_TEST_DB_URL.to_string());
 
     let pool = PgPool::connect(&db_url)
         .await
@@ -343,6 +344,7 @@ mod entity_embedding_similarity {
             &ns,
             0.5, // low threshold to ensure we find it
             10,
+            None,
         )
         .await
         .expect("similarity query");
@@ -395,6 +397,7 @@ mod entity_embedding_similarity {
             &ns,
             0.92, // high threshold
             10,
+            None,
         )
         .await
         .expect("similarity query");
@@ -464,7 +467,8 @@ mod fact_supersession {
             },
         )
         .await
-        .expect("insert old fact");
+        .expect("insert old fact")
+        .fact;
 
         assert!(
             old_fact.valid_until.is_none(),
@@ -490,7 +494,8 @@ mod fact_supersession {
             },
         )
         .await
-        .expect("insert new fact");
+        .expect("insert new fact")
+        .fact;
 
         // Supersede the old fact
         let superseded = supersede_fact(&pool, old_fact.id, new_fact.id)
@@ -539,7 +544,8 @@ mod fact_supersession {
             },
         )
         .await
-        .expect("insert old fact");
+        .expect("insert old fact")
+        .fact;
 
         let new_fact = insert_fact(
             &pool,
@@ -555,7 +561,8 @@ mod fact_supersession {
             },
         )
         .await
-        .expect("insert new fact");
+        .expect("insert new fact")
+        .fact;
 
         supersede_fact(&pool, old_fact.id, new_fact.id)
             .await
@@ -724,7 +731,8 @@ mod soft_deletion_filtering {
             },
         )
         .await
-        .expect("insert fact");
+        .expect("insert fact")
+        .fact;
 
         // Verify fact appears in queries
         let before_ns = query_current_facts_by_namespace(&pool, &ns, 100)

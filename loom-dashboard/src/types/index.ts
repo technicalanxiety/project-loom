@@ -383,6 +383,16 @@ export interface RequeueAllFailedResponse {
   requeued: number;
 }
 
+/** What a forget request removed (mirrors `db::forget::ForgetReport`). */
+export interface ForgetReport {
+  episodes_purged: number;
+  facts_deleted: number;
+  facts_detached: number;
+  summaries_invalidated: number;
+  procedures_deleted: number;
+  entities_deleted: number;
+}
+
 // ---------------------------------------------------------------------------
 // Benchmark types
 // ---------------------------------------------------------------------------

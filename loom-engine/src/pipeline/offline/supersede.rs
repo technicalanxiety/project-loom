@@ -1,7 +1,9 @@
 //! Fact supersession detection and resolution.
 //!
-//! When a new fact contradicts an existing fact (same subject + predicate +
-//! namespace, different object), the old fact is superseded: its `valid_until`
+//! Supersession applies only to single-valued predicates
+//! (`loom_predicates.single_valued`). When a new fact contradicts an existing
+//! fact (same subject + single-valued predicate + namespace, different
+//! object), the old fact is superseded: its `valid_until`
 //! is set to the new fact's `valid_from`, `superseded_by` points to the new
 //! fact, and `evidence_status` becomes `'superseded'`.
 //!
@@ -13,8 +15,9 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::db::facts::{self, FactError};
 use crate::db::entities;
+use crate::db::facts::{self, FactError};
+use crate::db::predicates::{self, PredicateError};
 use crate::types::fact::Fact;
 
 /// Errors that can occur during supersession resolution.
@@ -23,6 +26,9 @@ pub enum SupersedeError {
     /// An underlying fact database error.
     #[error("fact database error: {0}")]
     Fact(#[from] FactError),
+    /// An underlying predicate registry error.
+    #[error("predicate database error: {0}")]
+    Predicate(#[from] PredicateError),
 }
 
 /// Details of a new fact needed for supersession checks.
@@ -46,6 +52,10 @@ pub struct NewFactDetails {
 }
 
 /// Resolve supersessions for a single new fact.
+///
+/// Does nothing unless the fact's predicate is single-valued. Facts in
+/// `batch_fact_ids` (siblings from the same extraction) are never
+/// superseded: two objects named in one episode are both meant to be true.
 ///
 /// Queries existing current facts (where `valid_until IS NULL` and
 /// `deleted_at IS NULL`) that share the same `(subject_id, predicate,
@@ -73,6 +83,7 @@ pub struct NewFactDetails {
 pub async fn resolve_supersessions(
     pool: &PgPool,
     new_fact: &NewFactDetails,
+    batch_fact_ids: &[Uuid],
 ) -> Result<usize, SupersedeError> {
     let Some(current_new_fact) = facts::get_fact_by_id(pool, new_fact.fact_id).await? else {
         tracing::debug!(
@@ -90,6 +101,10 @@ pub async fn resolve_supersessions(
         return Ok(0);
     }
 
+    if !predicates::is_single_valued(pool, &current_new_fact.predicate).await? {
+        return Ok(0);
+    }
+
     // Query current facts with same (subject_id, predicate, namespace).
     let existing = facts::query_facts_by_subject_and_predicate(
         pool,
@@ -103,7 +118,7 @@ pub async fn resolve_supersessions(
 
     for old_fact in &existing {
         // Skip the new fact itself (if it was already inserted).
-        if old_fact.id == new_fact.fact_id {
+        if old_fact.id == new_fact.fact_id || batch_fact_ids.contains(&old_fact.id) {
             continue;
         }
 
@@ -177,9 +192,10 @@ pub async fn resolve_supersessions_batch(
     new_facts: &[NewFactDetails],
 ) -> Result<usize, SupersedeError> {
     let mut total_superseded: usize = 0;
+    let batch_fact_ids: Vec<Uuid> = new_facts.iter().map(|f| f.fact_id).collect();
 
     for new_fact in new_facts {
-        let count = resolve_supersessions(pool, new_fact).await?;
+        let count = resolve_supersessions(pool, new_fact, &batch_fact_ids).await?;
         total_superseded += count;
     }
 

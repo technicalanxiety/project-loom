@@ -87,6 +87,7 @@ pub fn weight_for_memory_type(class: &TaskClass, memory_type: &MemoryType) -> f6
         MemoryType::Episodic => w.episodic,
         MemoryType::Semantic | MemoryType::Graph => w.semantic,
         MemoryType::Procedural => w.procedural,
+        MemoryType::Summary => w.summary,
     }
 }
 
@@ -126,6 +127,7 @@ pub fn apply_weights(
                 MemoryType::Episodic => weights.episodic,
                 MemoryType::Semantic | MemoryType::Graph => weights.semantic,
                 MemoryType::Procedural => weights.procedural,
+                MemoryType::Summary => weights.summary,
             };
 
             // Hard-exclude candidates with weight 0.0.
@@ -206,7 +208,9 @@ mod tests {
             MemoryType::Episodic => {
                 crate::pipeline::online::retrieve::RetrievalProfile::EpisodeRecall
             }
-            MemoryType::Semantic => crate::pipeline::online::retrieve::RetrievalProfile::FactLookup,
+            MemoryType::Semantic | MemoryType::Summary => {
+                crate::pipeline::online::retrieve::RetrievalProfile::FactLookup
+            }
             MemoryType::Graph => {
                 crate::pipeline::online::retrieve::RetrievalProfile::GraphNeighborhood
             }
@@ -239,6 +243,8 @@ mod tests {
                     entity_type: "service".to_string(),
                     fact_id: None,
                     predicate: None,
+                    subject_name: None,
+                    object_name: None,
                     hop_depth: 1,
                 })
             }
@@ -248,6 +254,18 @@ mod tests {
                 observation_count: 5,
                 namespace: "default".to_string(),
             }),
+            MemoryType::Summary => {
+                CandidatePayload::Summary(crate::pipeline::online::retrieve::SummaryCandidate {
+                    summary_id: Uuid::new_v4(),
+                    subject_entity_id: Uuid::new_v4(),
+                    subject_name: "subject".to_string(),
+                    source_facts: vec![Uuid::new_v4()],
+                    summary_text: "summary".to_string(),
+                    fact_count: 1,
+                    evidence_status: "extracted".to_string(),
+                    namespace: "default".to_string(),
+                })
+            }
         };
 
         RetrievalCandidate {

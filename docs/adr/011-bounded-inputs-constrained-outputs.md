@@ -119,13 +119,14 @@ into individual byte tokens (4 tokens per char). A single halving
 brings any 8 K-char input to ≤ 4,096 tokens, safely under the 8,192
 token window regardless of encoding.
 
-**Entity embedding truncation.** `generate_entity_embedding` assembles
-`"{name}: {context}"` where `context` is the source episode content.
-Episode content is unbounded; the composed string is now truncated to
-`EMBED_CHAR_LIMIT` before the call, applying the same Layer A cap as
-episode embeddings. Without this, Pass 3 semantic matching and the
-serving-state update in `update_serving_state_and_link` could pass an
-arbitrarily long episode as the entity's embedding context.
+**Entity embedding truncation.** *Superseded by migration 022.*
+`generate_entity_embedding` used to assemble `"{name}: {context}"` with
+the whole source episode as context, truncated to `EMBED_CHAR_LIMIT`. It
+now embeds `"{name} ({entity_type})"`, which is bounded by construction:
+the episode context made every entity from one episode embed as
+near-identical, so Pass 3 merged distinct entities (Caddy into React at
+0.98 similarity) while real aliases scored ~0.68. See ADR-012,
+"Entity and fact identity".
 
 The truncation is a *representational* decision — what the embedding
 model sees as input. The episode's `content` column remains verbatim,

@@ -4,7 +4,7 @@ use axum::{
     extract::DefaultBodyLimit,
     http::StatusCode,
     middleware,
-    routing::{any, get, post},
+    routing::{any, delete, get, post},
     Router,
 };
 use std::net::SocketAddr;
@@ -31,7 +31,9 @@ mod worker;
 
 use api::auth::require_bearer_token;
 use api::dashboard;
-use api::mcp::{handle_loom_learn, handle_loom_recall, handle_loom_think, AppState};
+use api::mcp::{
+    handle_loom_forget, handle_loom_learn, handle_loom_recall, handle_loom_think, AppState,
+};
 use api::mcp_rpc::handle_mcp_rpc;
 use api::rest::{handle_api_learn, handle_github_webhook, handle_health};
 use worker::{processor, scheduler};
@@ -134,6 +136,7 @@ async fn main() {
         .route("/mcp/loom_learn", post(handle_loom_learn))
         .route("/mcp/loom_think", post(handle_loom_think))
         .route("/mcp/loom_recall", post(handle_loom_recall))
+        .route("/mcp/loom_forget", post(handle_loom_forget))
         .layer(DefaultBodyLimit::max(INGEST_BODY_LIMIT_BYTES))
         .layer(middleware::from_fn_with_state(
             bearer_token.clone(),
@@ -278,6 +281,14 @@ async fn main() {
         .route(
             "/dashboard/api/episodes/{id}/requeue",
             post(dashboard::handle_requeue_episode),
+        )
+        .route(
+            "/dashboard/api/episodes/{id}",
+            delete(dashboard::handle_forget_episode),
+        )
+        .route(
+            "/dashboard/api/facts/{id}",
+            delete(dashboard::handle_forget_fact),
         )
         .route(
             "/dashboard/api/benchmarks",

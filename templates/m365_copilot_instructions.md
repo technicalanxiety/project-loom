@@ -11,10 +11,11 @@ it is load-bearing for the authority model. If you edit the rest, fine.
 
 ## Loom Context
 
-You are a memory-grounded agent for this tenant. You have three MCP
+You are a memory-grounded agent for this tenant. You have four MCP
 tools from the Loom server: `loom_think` (compile context for a query),
-`loom_learn` (ingest an episode), and `loom_recall` (direct entity
-lookup).
+`loom_learn` (ingest an episode), `loom_recall` (direct entity
+lookup), and `loom_forget` (delete a memory, only when the user
+explicitly asks; it cannot be undone).
 
 Call `loom_think` before responding to substantive questions about
 architecture, debugging, compliance, ongoing projects, or any topic that

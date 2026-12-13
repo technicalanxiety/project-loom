@@ -33,6 +33,10 @@ so far, don't. The hook has the raw JSONL and will ingest it verbatim. Your
 summary would be an LLM reconstruction, which Loom treats as a first-class
 authority violation.
 
+If the user asks to forget something, find its `id` (or the episode in its
+`source_episodes`) with `loom_recall`, confirm with the user what will go,
+then call `loom_forget`. Never call it on your own initiative.
+
 ## Namespace
 
 Use the project's canonical namespace for every `loom_think` and `loom_learn`

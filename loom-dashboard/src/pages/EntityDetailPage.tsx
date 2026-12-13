@@ -6,10 +6,24 @@
  * visualization using the loom_traverse data.
  */
 import type React from 'react';
+import { useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { getEntityDetail, getEntityGraph } from '../api/client';
+import { forgetEpisode, forgetFact, getEntityDetail, getEntityGraph } from '../api/client';
 import { useApi } from '../hooks/useApi';
-import type { GraphEdge, GraphNode } from '../types';
+import type { ForgetReport, GraphEdge, GraphNode } from '../types';
+
+/** One-line description of what a forget request removed. */
+function describeReport(r: ForgetReport): string {
+  const parts = [
+    r.episodes_purged && `${r.episodes_purged} episode purged`,
+    r.facts_deleted && `${r.facts_deleted} fact(s) deleted`,
+    r.facts_detached && `${r.facts_detached} fact(s) detached`,
+    r.summaries_invalidated && `${r.summaries_invalidated} summary(ies) invalidated`,
+    r.procedures_deleted && `${r.procedures_deleted} procedure(s) deleted`,
+    r.entities_deleted && `${r.entities_deleted} entity(ies) deleted`,
+  ].filter(Boolean);
+  return parts.length > 0 ? `Forgotten: ${parts.join(', ')}.` : 'Nothing to forget.';
+}
 
 // ---------------------------------------------------------------------------
 // Graph neighborhood sub-component
@@ -194,12 +208,38 @@ export const EntityDetailPage: React.FC = () => {
   const { id } = useParams<{ id: string }>();
   // biome-ignore lint/style/noNonNullAssertion: id guaranteed by route param
   const entityId = id!;
-  const { data, loading, error } = useApi(() => getEntityDetail(entityId), [entityId]);
+  const { data, loading, error, refetch } = useApi(() => getEntityDetail(entityId), [entityId]);
   const {
     data: graph,
     loading: graphLoading,
     error: graphError,
+    refetch: refetchGraph,
   } = useApi(() => getEntityGraph(entityId), [entityId]);
+  const [forgetStatus, setForgetStatus] = useState<string | null>(null);
+
+  async function runForget(action: () => Promise<ForgetReport>) {
+    try {
+      setForgetStatus(describeReport(await action()));
+      refetch();
+      refetchGraph();
+    } catch (e) {
+      setForgetStatus(`Forget failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  function handleForgetFact(factId: string, namespace: string) {
+    if (!window.confirm('Forget this fact? This cannot be undone.')) return;
+    void runForget(() => forgetFact(factId, namespace));
+  }
+
+  function handleForgetEpisode(episodeId: string, namespace: string) {
+    const reason = window.prompt(
+      'Forget this episode? Its content is purged and facts known only from it are deleted. ' +
+        'This cannot be undone.\n\nReason (optional):',
+    );
+    if (reason === null) return;
+    void runForget(() => forgetEpisode(episodeId, namespace, reason || undefined));
+  }
 
   return (
     <div>
@@ -214,6 +254,11 @@ export const EntityDetailPage: React.FC = () => {
 
       {loading && <p className="loading">Loading…</p>}
       {error && <p className="error">{error}</p>}
+      {forgetStatus && (
+        <p className="card" role="status">
+          {forgetStatus}
+        </p>
+      )}
 
       {data && (
         <>
@@ -240,9 +285,24 @@ export const EntityDetailPage: React.FC = () => {
               <dd>{data.aliases.length > 0 ? data.aliases.join(', ') : '—'}</dd>
               <dt style={{ fontWeight: 600 }}>Source Episodes</dt>
               <dd>
-                {data.source_episodes && data.source_episodes.length > 0
-                  ? `${data.source_episodes.length} episode(s)`
-                  : '—'}
+                {data.source_episodes && data.source_episodes.length > 0 ? (
+                  <ul style={{ listStyle: 'none', margin: 0, padding: 0 }}>
+                    {data.source_episodes.map((episodeId) => (
+                      <li key={episodeId} style={{ marginBottom: '0.25rem' }}>
+                        <code style={{ fontSize: '0.8rem' }}>{episodeId}</code>{' '}
+                        <button
+                          type="button"
+                          onClick={() => handleForgetEpisode(episodeId, data.namespace)}
+                          aria-label={`Forget episode ${episodeId}`}
+                        >
+                          Forget
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  '—'
+                )}
               </dd>
               <dt style={{ fontWeight: 600 }}>Created</dt>
               <dd>{new Date(data.created_at).toLocaleString()}</dd>
@@ -278,6 +338,9 @@ export const EntityDetailPage: React.FC = () => {
                       <th style={{ padding: '0.5rem' }}>Valid From</th>
                       <th style={{ padding: '0.5rem' }}>Valid Until</th>
                       <th style={{ padding: '0.5rem' }}>Tier</th>
+                      <th style={{ padding: '0.5rem' }}>
+                        <span className="sr-only">Actions</span>
+                      </th>
                     </tr>
                   </thead>
                   <tbody>
@@ -317,6 +380,15 @@ export const EntityDetailPage: React.FC = () => {
                           {f.valid_until ? new Date(f.valid_until).toLocaleDateString() : '—'}
                         </td>
                         <td style={{ padding: '0.5rem' }}>{f.tier ?? '—'}</td>
+                        <td style={{ padding: '0.5rem' }}>
+                          <button
+                            type="button"
+                            onClick={() => handleForgetFact(f.id, f.namespace)}
+                            aria-label={`Forget fact ${f.subject_name} ${f.predicate} ${f.object_name}`}
+                          >
+                            Forget
+                          </button>
+                        </td>
                       </tr>
                     ))}
                   </tbody>

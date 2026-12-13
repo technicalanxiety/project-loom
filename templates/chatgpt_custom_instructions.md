@@ -35,8 +35,9 @@ When invoking `loom_learn`, omit the `ingestion_mode` field — the Loom
 server will hardcode it to `live_mcp_capture` at the MCP boundary.
 
 If a tool call is a write (modifying state on the Loom server), ChatGPT
-will show a confirmation dialog. `loom_learn` is a write; `loom_think`
-and `loom_recall` are reads.
+will show a confirmation dialog. `loom_learn` and `loom_forget` are writes;
+`loom_think` and `loom_recall` are reads. Call `loom_forget` only when the
+user explicitly asks to forget or delete a memory; it cannot be undone.
 
 <!-- Replace with your actual namespace: -->
 Namespace: `your-project-namespace`

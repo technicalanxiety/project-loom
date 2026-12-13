@@ -6,6 +6,7 @@ pub mod dashboard;
 pub mod entities;
 pub mod episodes;
 pub mod facts;
+pub mod forget;
 pub mod pool;
 pub mod predicates;
 pub mod procedures;

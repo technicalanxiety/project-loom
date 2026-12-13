@@ -132,7 +132,15 @@ pub async fn extract_entities(
         )
         .await?;
 
-    let extraction: ExtractionResponse = deserialize_response(&response, "entity extraction")?;
+    let mut extraction: ExtractionResponse = deserialize_response(&response, "entity extraction")?;
+
+    for entity in &mut extraction.entities {
+        entity.name = normalize_entity_name(&entity.name);
+        for alias in &mut entity.aliases {
+            *alias = normalize_entity_name(alias);
+        }
+        entity.aliases.retain(|a| !a.is_empty());
+    }
 
     // Validate: every entity must have a non-empty name.
     for (i, entity) in extraction.entities.iter().enumerate() {
@@ -153,6 +161,15 @@ pub async fn extract_entities(
         entities: extraction.entities,
         model: model.clone(),
     })
+}
+
+/// Strip whitespace and stray quote/comma characters an LLM can leave at
+/// the edges of a name (e.g. `Jason',`). Interior characters are kept, so
+/// `O'Brien` survives.
+fn normalize_entity_name(name: &str) -> String {
+    name.trim()
+        .trim_matches(|c: char| matches!(c, '\'' | '"' | '`' | ',' | ';') || c.is_whitespace())
+        .to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -395,6 +412,30 @@ fn strip_code_fences(s: &str) -> &str {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn normalize_entity_name_strips_edge_punctuation_only() {
+        assert_eq!(normalize_entity_name("Jason',"), "Jason");
+        assert_eq!(normalize_entity_name("  \"Loom\" "), "Loom");
+        assert_eq!(normalize_entity_name("O'Brien"), "O'Brien");
+        assert_eq!(normalize_entity_name("','"), "");
+    }
+
+    #[test]
+    fn entity_schema_keeps_declaration_order() {
+        // Ollama emits keys in schema order; name must precede entity_type
+        // or generation degrades (dropped entities, mangled names).
+        let schema = serde_json::to_value(schema_for!(ExtractedEntity)).unwrap();
+        let keys: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["name", "entity_type", "aliases"]);
+    }
+
+    #[test]
+    fn fact_schema_keeps_subject_before_object() {
+        let schema = serde_json::to_value(schema_for!(ExtractedFact)).unwrap();
+        let keys: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
+        assert_eq!(&keys[..3], ["subject", "predicate", "object"]);
+    }
 
     // -- sanitize_schema_for_ollama -----------------------------------------
 

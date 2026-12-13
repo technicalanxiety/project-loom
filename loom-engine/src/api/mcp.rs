@@ -45,7 +45,8 @@ use crate::types::classification::TaskClass;
 use crate::types::compilation::OutputFormat;
 use crate::types::ingestion::IngestionMode;
 use crate::types::mcp::{
-    LearnRequest, LearnResponse, RecallRequest, RecallResponse, ThinkRequest, ThinkResponse,
+    ForgetRequest, LearnRequest, LearnResponse, RecallRequest, RecallResponse, ThinkRequest,
+    ThinkResponse,
 };
 
 // ---------------------------------------------------------------------------
@@ -90,6 +91,12 @@ pub enum McpError {
 
     #[error("service unavailable: {0}")]
     ServiceUnavailable(String),
+
+    #[error("not found: {0}")]
+    NotFound(String),
+
+    #[error("conflict: {0}")]
+    Conflict(String),
 }
 
 impl IntoResponse for McpError {
@@ -97,6 +104,8 @@ impl IntoResponse for McpError {
         let status = match &self {
             McpError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
             McpError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            McpError::NotFound(_) => StatusCode::NOT_FOUND,
+            McpError::Conflict(_) => StatusCode::CONFLICT,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let body = serde_json::json!({ "error": self.to_string() });
@@ -465,6 +474,51 @@ pub async fn handle_loom_think(
 // 15.3 — loom_recall
 // ---------------------------------------------------------------------------
 
+/// Handle a `loom_forget` request.
+///
+/// Forgets exactly one episode or one fact in a namespace. An episode is
+/// purged (its words are overwritten, a tombstone stays for audit) and the
+/// cascade removes knowledge derived only from it; see
+/// [`crate::db::forget`].
+pub async fn handle_loom_forget(
+    State(state): State<AppState>,
+    Json(req): Json<ForgetRequest>,
+) -> Result<Json<crate::db::forget::ForgetReport>, McpError> {
+    use crate::db::forget::{self, ForgetError};
+
+    if req.namespace.trim().is_empty() {
+        return Err(McpError::InvalidRequest(
+            "namespace must not be empty".into(),
+        ));
+    }
+
+    let result = match (req.episode_id, req.fact_id) {
+        (Some(episode_id), None) => {
+            let reason = req
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .unwrap_or("forgotten on request");
+            forget::forget_episode(&state.pools.offline, &req.namespace, episode_id, reason).await
+        }
+        (None, Some(fact_id)) => {
+            forget::forget_fact(&state.pools.offline, &req.namespace, fact_id).await
+        }
+        _ => {
+            return Err(McpError::InvalidRequest(
+                "provide exactly one of episode_id or fact_id".into(),
+            ))
+        }
+    };
+
+    result.map(Json).map_err(|e| match e {
+        ForgetError::NotFound(..) => McpError::NotFound(e.to_string()),
+        ForgetError::Processing(_) => McpError::Conflict(e.to_string()),
+        ForgetError::Sqlx(_) => McpError::Database(e.to_string()),
+    })
+}
+
 /// Handle a `loom_recall` request.
 ///
 /// Direct fact lookup for named entities. Bypasses intent classification and
@@ -557,7 +611,9 @@ async fn resolve_entity_ids(
     Ok(ids)
 }
 
-/// Fetch all facts for an entity including historical (superseded/deleted).
+/// Fetch all facts for an entity including superseded ones. Soft-deleted
+/// facts are excluded: deletion only happens through `loom_forget`, and a
+/// forgotten fact must not come back through recall.
 async fn fetch_all_facts_by_entity(
     pool: &sqlx::PgPool,
     entity_id: Uuid,
@@ -569,6 +625,7 @@ async fn fetch_all_facts_by_entity(
         FROM loom_facts
         WHERE (subject_id = $1 OR object_id = $1)
           AND namespace = $2
+          AND deleted_at IS NULL
         "#,
     )
     .bind(entity_id)

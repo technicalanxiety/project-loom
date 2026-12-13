@@ -31,8 +31,10 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::api::mcp::{handle_loom_learn, handle_loom_recall, handle_loom_think, AppState};
-use crate::types::mcp::{LearnRequest, RecallRequest, ThinkRequest};
+use crate::api::mcp::{
+    handle_loom_forget, handle_loom_learn, handle_loom_recall, handle_loom_think, AppState,
+};
+use crate::types::mcp::{ForgetRequest, LearnRequest, RecallRequest, ThinkRequest};
 
 // ---------------------------------------------------------------------------
 // JSON-RPC 2.0 envelope types
@@ -163,6 +165,7 @@ fn tools_catalog() -> Value {
         "tools": [
             {
                 "name": "loom_learn",
+                "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true },
                 "description": "Ingest an interaction episode into Loom memory. Stores the episode and returns immediately; entity + fact extraction runs asynchronously in the offline pipeline. The `content` parameter MUST be verbatim — a transcript excerpt, quoted user prose, or raw source material. Never summaries, paraphrases, or reconstructions. The server hardcodes ingestion_mode to live_mcp_capture on this transport; clients cannot override it.",
                 "inputSchema": {
                     "type": "object",
@@ -203,6 +206,7 @@ fn tools_catalog() -> Value {
             },
             {
                 "name": "loom_think",
+                "annotations": { "readOnlyHint": true },
                 "description": "Compile a context package for a query. Runs the full online pipeline: intent classification → retrieval-profile selection → parallel retrieval → 4-dimension ranking → compilation. Returns the assembled context, its token count, and a compilation ID that can be used to audit the retrieval decisions in the Loom dashboard.",
                 "inputSchema": {
                     "type": "object",
@@ -230,6 +234,7 @@ fn tools_catalog() -> Value {
             },
             {
                 "name": "loom_recall",
+                "annotations": { "readOnlyHint": true },
                 "description": "Direct fact lookup for named entities. Bypasses intent classification and retrieval profiles. Returns raw facts with provenance — useful when you already know which entity you care about and want its current (or historical) relationships.",
                 "inputSchema": {
                     "type": "object",
@@ -246,10 +251,39 @@ fn tools_catalog() -> Value {
                         "include_historical": {
                             "type": "boolean",
                             "default": false,
-                            "description": "Include superseded and soft-deleted facts."
+                            "description": "Include superseded facts. Forgotten facts are never returned."
                         }
                     },
                     "required": ["entity_names", "namespace"]
+                }
+            },
+            {
+                "name": "loom_forget",
+                "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false },
+                "description": "Forget something on the user's explicit request. Provide exactly one of episode_id (purges the episode's verbatim content and removes facts, procedures and entities known only from it) or fact_id (deletes that one fact). Find ids with loom_recall, which returns facts with their id and source_episodes. Only call this when the user asks to forget, delete or remove a memory; it cannot be undone.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": {
+                            "type": "string",
+                            "description": "Namespace the memory belongs to."
+                        },
+                        "episode_id": {
+                            "type": "string",
+                            "format": "uuid",
+                            "description": "Episode to purge."
+                        },
+                        "fact_id": {
+                            "type": "string",
+                            "format": "uuid",
+                            "description": "Single fact to delete."
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "Why it is being forgotten, in the user's words. Stored on the episode tombstone."
+                        }
+                    },
+                    "required": ["namespace"]
                 }
             }
         ]
@@ -403,6 +437,18 @@ async fn dispatch_tool_call(state: AppState, id: Value, params: Option<Value>) -
                 Err(err) => tool_error(id, err.to_string()),
             }
         }
+        "loom_forget" => {
+            let forget_req: ForgetRequest = match serde_json::from_value(params.arguments) {
+                Ok(r) => r,
+                Err(e) => {
+                    return tool_error(id, format!("invalid arguments for loom_forget: {e}"));
+                }
+            };
+            match handle_loom_forget(State(state), Json(forget_req)).await {
+                Ok(Json(resp)) => tool_ok(id, &resp),
+                Err(err) => tool_error(id, err.to_string()),
+            }
+        }
         other => tool_error(id, format!("unknown tool: {other}")),
     }
 }
@@ -505,14 +551,15 @@ mod tests {
     // -- Tool catalog shape -------------------------------------------------
 
     #[test]
-    fn tools_catalog_lists_three_tools() {
+    fn tools_catalog_lists_four_tools() {
         let catalog = tools_catalog();
         let tools = catalog["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 3);
+        assert_eq!(tools.len(), 4);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"loom_learn"));
         assert!(names.contains(&"loom_think"));
         assert!(names.contains(&"loom_recall"));
+        assert!(names.contains(&"loom_forget"));
     }
 
     #[test]

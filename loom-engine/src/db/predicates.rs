@@ -101,6 +101,19 @@ pub async fn find_canonical_predicate(
     Ok(row)
 }
 
+/// Whether a predicate holds one value at a time, so a newer fact with the
+/// same subject retires the old one. Predicates outside the canonical
+/// registry are many-valued.
+pub async fn is_single_valued(pool: &PgPool, predicate: &str) -> Result<bool, PredicateError> {
+    let single: Option<bool> =
+        sqlx::query_scalar("SELECT single_valued FROM loom_predicates WHERE predicate = $1")
+            .bind(predicate)
+            .fetch_optional(pool)
+            .await?;
+
+    Ok(single.unwrap_or(false))
+}
+
 // ---------------------------------------------------------------------------
 // Usage tracking
 // ---------------------------------------------------------------------------

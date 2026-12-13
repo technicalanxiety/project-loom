@@ -81,9 +81,7 @@ pub async fn run_consolidation_phase(
 
     // Synthesize summaries for each cluster
     for cluster in clusters {
-        match synthesize_cluster(pool, llm, &cluster, &config.synthesis_model)
-            .await
-        {
+        match synthesize_cluster(pool, llm, &cluster, &config.synthesis_model).await {
             Ok(ConsolidationResult::Created(_)) => {
                 summaries_created += 1;
             }
@@ -221,7 +219,12 @@ async fn synthesize_cluster(
 
     // Load and format consolidation prompt
     let system_prompt = include_str!("../../prompts/consolidation.txt");
-    let user_prompt = format_consolidation_prompt(&cluster.entity_name, &cluster.entity_type, &cluster.namespace, &fact_list);
+    let user_prompt = format_consolidation_prompt(
+        &cluster.entity_name,
+        &cluster.entity_type,
+        &cluster.namespace,
+        &fact_list,
+    );
 
     // Call LLM
     let response = llm
@@ -289,35 +292,97 @@ async fn synthesize_cluster(
 // ---------------------------------------------------------------------------
 
 /// Run the pruning phase: delete stale procedures, auto-resolve conflicts, clean summaries.
+///
+/// The three steps are independent: a failure in one is recorded in
+/// `error_detail` and the others still run. The returned log is always
+/// written, so a partial failure is visible as a `'failed'` run with the
+/// counts that did succeed.
 pub async fn run_pruning_phase(
     pool: &PgPool,
     namespace: &str,
     procedure_ttl_days: i32,
     conflict_ttl_days: i32,
     summary_ttl_days: i32,
-) -> Result<consolidation::NewConsolidationLog, ConsolidationError> {
+) -> consolidation::NewConsolidationLog {
     let start = Instant::now();
+    let mut errors: Vec<String> = Vec::new();
 
-    // Prune stale procedures
-    let procedures_pruned = procedures::delete_stale_procedures(pool, namespace, procedure_ttl_days)
-        .await
-        .map_err(|e| ConsolidationError::Database(e.to_string()))?;
+    let procedures_pruned =
+        match procedures::delete_stale_procedures(pool, namespace, procedure_ttl_days).await {
+            Ok(n) => Some(n as i32),
+            Err(e) => {
+                tracing::warn!(
+                    namespace = %namespace,
+                    error = %e,
+                    "pruning: stale procedure deletion failed"
+                );
+                errors.push(format!("procedures: {e}"));
+                None
+            }
+        };
 
-    // Auto-resolve stale conflicts
-    let conflicts = entities::query_unresolved_conflicts_due(pool, namespace, conflict_ttl_days)
-        .await
-        .map_err(|e| ConsolidationError::Database(e.to_string()))?;
+    let conflicts_resolved =
+        match auto_resolve_stale_conflicts(pool, namespace, conflict_ttl_days).await {
+            Ok(n) => Some(n),
+            Err(e) => {
+                tracing::warn!(
+                    namespace = %namespace,
+                    error = %e,
+                    "pruning: conflict auto-resolve failed"
+                );
+                errors.push(format!("conflicts: {e}"));
+                None
+            }
+        };
 
-    let mut conflicts_resolved = 0;
-    for conflict in conflicts {
-        entities::auto_resolve_conflict(pool, conflict.id)
-            .await
-            .map_err(|e| ConsolidationError::Database(e.to_string()))?;
-        conflicts_resolved += 1;
+    let summaries_invalidated =
+        match delete_long_invalidated_summaries(pool, namespace, summary_ttl_days).await {
+            Ok(n) => Some(n),
+            Err(e) => {
+                tracing::warn!(
+                    namespace = %namespace,
+                    error = %e,
+                    "pruning: invalidated summary cleanup failed"
+                );
+                errors.push(format!("summaries: {e}"));
+                None
+            }
+        };
+
+    consolidation::NewConsolidationLog {
+        namespace: namespace.to_string(),
+        run_type: "pruning".to_string(),
+        clusters_found: None,
+        summaries_created: None,
+        summaries_refreshed: None,
+        procedures_pruned,
+        conflicts_resolved,
+        summaries_invalidated,
+        error_detail: (!errors.is_empty()).then(|| errors.join("; ")),
+        duration_ms: Some(start.elapsed().as_millis() as i32),
     }
+}
 
-    // Soft-delete long-invalidated summaries
-    let summaries_invalidated = sqlx::query_scalar::<_, i64>(
+async fn auto_resolve_stale_conflicts(
+    pool: &PgPool,
+    namespace: &str,
+    ttl_days: i32,
+) -> Result<i32, entities::EntityError> {
+    let conflicts = entities::query_unresolved_conflicts_due(pool, namespace, ttl_days).await?;
+    let mut resolved = 0;
+    for conflict in conflicts {
+        entities::auto_resolve_conflict(pool, conflict.id).await?;
+        resolved += 1;
+    }
+    Ok(resolved)
+}
+
+async fn delete_long_invalidated_summaries(
+    pool: &PgPool,
+    namespace: &str,
+    ttl_days: i32,
+) -> Result<i32, sqlx::Error> {
+    let result = sqlx::query(
         r#"
         UPDATE loom_summaries
         SET deleted_at = now()
@@ -325,30 +390,13 @@ pub async fn run_pruning_phase(
           AND invalidated_at IS NOT NULL
           AND invalidated_at < now() - (INTERVAL '1 day' * $2)
           AND deleted_at IS NULL
-        RETURNING id
         "#,
     )
     .bind(namespace)
-    .bind(summary_ttl_days as i64)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| ConsolidationError::Database(e.to_string()))?
-    .len() as i32;
-
-    let duration_ms = start.elapsed().as_millis() as i32;
-
-    Ok(consolidation::NewConsolidationLog {
-        namespace: namespace.to_string(),
-        run_type: "pruning".to_string(),
-        clusters_found: None,
-        summaries_created: None,
-        summaries_refreshed: None,
-        procedures_pruned: Some(procedures_pruned as i32),
-        conflicts_resolved: Some(conflicts_resolved),
-        summaries_invalidated: Some(summaries_invalidated),
-        error_detail: None,
-        duration_ms: Some(duration_ms),
-    })
+    .bind(ttl_days as i64)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() as i32)
 }
 
 // ---------------------------------------------------------------------------

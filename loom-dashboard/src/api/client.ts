@@ -19,6 +19,7 @@ import type {
   EntitySummary,
   ExtractionMetrics,
   FactSummary,
+  ForgetReport,
   GraphResponse,
   HotTierMetrics,
   IngestionDistributionMetrics,
@@ -251,6 +252,30 @@ export async function requeueAllFailedEpisodes(): Promise<RequeueAllFailedRespon
 }
 
 // ---------------------------------------------------------------------------
+// Forgetting
+// ---------------------------------------------------------------------------
+
+/**
+ * Purge an episode: its verbatim content is overwritten and knowledge
+ * derived only from it (facts, procedures, entities) is deleted. Cannot be
+ * undone.
+ */
+export async function forgetEpisode(
+  id: string,
+  namespace: string,
+  reason?: string,
+): Promise<ForgetReport> {
+  return fetchJson<ForgetReport>(`/episodes/${id}${qs({ namespace, reason })}`, {
+    method: 'DELETE',
+  });
+}
+
+/** Delete a single fact and invalidate summaries that cite it. */
+export async function forgetFact(id: string, namespace: string): Promise<ForgetReport> {
+  return fetchJson<ForgetReport>(`/facts/${id}${qs({ namespace })}`, { method: 'DELETE' });
+}
+
+// ---------------------------------------------------------------------------
 // Benchmark endpoints
 // ---------------------------------------------------------------------------
 
@@ -289,9 +314,11 @@ export async function cancelBenchmark(id: string): Promise<CancelBenchmarkRespon
 // ---------------------------------------------------------------------------
 
 /** Fetch consolidation health metrics for a namespace. */
-export async function getConsolidationHealth(namespace: string): Promise<ConsolidationHealthResponse> {
+export async function getConsolidationHealth(
+  namespace: string,
+): Promise<ConsolidationHealthResponse> {
   return fetchJson<ConsolidationHealthResponse>(
-    `/consolidation/health/${encodeURIComponent(namespace)}`
+    `/consolidation/health/${encodeURIComponent(namespace)}`,
   );
 }
 

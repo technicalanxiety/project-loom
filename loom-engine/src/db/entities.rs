@@ -186,7 +186,8 @@ pub async fn query_entities_by_alias(
 ///
 /// Joins `loom_entity_state` with `loom_entities` and ranks by cosine
 /// similarity using the `<=>` operator. Filters by entity_type, namespace,
-/// and a minimum similarity threshold. Excludes soft-deleted entities.
+/// and a minimum similarity threshold. Excludes soft-deleted entities, and
+/// with `exclude_episode` set, entities already linked to that episode.
 /// Used as Pass 3 of the three-pass entity resolution algorithm.
 pub async fn query_entities_by_embedding_similarity(
     pool: &PgPool,
@@ -195,6 +196,7 @@ pub async fn query_entities_by_embedding_similarity(
     namespace: &str,
     threshold: f64,
     limit: i64,
+    exclude_episode: Option<Uuid>,
 ) -> Result<Vec<EntityWithScore>, EntityError> {
     let rows = sqlx::query_as::<_, EntityWithScore>(
         r#"
@@ -207,6 +209,7 @@ pub async fn query_entities_by_embedding_similarity(
           AND e.deleted_at IS NULL
           AND es.embedding IS NOT NULL
           AND 1.0 - (es.embedding <=> $1::vector) >= $4
+          AND ($6::uuid IS NULL OR NOT ($6 = ANY(COALESCE(e.source_episodes, ARRAY[]::uuid[]))))
         ORDER BY es.embedding <=> $1::vector ASC
         LIMIT $5
         "#,
@@ -216,6 +219,7 @@ pub async fn query_entities_by_embedding_similarity(
     .bind(namespace)
     .bind(threshold)
     .bind(limit)
+    .bind(exclude_episode)
     .fetch_all(pool)
     .await?;
 
@@ -450,7 +454,10 @@ pub struct NewSummary {
 ///
 /// Creates a summary record with synthesis metadata. The database assigns
 /// id, created_at, and refreshed_at via defaults.
-pub async fn insert_summary(pool: &PgPool, summary: &NewSummary) -> Result<crate::types::summary::KnowledgeSummary, EntityError> {
+pub async fn insert_summary(
+    pool: &PgPool,
+    summary: &NewSummary,
+) -> Result<crate::types::summary::KnowledgeSummary, EntityError> {
     use crate::types::summary::KnowledgeSummary;
 
     let row = sqlx::query_as::<_, KnowledgeSummary>(
@@ -481,11 +488,14 @@ pub async fn insert_summary(pool: &PgPool, summary: &NewSummary) -> Result<crate
 /// Fetch a knowledge summary by its UUID.
 ///
 /// Returns `None` if no summary with the given id exists or if it's soft-deleted.
-pub async fn get_summary_by_id(pool: &PgPool, id: Uuid) -> Result<Option<crate::types::summary::KnowledgeSummary>, EntityError> {
+pub async fn get_summary_by_id(
+    pool: &PgPool,
+    id: Uuid,
+) -> Result<Option<crate::types::summary::KnowledgeSummary>, EntityError> {
     use crate::types::summary::KnowledgeSummary;
 
     let row = sqlx::query_as::<_, KnowledgeSummary>(
-        "SELECT * FROM loom_summaries WHERE id = $1 AND deleted_at IS NULL"
+        "SELECT * FROM loom_summaries WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -577,7 +587,10 @@ pub async fn query_summaries_by_namespace(
 /// Mark a summary as invalidated when one of its source facts is superseded.
 ///
 /// Sets `invalidated_at = now()` for all summaries that reference the given fact ID.
-pub async fn invalidate_summaries_by_fact(pool: &PgPool, fact_id: Uuid) -> Result<u64, EntityError> {
+pub async fn invalidate_summaries_by_fact(
+    pool: &PgPool,
+    fact_id: Uuid,
+) -> Result<u64, EntityError> {
     let result = sqlx::query(
         r#"
         UPDATE loom_summaries
@@ -636,11 +649,14 @@ pub async fn update_summary_state(
 /// Soft-delete a knowledge summary.
 ///
 /// Sets `deleted_at = now()`. The row remains queryable for audit purposes.
-pub async fn soft_delete_summary(pool: &PgPool, id: Uuid) -> Result<crate::types::summary::KnowledgeSummary, EntityError> {
+pub async fn soft_delete_summary(
+    pool: &PgPool,
+    id: Uuid,
+) -> Result<crate::types::summary::KnowledgeSummary, EntityError> {
     use crate::types::summary::KnowledgeSummary;
 
     let row = sqlx::query_as::<_, KnowledgeSummary>(
-        "UPDATE loom_summaries SET deleted_at = now() WHERE id = $1 RETURNING *"
+        "UPDATE loom_summaries SET deleted_at = now() WHERE id = $1 RETURNING *",
     )
     .bind(id)
     .fetch_one(pool)

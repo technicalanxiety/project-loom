@@ -199,6 +199,8 @@ pub enum MemoryType {
     Graph,
     /// A procedural pattern.
     Procedural,
+    /// A consolidated knowledge summary (a compressed cluster of facts).
+    Summary,
 }
 
 impl std::fmt::Display for MemoryType {
@@ -208,6 +210,7 @@ impl std::fmt::Display for MemoryType {
             Self::Episodic => "episodic",
             Self::Graph => "graph",
             Self::Procedural => "procedural",
+            Self::Summary => "summary",
         };
         write!(f, "{s}")
     }
@@ -287,6 +290,11 @@ pub struct GraphCandidate {
     pub entity_type: String,
     pub fact_id: Option<Uuid>,
     pub predicate: Option<String>,
+    /// Subject name of the connecting fact. The reached entity can be
+    /// either end of that fact, so both ends are carried explicitly.
+    pub subject_name: Option<String>,
+    /// Object name of the connecting fact.
+    pub object_name: Option<String>,
     pub hop_depth: i32,
 }
 
@@ -306,6 +314,12 @@ pub struct SummaryCandidate {
     pub summary_id: Uuid,
     /// The subject entity this summary describes.
     pub subject_entity_id: Uuid,
+    /// Name of the subject entity, for rendering.
+    pub subject_name: String,
+    /// Facts the summary was synthesized from. Compile drops these facts
+    /// when the summary is in the package so the same knowledge is not
+    /// sent twice.
+    pub source_facts: Vec<Uuid>,
     /// The consolidated summary text.
     pub summary_text: String,
     /// Number of facts this summary was synthesized from.
@@ -439,9 +453,86 @@ pub async fn execute_fact_lookup(
                 provenance_mode,
             }
         })
-        .collect();
+        .collect::<Vec<_>>();
+
+    // Summaries are compressed facts, so they are retrieved under the
+    // fact_lookup profile rather than competing for a profile slot.
+    let mut candidates = candidates;
+    candidates.extend(execute_summary_lookup(pool, query_embedding, namespace).await?);
 
     Ok(candidates)
+}
+
+/// Maximum summaries returned alongside fact_lookup.
+const SUMMARY_LOOKUP_LIMIT: i64 = 5;
+
+/// Retrieve current knowledge summaries by embedding similarity.
+///
+/// Excludes invalidated summaries (a source fact was superseded) and
+/// soft-deleted ones, per ADR-012.
+pub async fn execute_summary_lookup(
+    pool: &PgPool,
+    query_embedding: &Vector,
+    namespace: &str,
+) -> Result<Vec<RetrievalCandidate>, RetrievalError> {
+    let rows = sqlx::query_as::<_, SummaryWithScore>(
+        r#"
+        SELECT s.id, s.subject_entity_id, e.name AS subject_name, s.summary_text,
+               s.source_facts, s.fact_count, s.evidence_status, s.namespace,
+               1.0 - (ss.embedding <=> $1::vector) AS similarity
+        FROM loom_summaries s
+        JOIN loom_summary_state ss ON ss.summary_id = s.id
+        JOIN loom_entities e ON e.id = s.subject_entity_id
+        WHERE s.namespace = $2
+          AND s.invalidated_at IS NULL
+          AND s.deleted_at IS NULL
+          AND e.deleted_at IS NULL
+          AND ss.embedding IS NOT NULL
+        ORDER BY ss.embedding <=> $1::vector ASC
+        LIMIT $3
+        "#,
+    )
+    .bind(query_embedding)
+    .bind(namespace)
+    .bind(SUMMARY_LOOKUP_LIMIT)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| RetrievalCandidate {
+            id: row.id,
+            score: row.similarity,
+            source_profile: RetrievalProfile::FactLookup,
+            memory_type: MemoryType::Summary,
+            payload: CandidatePayload::Summary(SummaryCandidate {
+                summary_id: row.id,
+                subject_entity_id: row.subject_entity_id,
+                subject_name: row.subject_name,
+                source_facts: row.source_facts,
+                summary_text: row.summary_text,
+                fact_count: row.fact_count,
+                evidence_status: row.evidence_status,
+                namespace: row.namespace,
+            }),
+            // Summaries are derived artifacts, not episode content; there is
+            // no single ingestion mode to apply.
+            provenance_mode: None,
+        })
+        .collect())
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct SummaryWithScore {
+    id: Uuid,
+    subject_entity_id: Uuid,
+    subject_name: String,
+    summary_text: String,
+    source_facts: Vec<Uuid>,
+    fact_count: i32,
+    evidence_status: String,
+    namespace: String,
+    similarity: f64,
 }
 
 /// Compute a boost factor when entity names match query terms.
@@ -633,10 +724,36 @@ pub async fn execute_graph_neighborhood(
 
     // Step 3: Deduplicate traversal results by entity_id and convert to candidates.
     let mut seen = HashSet::new();
-    let candidates = all_results
+    let results: Vec<_> = all_results
         .into_iter()
         .filter(|r| seen.insert(r.entity_id))
+        .collect();
+
+    let fact_ids: Vec<Uuid> = results.iter().filter_map(|r| r.fact_id).collect();
+    let endpoint_names: std::collections::HashMap<Uuid, (String, String)> =
+        sqlx::query_as::<_, (Uuid, String, String)>(
+            r#"
+            SELECT f.id, s.name, o.name
+            FROM loom_facts f
+            JOIN loom_entities s ON s.id = f.subject_id
+            JOIN loom_entities o ON o.id = f.object_id
+            WHERE f.id = ANY($1)
+            "#,
+        )
+        .bind(&fact_ids)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(|(id, subject, object)| (id, (subject, object)))
+        .collect();
+
+    let candidates = results
+        .into_iter()
         .map(|r| {
+            let (subject_name, object_name) = r
+                .fact_id
+                .and_then(|id| endpoint_names.get(&id).cloned())
+                .map_or((None, None), |(s, o)| (Some(s), Some(o)));
             // Score inversely proportional to hop depth.
             let score = match r.hop_depth {
                 1 => 0.9,
@@ -658,6 +775,8 @@ pub async fn execute_graph_neighborhood(
                     entity_type: r.entity_type,
                     fact_id: r.fact_id,
                     predicate: r.predicate,
+                    subject_name,
+                    object_name,
                     hop_depth: r.hop_depth,
                 }),
                 // Graph candidates are derived from entities, not episodes;
@@ -1453,6 +1572,8 @@ mod tests {
                 entity_type: "service".to_string(),
                 fact_id: Some(Uuid::new_v4()),
                 predicate: Some("uses".to_string()),
+                subject_name: None,
+                object_name: None,
                 hop_depth: 1,
             }),
             provenance_mode: None,

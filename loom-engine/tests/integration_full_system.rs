@@ -68,7 +68,8 @@ const TEST_BEARER_TOKEN: &str = "integration-test-token";
 
 /// Build a test AppConfig.
 fn test_config() -> AppConfig {
-    let db_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| DEFAULT_TEST_DB_URL.to_string());
+    let db_url =
+        std::env::var("DATABASE_URL_TEST").unwrap_or_else(|_| DEFAULT_TEST_DB_URL.to_string());
 
     AppConfig {
         database_url: db_url.clone(),
@@ -1620,16 +1621,28 @@ mod docker_compose_verification {
         );
     }
 
-    /// PostgreSQL container has pgAudit enabled.
+    /// PostgreSQL runs the extensions init script, which always enables
+    /// pgvector and enables pgaudit only when the image ships it (the
+    /// pgvector/pgvector image does not).
     #[test]
-    fn postgres_has_pgaudit_enabled() {
-        let content = std::fs::read_to_string("../docker-compose.yml")
+    fn postgres_init_script_enables_extensions() {
+        let compose = std::fs::read_to_string("../docker-compose.yml")
             .or_else(|_| std::fs::read_to_string("docker-compose.yml"))
             .expect("docker-compose.yml must exist");
-
         assert!(
-            content.contains("pgaudit"),
-            "postgres service must enable pgaudit"
+            compose.contains("init-extensions.sql:/docker-entrypoint-initdb.d/"),
+            "postgres service must mount docker/postgres/init-extensions.sql"
+        );
+
+        let init = std::fs::read_to_string("../docker/postgres/init-extensions.sql")
+            .expect("docker/postgres/init-extensions.sql must exist");
+        assert!(
+            init.contains("CREATE EXTENSION IF NOT EXISTS vector"),
+            "init script must enable pgvector"
+        );
+        assert!(
+            init.contains("pg_available_extensions WHERE name = 'pgaudit'"),
+            "init script must enable pgaudit conditionally"
         );
     }
 

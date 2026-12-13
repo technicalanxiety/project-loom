@@ -38,6 +38,9 @@ pub enum DashboardError {
     /// Invalid request parameters.
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+    /// The request conflicts with current state (e.g. episode mid-processing).
+    #[error("conflict: {0}")]
+    Conflict(String),
 }
 
 impl IntoResponse for DashboardError {
@@ -46,6 +49,7 @@ impl IntoResponse for DashboardError {
             DashboardError::NotFound => StatusCode::NOT_FOUND,
             DashboardError::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
             DashboardError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+            DashboardError::Conflict(_) => StatusCode::CONFLICT,
         };
         let body = serde_json::json!({ "error": self.to_string() });
         (status, Json(body)).into_response()
@@ -2436,6 +2440,67 @@ pub async fn handle_requeue_episode(
 }
 
 // ---------------------------------------------------------------------------
+// DELETE /dashboard/api/episodes/{id}, DELETE /dashboard/api/facts/{id}
+// ---------------------------------------------------------------------------
+
+/// Query parameters for dashboard forget requests. `namespace` is required
+/// so a delete can never cross a namespace boundary.
+#[derive(Debug, Deserialize)]
+pub struct ForgetParams {
+    pub namespace: String,
+    pub reason: Option<String>,
+}
+
+fn forget_error(e: crate::db::forget::ForgetError) -> DashboardError {
+    use crate::db::forget::ForgetError;
+    match e {
+        ForgetError::NotFound(..) => DashboardError::NotFound,
+        ForgetError::Processing(_) => DashboardError::Conflict(e.to_string()),
+        ForgetError::Sqlx(_) => DashboardError::Database(e.to_string()),
+    }
+}
+
+/// Purge an episode and cascade to knowledge derived only from it.
+pub async fn handle_forget_episode(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Query(params): Query<ForgetParams>,
+) -> Result<Json<crate::db::forget::ForgetReport>, DashboardError> {
+    if params.namespace.trim().is_empty() {
+        return Err(DashboardError::InvalidRequest(
+            "namespace is required".into(),
+        ));
+    }
+    let reason = params
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .unwrap_or("forgotten from dashboard");
+    crate::db::forget::forget_episode(&state.pools.offline, &params.namespace, id, reason)
+        .await
+        .map(Json)
+        .map_err(forget_error)
+}
+
+/// Delete a single fact and invalidate summaries that cite it.
+pub async fn handle_forget_fact(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Query(params): Query<ForgetParams>,
+) -> Result<Json<crate::db::forget::ForgetReport>, DashboardError> {
+    if params.namespace.trim().is_empty() {
+        return Err(DashboardError::InvalidRequest(
+            "namespace is required".into(),
+        ));
+    }
+    crate::db::forget::forget_fact(&state.pools.offline, &params.namespace, id)
+        .await
+        .map(Json)
+        .map_err(forget_error)
+}
+
+// ---------------------------------------------------------------------------
 // POST /dashboard/api/episodes/failed/requeue-all
 // ---------------------------------------------------------------------------
 
@@ -2572,9 +2637,10 @@ pub async fn handle_consolidation_health(
 ) -> Result<Json<ConsolidationHealthResponse>, DashboardError> {
     let pool = &state.pools.online;
 
-    let latest_consolidation = crate::db::consolidation::get_latest_consolidation_run(pool, &namespace)
-        .await
-        .map_err(|e| DashboardError::Database(e.to_string()))?;
+    let latest_consolidation =
+        crate::db::consolidation::get_latest_consolidation_run(pool, &namespace)
+            .await
+            .map_err(|e| DashboardError::Database(e.to_string()))?;
 
     let latest_pruning = sqlx::query_as::<_, crate::types::consolidation::ConsolidationLog>(
         r#"
@@ -2649,16 +2715,9 @@ pub async fn handle_run_consolidation(
             }
         }
 
-        match crate::worker::consolidator::run_pruning_phase(pool, &ns, 90, 60, 30).await {
-            Ok(log) => {
-                if let Err(e) = crate::db::consolidation::insert_consolidation_log(pool, &log).await
-                {
-                    tracing::warn!(namespace = %ns, error = %e, "failed to log pruning");
-                }
-            }
-            Err(e) => {
-                tracing::warn!(namespace = %ns, error = %e, "manual pruning failed");
-            }
+        let log = crate::worker::consolidator::run_pruning_phase(pool, &ns, 90, 60, 30).await;
+        if let Err(e) = crate::db::consolidation::insert_consolidation_log(pool, &log).await {
+            tracing::warn!(namespace = %ns, error = %e, "failed to log pruning");
         }
     });
 

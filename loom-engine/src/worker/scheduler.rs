@@ -190,7 +190,12 @@ pub fn start_scheduler(
         .await;
     });
 
-    vec![snapshot_handle, tier_handle, health_handle, consolidation_handle]
+    vec![
+        snapshot_handle,
+        tier_handle,
+        health_handle,
+        consolidation_handle,
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -731,13 +736,10 @@ async fn query_duplicate_entity_pairs(
 /// Checks each namespace's configuration to see if consolidation is due
 /// (per the configured schedule), then runs both consolidation and pruning
 /// phases sequentially. Results are logged.
-async fn run_consolidation_cycle(
-    pool: &PgPool,
-    llm: &LlmClient,
-) -> Result<(), SchedulerError> {
+async fn run_consolidation_cycle(pool: &PgPool, llm: &LlmClient) -> Result<(), SchedulerError> {
     // Query all active namespaces
     let namespaces: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT namespace FROM loom_namespace_config ORDER BY namespace"
+        "SELECT DISTINCT namespace FROM loom_namespace_config ORDER BY namespace",
     )
     .fetch_all(pool)
     .await?;
@@ -767,7 +769,8 @@ async fn run_consolidation_cycle(
         // Run consolidation phase
         match consolidator::run_consolidation_phase(pool, llm, &namespace, min_cluster).await {
             Ok(log) => {
-                if let Err(e) = crate::db::consolidation::insert_consolidation_log(pool, &log).await {
+                if let Err(e) = crate::db::consolidation::insert_consolidation_log(pool, &log).await
+                {
                     tracing::warn!(namespace = %namespace, error = %e, "failed to log consolidation");
                 }
             }
@@ -777,17 +780,16 @@ async fn run_consolidation_cycle(
         }
 
         // Run pruning phase
-        match consolidator::run_pruning_phase(pool, &namespace, procedure_ttl, conflict_ttl, summary_ttl)
-            .await
-        {
-            Ok(log) => {
-                if let Err(e) = crate::db::consolidation::insert_consolidation_log(pool, &log).await {
-                    tracing::warn!(namespace = %namespace, error = %e, "failed to log pruning");
-                }
-            }
-            Err(e) => {
-                tracing::warn!(namespace = %namespace, error = %e, "pruning phase failed");
-            }
+        let log = consolidator::run_pruning_phase(
+            pool,
+            &namespace,
+            procedure_ttl,
+            conflict_ttl,
+            summary_ttl,
+        )
+        .await;
+        if let Err(e) = crate::db::consolidation::insert_consolidation_log(pool, &log).await {
+            tracing::warn!(namespace = %namespace, error = %e, "failed to log pruning");
         }
     }
 

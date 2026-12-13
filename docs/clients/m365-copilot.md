@@ -3,7 +3,7 @@
 M365 Copilot reaches MCP servers via **Copilot Studio declarative
 agents**. The standalone Copilot chat experience does not talk to MCP
 directly — you build a declarative agent that wires Loom's tools
-(`loom_learn`, `loom_think`, `loom_recall`) as MCP actions, publish that
+(`loom_learn`, `loom_think`, `loom_recall`, `loom_forget`) as MCP actions, publish that
 agent to the tenant, and users invoke it from the Copilot surface.
 
 MCP in Copilot Studio went GA in Q3 2025 and MCP Apps (interactive UI
@@ -19,7 +19,8 @@ High-level flow:
 1. Install the **Microsoft 365 Agents Toolkit** extension in VS Code.
 2. Scaffold a new declarative agent. Pick **Start with an MCP server**.
 3. Enter `https://loom.yourdomain.com/mcp/` as the MCP URL. The toolkit
-   fetches the tool list (`loom_learn`, `loom_think`, `loom_recall`) and
+   fetches the tool list (`loom_learn`, `loom_think`, `loom_recall`,
+   `loom_forget`) and
    generates the plugin spec.
 4. Choose which tools to expose (all three, for the full Loom surface).
 5. Configure auth. Loom uses bearer-token auth; in Copilot Studio that

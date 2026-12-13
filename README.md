@@ -66,7 +66,7 @@ graph TB
 
     subgraph "loom-engine :8080"
         subgraph "API Layer"
-            MCP[MCP Endpoints<br/>loom_learn · loom_think · loom_recall]
+            MCP[MCP Endpoints<br/>loom_learn · loom_think · loom_recall · loom_forget]
             REST[REST API<br/>/api/learn · /api/health · /api/webhooks/github]
             DashAPI[Dashboard API<br/>/dashboard/api/*]
             Auth[Bearer Token Middleware]
@@ -411,7 +411,8 @@ After `EPISODE_MAX_ATTEMPTS` failures the episode transitions to `processing_sta
 
 ## MCP Endpoints
 
-Loom exposes its three tools (`loom_learn`, `loom_think`, `loom_recall`)
+Loom exposes its four tools (`loom_learn`, `loom_think`, `loom_recall`,
+`loom_forget`)
 on two HTTP surfaces. Both require `Authorization: Bearer <token>`.
 
 - **`POST /mcp`** — MCP JSON-RPC 2.0 dispatcher. This is what real MCP
@@ -423,7 +424,8 @@ on two HTTP surfaces. Both require `Authorization: Bearer <token>`.
   `tools/list`, `tools/call`. See [ADR-008](docs/adr/008-mcp-wire-protocol.md)
   for the decision rationale and the set of methods supported.
 
-- **`POST /mcp/loom_learn`, `POST /mcp/loom_think`, `POST /mcp/loom_recall`** —
+- **`POST /mcp/loom_learn`, `POST /mcp/loom_think`, `POST /mcp/loom_recall`,
+  `POST /mcp/loom_forget`** —
   per-tool REST endpoints. These predate the JSON-RPC dispatcher and
   remain mounted for direct curl testing, integration tests, and
   callers that don't want to speak the MCP wire protocol. They are
@@ -598,7 +600,7 @@ Bypasses classification and retrieval profiles. Returns raw facts for named enti
 |-------|------|----------|-------------|
 | `entity_names` | string[] | yes | Entity names to look up |
 | `namespace` | string | yes | Which namespace to search |
-| `include_historical` | boolean | no | Include superseded/deleted facts (default: false) |
+| `include_historical` | boolean | no | Include superseded facts (default: false). Forgotten facts are never returned. |
 
 **Response:**
 
@@ -617,6 +619,59 @@ Bypasses classification and retrieval profiles. Returns raw facts for named enti
       "source_episodes": ["a1b2c3d4-..."]
     }
   ]
+}
+```
+
+### loom_forget — Delete on Request
+
+Forgets one episode or one fact when the user asks. Declared with the
+`destructiveHint` annotation, so clients that honor it confirm first.
+
+**Endpoints:** `POST /mcp/loom_forget` (REST) or `POST /mcp` with
+`method: "tools/call"` + `params.name: "loom_forget"` (JSON-RPC).
+
+**Request:**
+
+```json
+{
+  "namespace": "my-project",
+  "episode_id": "a1b2c3d4-...",
+  "reason": "user asked to forget the vendor contract discussion"
+}
+```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `namespace` | string | yes | Namespace the memory belongs to |
+| `episode_id` | uuid | one of | Episode to purge |
+| `fact_id` | uuid | one of | Single fact to delete |
+| `reason` | string | no | Stored on the episode tombstone |
+
+Exactly one of `episode_id` or `fact_id`. Forgetting an episode:
+
+- overwrites its content, embedding, metadata, participants and tags, and
+  keeps the row as a soft-deleted tombstone (id, namespace, source,
+  timestamps, reason) for audit;
+- deletes facts and procedures sourced only from it, and removes it from
+  `source_episodes` of those with other sources;
+- invalidates summaries citing any deleted fact;
+- deletes entities left with no source episodes and no live facts.
+
+Forgetting a fact deletes it and invalidates summaries that cite it.
+Returns 404 for an id not in the namespace (including one already
+forgotten) and 409 for an episode that is mid-extraction (retry once it
+completes).
+
+**Response:**
+
+```json
+{
+  "episodes_purged": 1,
+  "facts_deleted": 3,
+  "facts_detached": 1,
+  "summaries_invalidated": 1,
+  "procedures_deleted": 0,
+  "entities_deleted": 2
 }
 ```
 
@@ -726,6 +781,8 @@ All dashboard endpoints are under `/dashboard/api/`. Requests flow through Caddy
 | POST | `/dashboard/api/predicates/candidates/{id}/resolve` | Resolve predicate candidate |
 | GET | `/dashboard/api/episodes/failed` | List episodes that exhausted retries (operator triage queue) |
 | POST | `/dashboard/api/episodes/{id}/requeue` | Reset a single episode's processing state to `pending` (after fixing the root cause) |
+| DELETE | `/dashboard/api/episodes/{id}?namespace=&reason=` | Forget an episode (same cascade as `loom_forget`). Backs the Entity Detail page's per-episode "Forget" button. |
+| DELETE | `/dashboard/api/facts/{id}?namespace=` | Forget a single fact. Backs the Entity Detail page's per-fact "Forget" button. |
 | POST | `/dashboard/api/episodes/failed/requeue-all` | Bulk-reset every episode in `failed` state. Backs the Runtime page's "Retry failed" button. Returns `{requeued: <count>}`. |
 | GET | `/dashboard/api/benchmarks` | List benchmark runs (most recent first) |
 | GET | `/dashboard/api/benchmarks/{id}` | Benchmark comparison detail (A/B/C conditions per task) |
