@@ -355,6 +355,15 @@ export interface ResolveConflictResponse {
   resolved: boolean;
   resolution: string;
   resolved_at: string;
+  /** Present for `merged`: what the merge changed. */
+  merge?: {
+    merged_entity_id: string;
+    target_entity_id: string;
+    facts_repointed: number;
+    facts_folded: number;
+    facts_deleted: number;
+    summaries_invalidated: number;
+  };
 }
 
 /** Request body for resolving a predicate candidate. */

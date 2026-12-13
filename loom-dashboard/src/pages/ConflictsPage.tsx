@@ -46,15 +46,23 @@ const ConflictCard: React.FC<{ conflict: ConflictSummary; onResolved: () => void
 }) => {
   const [submitting, setSubmitting] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [skipped, setSkipped] = useState(false);
   const candidates = useMemo(() => asCandidates(conflict.candidates), [conflict.candidates]);
   const bestScore = useMemo(() => bestMatchScore(candidates), [candidates]);
   const recommendedMerge = bestScore !== null && bestScore >= 0.85;
 
-  const handleResolve = async (resolution: string) => {
+  // Merge folds this entity into the top candidate, so it needs that
+  // candidate's id; conflicts logged without candidate detail cannot merge.
+  const mergeTarget = candidates[0]?.id;
+
+  const handleResolve = async (resolution: 'merged' | 'kept_separate' | 'split') => {
     setSubmitting(true);
     setActionError(null);
     try {
-      await resolveConflict(conflict.id, { resolution });
+      await resolveConflict(
+        conflict.id,
+        resolution === 'merged' ? { resolution, merged_into: mergeTarget } : { resolution },
+      );
       onResolved();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Resolution failed');
@@ -67,6 +75,11 @@ const ConflictCard: React.FC<{ conflict: ConflictSummary; onResolved: () => void
   // there are no rendered candidate cards (resolved or no-candidates
   // case), or as the left candidate-card's name when a candidate-pair
   // is shown. That keeps `getByText(entity_name)` unambiguous.
+  // Skip defers the decision: the conflict stays open and returns on reload.
+  if (skipped) {
+    return null;
+  }
+
   if (conflict.resolved) {
     return (
       <div className="conflict-card resolved">
@@ -142,8 +155,13 @@ const ConflictCard: React.FC<{ conflict: ConflictSummary; onResolved: () => void
         <button
           type="button"
           className={recommendedMerge ? 'btn btn-primary' : 'btn btn-secondary'}
-          disabled={submitting}
+          disabled={submitting || !mergeTarget}
           onClick={() => handleResolve('merged')}
+          title={
+            mergeTarget
+              ? `Merge ${conflict.entity_name} into ${candidates[0].name ?? mergeTarget}`
+              : 'No candidate to merge into'
+          }
         >
           Merge
         </button>
@@ -167,7 +185,8 @@ const ConflictCard: React.FC<{ conflict: ConflictSummary; onResolved: () => void
           type="button"
           className="btn btn-ghost"
           disabled={submitting}
-          onClick={() => handleResolve('skipped')}
+          onClick={() => setSkipped(true)}
+          title="Decide later; the conflict stays open"
           style={{ marginLeft: 'auto' }}
         >
           Skip

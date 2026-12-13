@@ -745,7 +745,7 @@ External clients calling `/mcp/*` or `/api/*` still carry their own bearer token
 | **Compilations** | Paginated loom_think history with drill-down to per-candidate score breakdowns |
 | **Entities** | Entity search and detail view with 1-2 hop neighborhood graph, tier pills, salience bars |
 | **Predicates** | Custom predicate candidates (map to canonical / promote to pack drawers) plus a pack browser with usage heatmap |
-| **Conflicts** | Entity resolution conflict queue. Actions: merge, keep separate, split |
+| **Conflicts** | Entity resolution conflict queue. **Merge** folds the separately created entity into the top candidate (facts repointed or folded, name kept as an alias, duplicate soft-deleted); **Keep separate** / **Split** record the decision and leave both entities; **Skip** defers it (the conflict stays open). |
 | **Metrics** | Retrieval precision over time, latency percentiles (p50/p95/p99), classification confidence, extraction quality, hot-tier utilization |
 | **Benchmarks** | A/B/C condition runs, per-task precision/latency, winner card |
 | **Parser Health** | Per-bootstrap-parser episode counts, parser versions, freshness pills, last-ingested timestamps |

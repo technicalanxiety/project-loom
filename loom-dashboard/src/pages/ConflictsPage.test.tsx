@@ -23,7 +23,7 @@ const mockConflicts: ConflictSummary[] = [
     entity_name: 'APIM',
     entity_type: 'service',
     namespace: 'default',
-    candidates: [{ name: 'Azure API Management', score: 0.93 }],
+    candidates: [{ id: 'e-apim', name: 'Azure API Management', score: 0.93 }],
     resolved: false,
     resolution: null,
     created_at: '2025-06-01T00:00:00Z',
@@ -106,6 +106,58 @@ describe('ConflictsPage', () => {
     await waitFor(() => {
       expect(resolveConflict).toHaveBeenCalledWith('c1', { resolution: 'kept_separate' });
     });
+  });
+
+  it('merges into the top candidate by id', async () => {
+    vi.mocked(getConflicts).mockResolvedValue([mockConflicts[0]]);
+    vi.mocked(resolveConflict).mockResolvedValueOnce({
+      id: 'c1',
+      resolved: true,
+      resolution: 'merged:e-apim',
+      resolved_at: '2025-06-02T00:00:00Z',
+    });
+    const user = userEvent.setup();
+    render(
+      <BrowserRouter>
+        <ConflictsPage />
+      </BrowserRouter>,
+    );
+
+    await user.click(await screen.findByRole('button', { name: 'Merge' }));
+
+    await waitFor(() => {
+      expect(resolveConflict).toHaveBeenCalledWith('c1', {
+        resolution: 'merged',
+        merged_into: 'e-apim',
+      });
+    });
+  });
+
+  it('disables Merge when the conflict has no candidate to merge into', async () => {
+    vi.mocked(getConflicts).mockResolvedValue([{ ...mockConflicts[0], candidates: null }]);
+    render(
+      <BrowserRouter>
+        <ConflictsPage />
+      </BrowserRouter>,
+    );
+
+    expect(await screen.findByRole('button', { name: 'Merge' })).toBeDisabled();
+  });
+
+  it('skips a conflict without resolving it', async () => {
+    vi.mocked(getConflicts).mockResolvedValue([mockConflicts[0]]);
+    vi.mocked(resolveConflict).mockClear();
+    const user = userEvent.setup();
+    render(
+      <BrowserRouter>
+        <ConflictsPage />
+      </BrowserRouter>,
+    );
+
+    await user.click(await screen.findByRole('button', { name: 'Skip' }));
+
+    expect(resolveConflict).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: 'Keep Separate' })).not.toBeInTheDocument();
   });
 
   it('shows empty state when no conflicts', async () => {

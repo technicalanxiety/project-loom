@@ -931,3 +931,133 @@ mod fact_merge {
         assert_eq!(sources, vec![episodes[1]]);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Conflict merge
+// ---------------------------------------------------------------------------
+
+mod conflict_merge {
+    use super::*;
+    use loom_engine::db::entity_merge::{merge_conflict, MergeError};
+
+    async fn named(pool: &PgPool, ns: &str, name: &str, episodes: Vec<Uuid>) -> Uuid {
+        insert_entity(
+            pool,
+            &NewEntity {
+                name: name.to_string(),
+                entity_type: "technology".to_string(),
+                namespace: ns.to_string(),
+                properties: Some(serde_json::json!({ "aliases": ["kube"] })),
+                source_episodes: Some(episodes),
+            },
+        )
+        .await
+        .expect("insert entity")
+        .id
+    }
+
+    async fn conflict_for(pool: &PgPool, ns: &str, name: &str) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO loom_resolution_conflicts (entity_name, entity_type, namespace, candidates)
+             VALUES ($1, 'technology', $2, '[]') RETURNING id",
+        )
+        .bind(name)
+        .bind(ns)
+        .fetch_one(pool)
+        .await
+        .expect("conflict")
+    }
+
+    #[tokio::test]
+    async fn merge_moves_facts_and_retires_the_duplicate_entity() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let (ep_t, ep_s) = (Uuid::new_v4(), Uuid::new_v4());
+        let target = named(&pool, &ns, "Kubernetes", vec![ep_t]).await;
+        let source = named(&pool, &ns, "K8s", vec![ep_s]).await;
+        let workers = entity(&pool, &ns, "Workers").await;
+        let helm = entity(&pool, &ns, "Helm").await;
+
+        // Repointed: only the source knows this.
+        let runs = fact(&pool, &ns, workers, "deployed_to", source).await;
+        // Folded: both entities use Helm.
+        let t_helm = fact(&pool, &ns, target, "uses", helm).await;
+        let s_helm = fact(&pool, &ns, source, "uses", helm).await;
+        // Deleted: would become Kubernetes depends_on Kubernetes.
+        let loop_fact = fact(&pool, &ns, source, "depends_on", target).await;
+
+        let conflict = conflict_for(&pool, &ns, "K8s").await;
+        let report = merge_conflict(&pool, conflict, target)
+            .await
+            .expect("merge");
+
+        assert_eq!(report.merged_entity_id, source);
+        assert_eq!(report.facts_repointed, 1);
+        assert_eq!(report.facts_folded, 1);
+        assert_eq!(report.facts_deleted, 1);
+
+        assert_eq!(reload(&pool, runs.id).await.object_id, target);
+        assert!(reload(&pool, s_helm.id).await.deleted_at.is_some());
+        let t_helm = reload(&pool, t_helm.id).await;
+        assert!(t_helm.deleted_at.is_none());
+        assert!(t_helm.source_episodes.contains(&s_helm.source_episodes[0]));
+        assert!(reload(&pool, loop_fact.id).await.deleted_at.is_some());
+
+        let (source_deleted, merged_into): (bool, Option<String>) = sqlx::query_as(
+            "SELECT deleted_at IS NOT NULL, properties->>'merged_into' FROM loom_entities WHERE id = $1",
+        )
+        .bind(source)
+        .fetch_one(&pool)
+        .await
+        .expect("source");
+        assert!(source_deleted);
+        assert_eq!(merged_into, Some(target.to_string()));
+
+        let (episodes, aliases): (Vec<Uuid>, serde_json::Value) = sqlx::query_as(
+            "SELECT source_episodes, properties->'aliases' FROM loom_entities WHERE id = $1",
+        )
+        .bind(target)
+        .fetch_one(&pool)
+        .await
+        .expect("target");
+        assert_eq!(episodes, vec![ep_t, ep_s]);
+        let aliases: Vec<String> = serde_json::from_value(aliases).expect("aliases");
+        assert!(aliases.contains(&"K8s".to_string()));
+        assert!(aliases.contains(&"kube".to_string()));
+        assert!(!aliases.contains(&"Kubernetes".to_string()));
+
+        let resolution: String =
+            sqlx::query_scalar("SELECT resolution FROM loom_resolution_conflicts WHERE id = $1")
+                .bind(conflict)
+                .fetch_one(&pool)
+                .await
+                .expect("conflict");
+        assert_eq!(resolution, format!("merged:{target}"));
+
+        assert!(matches!(
+            merge_conflict(&pool, conflict, target).await,
+            Err(MergeError::AlreadyResolved(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn merge_target_must_be_live_in_the_same_namespace() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        named(&pool, &ns, "K8s", vec![]).await;
+        let elsewhere = named(&pool, &unique_ns(), "Kubernetes", vec![]).await;
+        let conflict = conflict_for(&pool, &ns, "K8s").await;
+
+        assert!(matches!(
+            merge_conflict(&pool, conflict, elsewhere).await,
+            Err(MergeError::InvalidTarget(..))
+        ));
+        let resolved: Option<bool> =
+            sqlx::query_scalar("SELECT resolved FROM loom_resolution_conflicts WHERE id = $1")
+                .bind(conflict)
+                .fetch_one(&pool)
+                .await
+                .expect("conflict");
+        assert_eq!(resolved, Some(false));
+    }
+}

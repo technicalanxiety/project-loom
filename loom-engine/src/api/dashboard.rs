@@ -1804,6 +1804,9 @@ pub struct ResolveConflictResponse {
     pub resolution: String,
     /// When the resolution was recorded.
     pub resolved_at: chrono::DateTime<chrono::Utc>,
+    /// For `merged`: what the merge changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge: Option<crate::db::entity_merge::MergeReport>,
 }
 
 /// Internal row returned by the conflict resolution UPDATE … RETURNING.
@@ -1815,17 +1818,20 @@ struct ResolveConflictRow {
     resolved_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-/// Resolve an entity conflict by recording a merge, keep-separate, or split decision.
+/// Resolve an entity conflict.
 ///
-/// Validates the resolution type, builds the resolution string, and persists
-/// the decision with a timestamp. Returns 400 for invalid input, 404 if the
-/// conflict ID does not exist.
+/// `merged` folds the separately created entity into `merged_into` (see
+/// [`crate::db::entity_merge`]); `kept_separate` and `split` record the
+/// decision and leave both entities as they are. Returns 400 for invalid
+/// input or merge target, 404 if the conflict does not exist, 409 if it is
+/// already resolved or its entity no longer exists.
 pub async fn handle_resolve_conflict(
     State(state): State<AppState>,
     Path(id): Path<uuid::Uuid>,
     Json(req): Json<ResolveConflictRequest>,
 ) -> Result<Json<ResolveConflictResponse>, DashboardError> {
-    // Validate resolution value.
+    use crate::db::entity_merge::{merge_conflict, MergeError};
+
     let resolution_str = match req.resolution.as_str() {
         "merged" => {
             let merged_into = req.merged_into.ok_or_else(|| {
@@ -1833,7 +1839,23 @@ pub async fn handle_resolve_conflict(
                     "merged_into is required when resolution is \"merged\"".into(),
                 )
             })?;
-            format!("merged:{merged_into}")
+            let report = merge_conflict(&state.pools.online, id, merged_into)
+                .await
+                .map_err(|e| match e {
+                    MergeError::ConflictNotFound(_) => DashboardError::NotFound,
+                    MergeError::InvalidTarget(..) => DashboardError::InvalidRequest(e.to_string()),
+                    MergeError::AlreadyResolved(_) | MergeError::SourceNotFound(..) => {
+                        DashboardError::Conflict(e.to_string())
+                    }
+                    MergeError::Sqlx(_) => DashboardError::Database(e.to_string()),
+                })?;
+            return Ok(Json(ResolveConflictResponse {
+                id,
+                resolved: true,
+                resolution: format!("merged:{merged_into}"),
+                resolved_at: Utc::now(),
+                merge: Some(report),
+            }));
         }
         "kept_separate" => "kept_separate".to_string(),
         "split" => "split".to_string(),
@@ -1874,6 +1896,7 @@ pub async fn handle_resolve_conflict(
         resolved: r.resolved.unwrap_or(true),
         resolution: r.resolution.unwrap_or(resolution_str),
         resolved_at: r.resolved_at.unwrap_or_else(Utc::now),
+        merge: None,
     }))
 }
 
@@ -2837,9 +2860,11 @@ mod tests {
             resolved: true,
             resolution: "kept_separate".to_string(),
             resolved_at: chrono::Utc::now(),
+            merge: None,
         };
         let json = serde_json::to_string(&resp).unwrap();
         assert!(json.contains("kept_separate"));
+        assert!(!json.contains("merge\""));
         assert!(json.contains("resolved"));
     }
 
