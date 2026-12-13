@@ -24,6 +24,9 @@
 //! | `EpisodeRecall`      | Recent episodes by relevance + recency           |
 //! | `GraphNeighborhood`  | Related entities via graph traversal              |
 //! | `ProcedureAssist`    | High-confidence behavioral patterns              |
+//!
+//! `ProcedureAssist` is not mapped to any task class. Like summary lookup it
+//! runs for every query outside the profile cap; see [`execute_profiles`].
 
 use std::collections::HashSet;
 
@@ -846,20 +849,23 @@ const PROCEDURE_MIN_CONFIDENCE: f64 = 0.8;
 /// Minimum observation count for procedure candidates.
 const PROCEDURE_MIN_OBSERVATIONS: i32 = 3;
 
-/// Execute the `procedure_assist` retrieval profile.
+/// Execute the `procedure_assist` lookup.
 ///
 /// Filters to promoted procedures with `confidence >= 0.8` and
-/// `observation_count >= 3` in the given namespace. Excludes soft-deleted
-/// procedures. Returns up to 3 procedure candidates.
+/// `observation_count >= 3` in the given namespace, excluding soft-deleted
+/// ones, and returns the 3 closest to the query by embedding similarity.
+/// The candidate score is that similarity, so procedures compete with facts
+/// and summaries on relevance to the query rather than on confidence alone
+/// (confidence already feeds the stability dimension).
 ///
-/// This profile is excluded for the `compliance` task class (weight 0.0),
-/// but that exclusion is enforced by the weight modifier stage, not here.
+/// Compliance queries get no procedures: their procedural weight is 0.0,
+/// so the lookup is skipped rather than run and discarded.
 pub async fn execute_procedure_assist(
     pool: &PgPool,
+    query_embedding: &Vector,
     namespace: &str,
     task_class: &TaskClass,
 ) -> Result<Vec<RetrievalCandidate>, RetrievalError> {
-    // Hard-exclude for compliance task class per design doc.
     if *task_class == TaskClass::Compliance {
         tracing::debug!(
             namespace,
@@ -870,17 +876,20 @@ pub async fn execute_procedure_assist(
 
     let rows = sqlx::query_as::<_, ProcedureRow>(
         r#"
-        SELECT id, pattern, confidence, observation_count, namespace
+        SELECT id, pattern, confidence, observation_count, namespace,
+               1.0 - (embedding <=> $1::vector) AS similarity
         FROM loom_procedures
-        WHERE namespace = $1
+        WHERE namespace = $2
           AND evidence_status = 'promoted'
-          AND confidence >= $2
-          AND observation_count >= $3
+          AND confidence >= $3
+          AND observation_count >= $4
           AND deleted_at IS NULL
-        ORDER BY confidence DESC
-        LIMIT $4
+          AND embedding IS NOT NULL
+        ORDER BY embedding <=> $1::vector ASC
+        LIMIT $5
         "#,
     )
+    .bind(query_embedding)
     .bind(namespace)
     .bind(PROCEDURE_MIN_CONFIDENCE)
     .bind(PROCEDURE_MIN_OBSERVATIONS)
@@ -890,26 +899,21 @@ pub async fn execute_procedure_assist(
 
     let candidates = rows
         .into_iter()
-        .map(|row| {
-            // Score based on confidence.
-            let score = row.confidence.unwrap_or(0.0);
-
-            RetrievalCandidate {
-                id: row.id,
-                score,
-                source_profile: RetrievalProfile::ProcedureAssist,
-                memory_type: MemoryType::Procedural,
-                payload: CandidatePayload::Procedure(ProcedureCandidate {
-                    pattern: row.pattern,
-                    confidence: row.confidence.unwrap_or(0.0),
-                    observation_count: row.observation_count.unwrap_or(0),
-                    namespace: row.namespace,
-                }),
-                // Procedures are aggregates across many observations; there
-                // is no single canonical ingestion mode. Ranking treats this
-                // as neutral (no coefficient modulation).
-                provenance_mode: None,
-            }
+        .map(|row| RetrievalCandidate {
+            id: row.id,
+            score: row.similarity,
+            source_profile: RetrievalProfile::ProcedureAssist,
+            memory_type: MemoryType::Procedural,
+            payload: CandidatePayload::Procedure(ProcedureCandidate {
+                pattern: row.pattern,
+                confidence: row.confidence.unwrap_or(0.0),
+                observation_count: row.observation_count.unwrap_or(0),
+                namespace: row.namespace,
+            }),
+            // Procedures are aggregates across many observations; there
+            // is no single canonical ingestion mode. Ranking treats this
+            // as neutral (no coefficient modulation).
+            provenance_mode: None,
         })
         .collect();
 
@@ -924,6 +928,7 @@ struct ProcedureRow {
     confidence: Option<f64>,
     observation_count: Option<i32>,
     namespace: String,
+    similarity: f64,
 }
 
 // ---------------------------------------------------------------------------
@@ -969,12 +974,11 @@ pub async fn execute_profiles(
     let run_fact_lookup = profiles.contains(&RetrievalProfile::FactLookup);
     let run_episode_recall = profiles.contains(&RetrievalProfile::EpisodeRecall);
     let run_graph_neighborhood = profiles.contains(&RetrievalProfile::GraphNeighborhood);
-    let run_procedure_assist = profiles.contains(&RetrievalProfile::ProcedureAssist);
 
     // Execute all active profiles in parallel with per-profile timeouts.
-    // Summaries are looked up for every task class, alongside whichever
-    // profiles run, so each class's summary weight actually applies; they
-    // do not take a profile slot.
+    // Summaries and procedures are looked up for every task class, alongside
+    // whichever profiles run, so each class's summary and procedural weights
+    // actually apply; they do not take a profile slot (ADR-012).
     let (fact_result, episode_result, graph_result, procedure_result, summary_result) = tokio::join!(
         async {
             if run_fact_lookup {
@@ -1051,28 +1055,24 @@ pub async fn execute_profiles(
             }
         },
         async {
-            if run_procedure_assist {
-                let t = std::time::Instant::now();
-                let res = tokio::time::timeout(
-                    PROFILE_TIMEOUT,
-                    execute_procedure_assist(pool, namespace, task_class),
-                )
-                .await;
-                let res = match res {
-                    Ok(inner) => inner,
-                    Err(_) => {
-                        tracing::warn!(
-                            profile = "procedure_assist",
-                            timeout_secs = PROFILE_TIMEOUT.as_secs(),
-                            "profile execution timed out, continuing with other profiles"
-                        );
-                        Err(RetrievalError::Timeout("procedure_assist timed out".into()))
-                    }
-                };
-                Some((res, t.elapsed()))
-            } else {
-                None
-            }
+            let t = std::time::Instant::now();
+            let res = tokio::time::timeout(
+                PROFILE_TIMEOUT,
+                execute_procedure_assist(pool, query_embedding, namespace, task_class),
+            )
+            .await;
+            let res = match res {
+                Ok(inner) => inner,
+                Err(_) => {
+                    tracing::warn!(
+                        profile = "procedure_assist",
+                        timeout_secs = PROFILE_TIMEOUT.as_secs(),
+                        "profile execution timed out, continuing with other profiles"
+                    );
+                    Err(RetrievalError::Timeout("procedure_assist timed out".into()))
+                }
+            };
+            Some((res, t.elapsed()))
         },
         tokio::time::timeout(
             PROFILE_TIMEOUT,
@@ -1696,9 +1696,8 @@ mod tests {
         );
     }
 
-    /// Test that merging all 5×5 class combinations never produces
-    /// ProcedureAssist in the profile list (it's not in any class mapping)
-    /// (Requirement 34.1).
+    /// ProcedureAssist never takes a profile slot: execute_profiles runs it
+    /// for every class instead (ADR-012).
     #[test]
     fn procedure_assist_never_in_class_profiles() {
         let classes = [
