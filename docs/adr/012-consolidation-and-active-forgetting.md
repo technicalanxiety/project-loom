@@ -169,9 +169,11 @@ predecessor is re-pointed at that successor and stays retired. A
 predecessor whose exact triple is current again is left retired.
 
 Forgotten facts, procedures and entities are removed from `loom_snapshots`
-hot-tier history. Audit entries whose package selected any forgotten item
-lose `query_text`, the only free text the audit log holds. A query that
-mentioned the words without retrieving them cannot be identified and keeps
+hot-tier history. Audit entries whose package carried any forgotten item,
+in `selected_items` (warm tier) or `hot_items` (hot tier, recorded since
+migration 023), lose `query_text`, the only free text the audit log
+holds. A query that mentioned the words without retrieving them, or that
+surfaced a hot item before migration 023, cannot be identified and keeps
 its text.
 
 An episode in `processing` is refused (409): extraction would write facts

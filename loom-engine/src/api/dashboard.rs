@@ -275,6 +275,8 @@ pub struct CompilationDetail {
     pub secondary_class: Option<String>,
     /// Secondary classification confidence.
     pub secondary_confidence: Option<f64>,
+    /// Hot-tier items carried in the package (JSONB).
+    pub hot_items: Option<serde_json::Value>,
     /// Selected items with score breakdowns (JSONB).
     pub selected_items: Option<serde_json::Value>,
     /// Rejected items with rejection reasons (JSONB).
@@ -643,6 +645,7 @@ struct CompilationDetailRow {
     latency_total_ms: Option<i32>,
     secondary_class: Option<String>,
     secondary_confidence: Option<f64>,
+    hot_items: Option<serde_json::Value>,
     selected_items: Option<serde_json::Value>,
     rejected_items: Option<serde_json::Value>,
     output_format: Option<String>,
@@ -970,7 +973,7 @@ pub async fn handle_compilation_detail(
         SELECT id, created_at, namespace, query_text, task_class, primary_confidence,
                profiles_executed, candidates_found, candidates_selected, compiled_tokens,
                latency_total_ms, secondary_class, secondary_confidence,
-               selected_items, rejected_items, output_format, user_rating,
+               hot_items, selected_items, rejected_items, output_format, user_rating,
                latency_classify_ms, latency_retrieve_ms, latency_rank_ms, latency_compile_ms
         FROM loom_audit_log
         WHERE id = $1
@@ -996,6 +999,7 @@ pub async fn handle_compilation_detail(
         latency_total_ms: r.latency_total_ms,
         secondary_class: r.secondary_class,
         secondary_confidence: r.secondary_confidence,
+        hot_items: r.hot_items,
         selected_items: r.selected_items,
         rejected_items: r.rejected_items,
         output_format: r.output_format,

@@ -7,7 +7,7 @@
 //! `processing_last_error`. See ADR-012.
 //!
 //! Hot-tier snapshots drop the forgotten items, and audit entries whose
-//! package surfaced them lose their `query_text`. A forgotten fact that had
+//! package surfaced them (hot or warm tier) lose their `query_text`. A forgotten fact that had
 //! replaced an older value hands its slot back: the older fact becomes
 //! current again, so forgetting "X owned_by Bob" restores "X owned_by Alice".
 //!
@@ -412,9 +412,11 @@ async fn scrub_snapshots(
 }
 
 /// Clear the query text of audit entries whose package surfaced anything
-/// forgotten. The query is the only free text the audit log keeps; item
-/// references are bare ids and stay for the trace. A query that mentioned
-/// the forgotten words without retrieving them cannot be found this way.
+/// forgotten, from the hot or warm tier. The query is the only free text
+/// the audit log keeps; item references are bare ids and stay for the
+/// trace. A query that mentioned the forgotten words without retrieving
+/// them cannot be found this way, nor can a hot item surfaced before
+/// migration 023 started recording `hot_items`.
 async fn clear_audit_queries(
     tx: &mut Transaction<'_, Postgres>,
     namespace: &str,
@@ -430,7 +432,9 @@ async fn clear_audit_queries(
          WHERE a.namespace = $1
            AND a.query_text IS NOT NULL
            AND EXISTS (
-             SELECT 1 FROM jsonb_array_elements(COALESCE(a.selected_items, '[]')) x
+             SELECT 1 FROM jsonb_array_elements(
+               COALESCE(a.selected_items, '[]') || COALESCE(a.hot_items, '[]')
+             ) x
              WHERE (x->>'id')::uuid = ANY($2)
            )",
     )

@@ -657,7 +657,8 @@ Exactly one of `episode_id` or `fact_id`. Forgetting an episode:
 - invalidates summaries citing any deleted fact;
 - deletes entities left with no source episodes and no live facts;
 - removes forgotten items from hot-tier snapshot history, and clears the
-  query text of audit entries whose package surfaced them.
+  query text of audit entries whose package surfaced them (hot or warm
+  tier).
 
 Forgetting a fact deletes it and invalidates summaries that cite it. If
 the forgotten fact had superseded an older value, that value becomes

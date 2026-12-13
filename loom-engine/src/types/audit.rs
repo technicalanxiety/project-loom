@@ -52,6 +52,8 @@ pub struct AuditLogEntry {
     pub candidates_rejected: Option<i32>,
 
     // Candidate details (JSONB)
+    /// Hot-tier items carried in the package.
+    pub hot_items: Option<serde_json::Value>,
     /// Selected items with score breakdowns.
     pub selected_items: Option<serde_json::Value>,
     /// Rejected items with rejection reasons.

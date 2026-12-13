@@ -49,6 +49,8 @@ pub struct NewAuditEntry {
     pub candidates_selected: Option<i32>,
     /// Candidates excluded from final package.
     pub candidates_rejected: Option<i32>,
+    /// Hot-tier items carried in the package (JSONB).
+    pub hot_items: Option<serde_json::Value>,
     /// Selected items with score breakdowns (JSONB).
     pub selected_items: Option<serde_json::Value>,
     /// Rejected items with rejection reasons (JSONB).
@@ -91,7 +93,7 @@ pub async fn insert_audit_entry(
             selected_items, rejected_items,
             compiled_tokens, output_format,
             latency_total_ms, latency_classify_ms, latency_retrieve_ms,
-            latency_rank_ms, latency_compile_ms
+            latency_rank_ms, latency_compile_ms, hot_items
         )
         VALUES (
             $1, $2, $3, $4,
@@ -101,7 +103,7 @@ pub async fn insert_audit_entry(
             $14, $15,
             $16, $17,
             $18, $19, $20,
-            $21, $22
+            $21, $22, $23
         )
         RETURNING *
         "#,
@@ -128,6 +130,7 @@ pub async fn insert_audit_entry(
     .bind(entry.latency_retrieve_ms)
     .bind(entry.latency_rank_ms)
     .bind(entry.latency_compile_ms)
+    .bind(&entry.hot_items)
     .fetch_one(pool)
     .await?;
 

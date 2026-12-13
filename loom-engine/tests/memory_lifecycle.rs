@@ -744,29 +744,32 @@ mod forgetting {
         .await
         .expect("insert snapshot");
 
-        let audit = |selected: Uuid, query: &'static str| {
+        let audit = |selected: Uuid, hot: Uuid, query: &'static str| {
             let pool = pool.clone();
             let ns = ns.clone();
             async move {
                 sqlx::query_scalar::<_, Uuid>(
                     "INSERT INTO loom_audit_log (task_class, namespace, query_text, primary_class,
-                                                 retrieval_profile, selected_items)
-                     VALUES ('chat', $1, $2, 'chat', 'fact_lookup', $3) RETURNING id",
+                                                 retrieval_profile, selected_items, hot_items)
+                     VALUES ('chat', $1, $2, 'chat', 'fact_lookup', $3, $4) RETURNING id",
                 )
                 .bind(&ns)
                 .bind(query)
                 .bind(serde_json::json!([{"id": selected, "memory_type": "semantic"}]))
+                .bind(serde_json::json!([{"id": hot, "memory_type": "semantic"}]))
                 .fetch_one(&pool)
                 .await
                 .expect("insert audit")
             }
         };
-        let surfaced = audit(gone.id, "what does A use?").await;
-        let unrelated = audit(kept.id, "what does B use?").await;
+        let unrelated_id = Uuid::new_v4();
+        let surfaced_warm = audit(gone.id, unrelated_id, "what does A use?").await;
+        let surfaced_hot = audit(kept.id, gone.id, "tell me about A").await;
+        let unrelated = audit(kept.id, unrelated_id, "what does B use?").await;
 
         let report = forget_fact(&pool, &ns, gone.id).await.expect("forget");
         assert_eq!(report.snapshots_scrubbed, 1);
-        assert_eq!(report.audit_queries_cleared, 1);
+        assert_eq!(report.audit_queries_cleared, 2);
 
         let hot_facts: serde_json::Value =
             sqlx::query_scalar("SELECT hot_facts FROM loom_snapshots WHERE id = $1")
@@ -784,12 +787,12 @@ mod forgetting {
 
         let queries: Vec<(Uuid, Option<String>)> =
             sqlx::query_as("SELECT id, query_text FROM loom_audit_log WHERE id = ANY($1)")
-                .bind(vec![surfaced, unrelated])
+                .bind(vec![surfaced_warm, surfaced_hot, unrelated])
                 .fetch_all(&pool)
                 .await
                 .expect("audit rows");
         for (id, text) in queries {
-            assert_eq!(text.is_none(), id == surfaced, "audit row {id}");
+            assert_eq!(text.is_none(), id != unrelated, "audit row {id}");
         }
     }
 }

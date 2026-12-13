@@ -145,6 +145,16 @@ pub struct SelectedItem {
     pub sole_source: Option<bool>,
 }
 
+/// A hot-tier item carried in a compiled package, recorded for the audit
+/// trace. Hot items are always injected, so they carry no score breakdown.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HotItemRef {
+    /// Item identifier.
+    pub id: Uuid,
+    /// Memory type.
+    pub memory_type: String,
+}
+
 /// Compute the `sole_source` flag for a retrieval candidate.
 ///
 /// Returns `Some(true)` when the candidate's effective ingestion mode is
@@ -175,7 +185,9 @@ pub struct RejectedItem {
 pub struct CompilationResult {
     /// The compiled context package.
     pub package: CompiledPackage,
-    /// Items selected for the final package.
+    /// Hot-tier items carried in the package.
+    pub hot_items: Vec<HotItemRef>,
+    /// Warm-tier items selected for the final package.
     pub selected_items: Vec<SelectedItem>,
     /// Items rejected during compilation.
     pub rejected_items: Vec<RejectedItem>,
@@ -455,8 +467,18 @@ pub fn compile_package(input: CompilationInput) -> CompilationResult {
         format: input.format,
     };
 
+    let hot_items = input
+        .hot_tier_items
+        .iter()
+        .map(|h| HotItemRef {
+            id: h.id,
+            memory_type: h.memory_type.to_string(),
+        })
+        .collect();
+
     CompilationResult {
         package,
+        hot_items,
         selected_items,
         rejected_items: all_rejected,
         candidates_found: total_candidates_found,
@@ -947,6 +969,7 @@ pub struct AuditEntryInput<'a> {
 /// Captures the full compilation trace: classification, retrieval profiles,
 /// candidate decisions, token counts, output format, and latency breakdown.
 pub fn build_audit_entry(input: AuditEntryInput<'_>) -> crate::db::audit::NewAuditEntry {
+    let hot_json = serde_json::to_value(&input.result.hot_items).ok();
     let selected_json = serde_json::to_value(&input.result.selected_items).ok();
     let rejected_json = serde_json::to_value(&input.result.rejected_items).ok();
 
@@ -970,6 +993,7 @@ pub fn build_audit_entry(input: AuditEntryInput<'_>) -> crate::db::audit::NewAud
         candidates_found: Some(input.result.candidates_found),
         candidates_selected: Some(input.result.candidates_selected),
         candidates_rejected: Some(input.result.candidates_rejected),
+        hot_items: hot_json,
         selected_items: selected_json,
         rejected_items: rejected_json,
         compiled_tokens: Some(input.result.package.token_count),
@@ -1639,6 +1663,12 @@ mod tests {
     #[test]
     fn audit_entry_captures_all_fields() {
         let input = sample_input();
+        let hot_ids: Vec<String> = input
+            .hot_tier_items
+            .iter()
+            .map(|h| h.id.to_string())
+            .collect();
+        assert!(!hot_ids.is_empty(), "sample input should carry hot items");
         let result = compile_package(input);
 
         let entry = build_audit_entry(AuditEntryInput {
@@ -1677,6 +1707,15 @@ mod tests {
         assert!(entry.candidates_found.is_some());
         assert!(entry.candidates_selected.is_some());
         assert!(entry.candidates_rejected.is_some());
+        let recorded_hot: Vec<String> = entry
+            .hot_items
+            .as_ref()
+            .and_then(|v| v.as_array())
+            .expect("hot_items array")
+            .iter()
+            .map(|h| h["id"].as_str().expect("id").to_string())
+            .collect();
+        assert_eq!(recorded_hot, hot_ids);
         assert!(entry.selected_items.is_some());
         assert!(entry.rejected_items.is_some());
         assert!(entry.compiled_tokens.is_some());

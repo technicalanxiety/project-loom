@@ -114,6 +114,26 @@ export const CompilationDetailPage: React.FC = () => {
             ))}
           </div>
 
+          {data.hot_items != null && (
+            <div>
+              <h3 style={{ marginTop: '1.5rem', marginBottom: '0.5rem', fontSize: '0.95rem' }}>
+                Hot-Tier Items
+              </h3>
+              <pre
+                style={{
+                  background: '#f5f6fa',
+                  borderRadius: '6px',
+                  padding: '0.75rem',
+                  fontSize: '0.8rem',
+                  overflow: 'auto',
+                  maxHeight: '300px',
+                }}
+              >
+                {JSON.stringify(data.hot_items, null, 2)}
+              </pre>
+            </div>
+          )}
+
           {data.selected_items != null && (
             <div>
               <h3 style={{ marginTop: '1.5rem', marginBottom: '0.5rem', fontSize: '0.95rem' }}>

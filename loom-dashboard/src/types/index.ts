@@ -120,6 +120,7 @@ export interface CompilationSummary {
 export interface CompilationDetail extends CompilationSummary {
   secondary_class: string | null;
   secondary_confidence: number | null;
+  hot_items: unknown;
   selected_items: unknown;
   rejected_items: unknown;
   output_format: string | null;
