@@ -370,6 +370,7 @@ async fn main() {
     let _scheduler_handles = scheduler::start_scheduler(
         state.pools.offline.clone(),
         state.llm_client.clone(),
+        state.config.llm.clone(),
         cancel_token.clone(),
     );
 

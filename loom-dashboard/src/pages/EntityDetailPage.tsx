@@ -18,9 +18,12 @@ function describeReport(r: ForgetReport): string {
     r.episodes_purged && `${r.episodes_purged} episode purged`,
     r.facts_deleted && `${r.facts_deleted} fact(s) deleted`,
     r.facts_detached && `${r.facts_detached} fact(s) detached`,
+    r.facts_restored && `${r.facts_restored} older fact(s) made current again`,
     r.summaries_invalidated && `${r.summaries_invalidated} summary(ies) invalidated`,
     r.procedures_deleted && `${r.procedures_deleted} procedure(s) deleted`,
     r.entities_deleted && `${r.entities_deleted} entity(ies) deleted`,
+    r.snapshots_scrubbed && `${r.snapshots_scrubbed} snapshot(s) scrubbed`,
+    r.audit_queries_cleared && `${r.audit_queries_cleared} audit query(ies) cleared`,
   ].filter(Boolean);
   return parts.length > 0 ? `Forgotten: ${parts.join(', ')}.` : 'Nothing to forget.';
 }

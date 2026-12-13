@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use loom_engine::db::consolidation::insert_consolidation_log;
 use loom_engine::db::entities::{insert_entity, NewEntity};
-use loom_engine::db::facts::{get_fact_by_id, insert_fact, NewFact};
+use loom_engine::db::facts::{get_fact_by_id, insert_fact, supersede_fact, NewFact};
 use loom_engine::db::procedures::{insert_procedure, NewProcedure};
 use loom_engine::pipeline::offline::supersede::{
     new_fact_details_from, resolve_supersessions_batch,
@@ -409,6 +409,33 @@ mod summary_recall {
             other => panic!("expected summary payload, got {other:?}"),
         }
     }
+
+    #[tokio::test]
+    async fn debug_queries_see_summaries_without_fact_lookup() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let loom = entity(&pool, &ns, "Loom").await;
+        let current = summary(&pool, &ns, loom, axis(0), false).await;
+
+        let result = execute_profiles(
+            &pool,
+            &[
+                RetrievalProfile::GraphNeighborhood,
+                RetrievalProfile::EpisodeRecall,
+            ],
+            &axis(0),
+            &ns,
+            &["Loom".to_string()],
+            &TaskClass::Debug,
+        )
+        .await
+        .expect("execute profiles");
+
+        assert!(
+            result.candidates.iter().any(|c| c.id == current),
+            "debug retrieval should include the current summary"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -642,6 +669,128 @@ mod forgetting {
             forget_fact(&pool, &ns, f.id).await,
             Err(ForgetError::NotFound(..))
         ));
+    }
+
+    #[tokio::test]
+    async fn forgetting_the_newer_value_restores_the_older_one() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let x = entity(&pool, &ns, "X").await;
+        let alice = entity(&pool, &ns, "Alice").await;
+        let bob = entity(&pool, &ns, "Bob").await;
+        let old = fact(&pool, &ns, x, "owned_by", alice).await;
+        let new = fact(&pool, &ns, x, "owned_by", bob).await;
+        supersede_fact(&pool, old.id, new.id)
+            .await
+            .expect("supersede");
+
+        let report = forget_fact(&pool, &ns, new.id).await.expect("forget");
+        assert_eq!(report.facts_restored, 1);
+
+        let old = reload(&pool, old.id).await;
+        assert_current(&old);
+        assert_eq!(old.superseded_by, None);
+        assert_eq!(old.evidence_status, "extracted");
+    }
+
+    #[tokio::test]
+    async fn forgetting_a_middle_value_repoints_the_chain() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let x = entity(&pool, &ns, "X").await;
+        let (a, b, c) = (
+            entity(&pool, &ns, "Alice").await,
+            entity(&pool, &ns, "Bob").await,
+            entity(&pool, &ns, "Carol").await,
+        );
+        let fa = fact(&pool, &ns, x, "owned_by", a).await;
+        let fb = fact(&pool, &ns, x, "owned_by", b).await;
+        let fc = fact(&pool, &ns, x, "owned_by", c).await;
+        supersede_fact(&pool, fa.id, fb.id)
+            .await
+            .expect("supersede a");
+        supersede_fact(&pool, fb.id, fc.id)
+            .await
+            .expect("supersede b");
+
+        let report = forget_fact(&pool, &ns, fb.id).await.expect("forget");
+        assert_eq!(report.facts_restored, 0);
+
+        let fa = reload(&pool, fa.id).await;
+        assert!(fa.valid_until.is_some(), "Alice stays retired behind Carol");
+        assert_eq!(fa.superseded_by, Some(fc.id));
+        assert_current(&reload(&pool, fc.id).await);
+    }
+
+    #[tokio::test]
+    async fn forgetting_scrubs_snapshots_and_audit_queries() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let a = entity(&pool, &ns, "A").await;
+        let b = entity(&pool, &ns, "B").await;
+        let gone = fact(&pool, &ns, a, "uses", b).await;
+        let kept = fact(&pool, &ns, b, "uses", a).await;
+
+        let snapshot: Uuid = sqlx::query_scalar(
+            "INSERT INTO loom_snapshots (namespace, hot_entities, hot_facts, hot_procedures, total_tokens)
+             VALUES ($1, '[]', $2, NULL, 30) RETURNING id",
+        )
+        .bind(&ns)
+        .bind(serde_json::json!([
+            {"id": gone.id, "subject_id": a, "predicate": "uses", "object_id": b},
+            {"id": kept.id, "subject_id": b, "predicate": "uses", "object_id": a},
+        ]))
+        .fetch_one(&pool)
+        .await
+        .expect("insert snapshot");
+
+        let audit = |selected: Uuid, query: &'static str| {
+            let pool = pool.clone();
+            let ns = ns.clone();
+            async move {
+                sqlx::query_scalar::<_, Uuid>(
+                    "INSERT INTO loom_audit_log (task_class, namespace, query_text, primary_class,
+                                                 retrieval_profile, selected_items)
+                     VALUES ('chat', $1, $2, 'chat', 'fact_lookup', $3) RETURNING id",
+                )
+                .bind(&ns)
+                .bind(query)
+                .bind(serde_json::json!([{"id": selected, "memory_type": "semantic"}]))
+                .fetch_one(&pool)
+                .await
+                .expect("insert audit")
+            }
+        };
+        let surfaced = audit(gone.id, "what does A use?").await;
+        let unrelated = audit(kept.id, "what does B use?").await;
+
+        let report = forget_fact(&pool, &ns, gone.id).await.expect("forget");
+        assert_eq!(report.snapshots_scrubbed, 1);
+        assert_eq!(report.audit_queries_cleared, 1);
+
+        let hot_facts: serde_json::Value =
+            sqlx::query_scalar("SELECT hot_facts FROM loom_snapshots WHERE id = $1")
+                .bind(snapshot)
+                .fetch_one(&pool)
+                .await
+                .expect("snapshot");
+        let ids: Vec<&str> = hot_facts
+            .as_array()
+            .expect("array")
+            .iter()
+            .map(|f| f["id"].as_str().expect("id"))
+            .collect();
+        assert_eq!(ids, vec![kept.id.to_string().as_str()]);
+
+        let queries: Vec<(Uuid, Option<String>)> =
+            sqlx::query_as("SELECT id, query_text FROM loom_audit_log WHERE id = ANY($1)")
+                .bind(vec![surfaced, unrelated])
+                .fetch_all(&pool)
+                .await
+                .expect("audit rows");
+        for (id, text) in queries {
+            assert_eq!(text.is_none(), id == surfaced, "audit row {id}");
+        }
     }
 }
 

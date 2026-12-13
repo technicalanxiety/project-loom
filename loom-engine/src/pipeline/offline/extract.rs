@@ -67,7 +67,7 @@ pub enum PipelineError {
 
 /// Most facts, or entities, without an embedding to embed in one pipeline
 /// run. Bounds the embedding load when a namespace has a large backlog.
-const EMBED_BATCH: i64 = 200;
+pub const EMBED_BATCH: i64 = 200;
 
 /// The text a fact is embedded as: a plain sentence, so it lands near the
 /// questions that ask about it ("Loom uses PostgreSQL").

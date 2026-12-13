@@ -255,82 +255,98 @@ pub fn deduplicate_candidates(
     (kept, rejected)
 }
 
-/// Drop fact candidates that a summary candidate already covers.
+/// Select warm tier candidates within the token budget, letting summaries
+/// replace the facts they cover.
 ///
-/// A summary is a compressed cluster of facts; sending both wastes budget
-/// and repeats the same knowledge. Facts cited in any summary's
-/// `source_facts` are rejected as `covered_by_summary`.
-pub fn suppress_summarized_facts(
-    candidates: Vec<RankedCandidate>,
-) -> (Vec<RankedCandidate>, Vec<RejectedItem>) {
-    let covered: HashSet<Uuid> = candidates
-        .iter()
-        .filter_map(|rc| match &rc.candidate.payload {
-            CandidatePayload::Summary(s) => Some(s.source_facts.iter().copied()),
-            _ => None,
-        })
-        .flatten()
-        .collect();
-
-    if covered.is_empty() {
-        return (candidates, Vec::new());
-    }
-
-    let (kept, dropped): (Vec<_>, Vec<_>) = candidates.into_iter().partition(|rc| {
-        !(matches!(rc.candidate.payload, CandidatePayload::Fact(_))
-            && covered.contains(&rc.candidate.id))
-    });
-
-    let rejected = dropped
-        .into_iter()
-        .map(|rc| RejectedItem {
-            id: rc.candidate.id,
-            memory_type: rc.candidate.memory_type.to_string(),
-            reason: "covered_by_summary".to_string(),
-        })
-        .collect();
-
-    (kept, rejected)
-}
-
-// ---------------------------------------------------------------------------
-// Budget trimming
-// ---------------------------------------------------------------------------
-
-/// Trim candidates to fit within a warm tier token budget.
-///
-/// Candidates are already sorted by score descending. Removes lowest-ranked
-/// candidates until the total fits within the budget.
-pub fn trim_to_warm_budget(
+/// Candidates arrive sorted by score descending and are admitted greedily.
+/// A summary's source facts are suppressed only once the summary itself is
+/// admitted, so a summary cut for budget never takes its facts with it.
+/// Admitting a summary evicts its already-admitted source facts and refunds
+/// their tokens; candidates that missed the budget earlier get another pass
+/// at the freed space.
+pub fn select_within_budget(
     candidates: Vec<RankedCandidate>,
     budget: usize,
     hot_tier_tokens: usize,
 ) -> (Vec<RankedCandidate>, Vec<RejectedItem>) {
     let remaining_budget = budget.saturating_sub(hot_tier_tokens);
-    let mut total_tokens = 0usize;
-    let mut kept = Vec::new();
+    let mut covered: HashSet<Uuid> = HashSet::new();
+    let mut kept: Vec<(usize, usize, RankedCandidate)> = Vec::new();
+    let mut used = 0usize;
     let mut rejected = Vec::new();
+    let mut pending: Vec<(usize, RankedCandidate)> = candidates.into_iter().enumerate().collect();
 
-    for rc in candidates {
-        let tokens = estimate_candidate_tokens(&rc.candidate);
-        if total_tokens + tokens <= remaining_budget {
-            total_tokens += tokens;
-            kept.push(rc);
-        } else {
-            rejected.push(RejectedItem {
-                id: rc.candidate.id,
-                memory_type: rc.candidate.memory_type.to_string(),
-                reason: "token_budget_exceeded".to_string(),
-            });
+    let is_fact = |rc: &RankedCandidate| matches!(rc.candidate.payload, CandidatePayload::Fact(_));
+    let reject = |rc: &RankedCandidate, reason: &str| RejectedItem {
+        id: rc.candidate.id,
+        memory_type: rc.candidate.memory_type.to_string(),
+        reason: reason.to_string(),
+    };
+
+    loop {
+        let mut missed = Vec::new();
+        let mut admitted_any = false;
+
+        for (order, rc) in pending {
+            if is_fact(&rc) && covered.contains(&rc.candidate.id) {
+                rejected.push(reject(&rc, "covered_by_summary"));
+                continue;
+            }
+            let tokens = estimate_candidate_tokens(&rc.candidate);
+            let source_facts: &[Uuid] = match &rc.candidate.payload {
+                CandidatePayload::Summary(s) => &s.source_facts,
+                _ => &[],
+            };
+            let refund: usize = kept
+                .iter()
+                .filter(|(_, _, k)| is_fact(k) && source_facts.contains(&k.candidate.id))
+                .map(|(_, t, _)| *t)
+                .sum();
+
+            if used - refund + tokens > remaining_budget {
+                missed.push((order, rc));
+                continue;
+            }
+            if refund > 0 || !source_facts.is_empty() {
+                covered.extend(source_facts.iter().copied());
+                kept.retain(|(_, _, k)| {
+                    let evict = is_fact(k) && covered.contains(&k.candidate.id);
+                    if evict {
+                        rejected.push(reject(k, "covered_by_summary"));
+                    }
+                    !evict
+                });
+                used -= refund;
+            }
+            used += tokens;
+            kept.push((order, tokens, rc));
+            admitted_any = true;
+        }
+
+        pending = missed;
+        if !admitted_any || pending.is_empty() {
+            break;
         }
     }
 
+    for (_, rc) in pending {
+        let reason = if is_fact(&rc) && covered.contains(&rc.candidate.id) {
+            "covered_by_summary"
+        } else {
+            "token_budget_exceeded"
+        };
+        rejected.push(reject(&rc, reason));
+    }
+
+    kept.sort_by_key(|(order, _, _)| *order);
+    let kept: Vec<RankedCandidate> = kept.into_iter().map(|(_, _, rc)| rc).collect();
+
     tracing::info!(
-        warm_tokens = total_tokens,
+        warm_tokens = used,
         budget = remaining_budget,
         kept = kept.len(),
         rejected = rejected.len(),
-        "warm tier candidates trimmed to budget"
+        "warm tier candidates selected within budget"
     );
 
     (kept, rejected)
@@ -346,7 +362,7 @@ pub fn trim_to_warm_budget(
 ///
 /// 1. Deduplicate ranked candidates by identifier.
 /// 2. Compute hot tier token cost.
-/// 3. Trim warm tier candidates to fit within budget.
+/// 3. Select warm tier candidates within budget (summaries replace covered facts).
 /// 4. Format output in the requested format (structured XML or compact JSON).
 /// 5. Compute total token count.
 /// 6. Return compiled package with audit metadata.
@@ -370,8 +386,6 @@ pub fn compile_package(input: CompilationInput) -> CompilationResult {
         .collect();
 
     let (deduped, mut all_rejected) = deduplicate_candidates(warm_candidates);
-    let (deduped, covered_rejected) = suppress_summarized_facts(deduped);
-    all_rejected.extend(covered_rejected);
 
     // Step 2: Compute hot tier token cost.
     let hot_tier_tokens: usize = input
@@ -380,9 +394,10 @@ pub fn compile_package(input: CompilationInput) -> CompilationResult {
         .map(estimate_hot_item_tokens)
         .sum();
 
-    // Step 3: Trim warm tier candidates to budget.
+    // Step 3: Select warm tier candidates within budget; admitted summaries
+    // replace the facts they cover.
     let (selected_warm, budget_rejected) =
-        trim_to_warm_budget(deduped, input.warm_tier_budget, hot_tier_tokens);
+        select_within_budget(deduped, input.warm_tier_budget, hot_tier_tokens);
     all_rejected.extend(budget_rejected);
 
     // Build selected items metadata for audit.
@@ -1089,13 +1104,57 @@ mod tests {
         let covered_id = covered.candidate.id;
         let uncovered_id = uncovered.candidate.id;
 
-        let (kept, rejected) = suppress_summarized_facts(vec![summary, covered, uncovered]);
+        let (kept, rejected) = select_within_budget(vec![summary, covered, uncovered], 10_000, 0);
 
         let kept_ids: Vec<Uuid> = kept.iter().map(|rc| rc.candidate.id).collect();
         assert!(!kept_ids.contains(&covered_id));
         assert!(kept_ids.contains(&uncovered_id));
         assert_eq!(kept.len(), 2);
         assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].reason, "covered_by_summary");
+    }
+
+    #[test]
+    fn summary_cut_for_budget_keeps_its_facts() {
+        let fact = make_ranked_fact(0.8);
+        let fact_id = fact.candidate.id;
+        let mut summary = make_ranked_summary(vec![fact_id]);
+        if let CandidatePayload::Summary(s) = &mut summary.candidate.payload {
+            s.summary_text = "x".repeat(4_000);
+        }
+        let fact_tokens = estimate_candidate_tokens(&fact.candidate);
+
+        let (kept, rejected) = select_within_budget(vec![summary, fact], fact_tokens, 0);
+
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].candidate.id, fact_id);
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].reason, "token_budget_exceeded");
+    }
+
+    #[test]
+    fn admitted_summary_refunds_covered_fact_tokens() {
+        // Covered fact outranks its summary; once the summary is admitted the
+        // fact's tokens go back to the pool and the next item fits.
+        let covered = make_ranked_fact(0.95);
+        let covered_id = covered.candidate.id;
+        let summary = make_ranked_summary(vec![covered_id]);
+        let summary_id = summary.candidate.id;
+        let later = make_ranked_fact(0.5);
+        let later_id = later.candidate.id;
+        let budget = estimate_candidate_tokens(&covered.candidate)
+            + estimate_candidate_tokens(&summary.candidate);
+        assert!(
+            estimate_candidate_tokens(&later.candidate)
+                <= estimate_candidate_tokens(&covered.candidate)
+        );
+
+        let (kept, rejected) = select_within_budget(vec![covered, summary, later], budget, 0);
+
+        let kept_ids: Vec<Uuid> = kept.iter().map(|rc| rc.candidate.id).collect();
+        assert_eq!(kept_ids, vec![summary_id, later_id]);
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].id, covered_id);
         assert_eq!(rejected[0].reason, "covered_by_summary");
     }
 

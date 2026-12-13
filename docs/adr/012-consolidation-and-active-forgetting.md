@@ -132,13 +132,16 @@ and forgetting:
 
 ### Summaries in recall
 
-Summaries are read back, not just written. `loom_think` fact-lookup
-retrieval (`execute_summary_lookup` in `pipeline/online/retrieve.rs`) pulls
-up to five current summaries (not invalidated, not deleted, subject entity
-not deleted) by embedding similarity, ranked with the `summary` weight. When
-a summary makes the package, compilation drops the individual facts it cites
-(`suppress_summarized_facts`, rejection reason `covered_by_summary`) so the
-same knowledge is not spent twice against the token budget.
+Summaries are read back, not just written. Every `loom_think` retrieval,
+whatever the task class and its profiles (`execute_summary_lookup` in
+`pipeline/online/retrieve.rs`), pulls up to five current summaries (not
+invalidated, not deleted, subject entity not deleted) by embedding
+similarity, ranked with the class's `summary` weight. Compilation
+(`select_within_budget`) admits candidates greedily by score; only when a
+summary is admitted are the facts it cites dropped (rejection reason
+`covered_by_summary`) and any already admitted evicted, their tokens going
+back to the budget. A summary cut for budget therefore never takes its
+facts with it.
 
 ### Forgetting on request (`db/forget.rs`)
 
@@ -157,6 +160,19 @@ namespace:
   age out through the normal TTL. Entities left with no source episodes and
   no live facts are soft-deleted.
 - **Fact.** Soft-deleted; summaries citing it are invalidated.
+
+Either way, a deleted fact that had superseded an older one hands its slot
+back. Forgetting is "this should not be known", not "the value changed", so
+the older fact becomes current again (forgetting "X owned_by Bob" restores
+"X owned_by Alice"). If the deleted fact had itself been superseded, its
+predecessor is re-pointed at that successor and stays retired. A
+predecessor whose exact triple is current again is left retired.
+
+Forgotten facts, procedures and entities are removed from `loom_snapshots`
+hot-tier history. Audit entries whose package selected any forgotten item
+lose `query_text`, the only free text the audit log holds. A query that
+mentioned the words without retrieving them cannot be identified and keeps
+its text.
 
 An episode in `processing` is refused (409): extraction would write facts
 after the purge. Soft-deleted facts are excluded from `loom_recall` even

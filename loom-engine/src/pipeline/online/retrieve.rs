@@ -455,15 +455,10 @@ pub async fn execute_fact_lookup(
         })
         .collect::<Vec<_>>();
 
-    // Summaries are compressed facts, so they are retrieved under the
-    // fact_lookup profile rather than competing for a profile slot.
-    let mut candidates = candidates;
-    candidates.extend(execute_summary_lookup(pool, query_embedding, namespace).await?);
-
     Ok(candidates)
 }
 
-/// Maximum summaries returned alongside fact_lookup.
+/// Maximum summaries returned per query.
 const SUMMARY_LOOKUP_LIMIT: i64 = 5;
 
 /// Retrieve current knowledge summaries by embedding similarity.
@@ -977,7 +972,10 @@ pub async fn execute_profiles(
     let run_procedure_assist = profiles.contains(&RetrievalProfile::ProcedureAssist);
 
     // Execute all active profiles in parallel with per-profile timeouts.
-    let (fact_result, episode_result, graph_result, procedure_result) = tokio::join!(
+    // Summaries are looked up for every task class, alongside whichever
+    // profiles run, so each class's summary weight actually applies; they
+    // do not take a profile slot.
+    let (fact_result, episode_result, graph_result, procedure_result, summary_result) = tokio::join!(
         async {
             if run_fact_lookup {
                 let t = std::time::Instant::now();
@@ -1076,6 +1074,10 @@ pub async fn execute_profiles(
                 None
             }
         },
+        tokio::time::timeout(
+            PROFILE_TIMEOUT,
+            execute_summary_lookup(pool, query_embedding, namespace),
+        ),
     );
 
     // Collect results and execution metadata.
@@ -1123,6 +1125,15 @@ pub async fn execute_profiles(
     collect_profile!(episode_result, RetrievalProfile::EpisodeRecall);
     collect_profile!(graph_result, RetrievalProfile::GraphNeighborhood);
     collect_profile!(procedure_result, RetrievalProfile::ProcedureAssist);
+
+    match summary_result {
+        Ok(Ok(summaries)) => all_candidates.extend(summaries),
+        Ok(Err(e)) => tracing::error!(error = %e, "summary lookup failed"),
+        Err(_) => tracing::warn!(
+            timeout_secs = PROFILE_TIMEOUT.as_secs(),
+            "summary lookup timed out, continuing without summaries"
+        ),
+    }
 
     // Deduplicate candidates by ID, keeping the highest-scoring entry.
     let mut seen_ids: HashSet<Uuid> = HashSet::new();

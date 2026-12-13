@@ -397,9 +397,12 @@ export interface ForgetReport {
   episodes_purged: number;
   facts_deleted: number;
   facts_detached: number;
+  facts_restored: number;
   summaries_invalidated: number;
   procedures_deleted: number;
   entities_deleted: number;
+  snapshots_scrubbed: number;
+  audit_queries_cleared: number;
 }
 
 // ---------------------------------------------------------------------------

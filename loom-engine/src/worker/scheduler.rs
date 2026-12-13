@@ -1,6 +1,6 @@
 //! Periodic scheduled tasks via tokio.
 //!
-//! Runs three background jobs on fixed intervals, all cancellable via
+//! Runs background jobs on fixed intervals, all cancellable via
 //! [`tokio_util::sync::CancellationToken`]:
 //!
 //! - **Daily hot tier snapshot** — captures hot entities, facts, and procedures
@@ -9,6 +9,12 @@
 //!   updates tier assignments on entity and fact serving state.
 //! - **Weekly entity health check** — identifies potential duplicate entity
 //!   pairs by embedding similarity and logs them for dashboard surfacing.
+//! - **Daily consolidation** — per-namespace synthesis and forgetting.
+//! - **Embedding backfill** — at startup and every 15 minutes, embeds every
+//!   live entity and fact still missing a serving embedding, in every
+//!   namespace. Extraction only backfills the namespace it just processed,
+//!   so a quiet namespace would otherwise stay partly invisible to
+//!   similarity matching and fact lookup.
 
 use std::time::Duration;
 
@@ -17,8 +23,10 @@ use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::config::LlmConfig;
 use crate::db::snapshots::{self, NewSnapshot};
 use crate::llm::client::LlmClient;
+use crate::pipeline::offline::extract;
 use crate::worker::consolidator;
 
 // ---------------------------------------------------------------------------
@@ -35,11 +43,18 @@ pub enum SchedulerError {
     /// A snapshot insertion error.
     #[error("snapshot error: {0}")]
     Snapshot(#[from] snapshots::SnapshotError),
+
+    /// An extraction-pipeline error (embedding backfill).
+    #[error("pipeline error: {0}")]
+    Pipeline(#[from] extract::PipelineError),
 }
 
 // ---------------------------------------------------------------------------
 // Schedule intervals
 // ---------------------------------------------------------------------------
+
+/// Interval for the embedding backfill job.
+const EMBEDDING_BACKFILL_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 /// Interval for the daily snapshot job (24 hours).
 const DAILY_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -107,11 +122,12 @@ pub struct DuplicateEntityPair {
 
 /// Start all scheduled background jobs.
 ///
-/// Spawns four tokio tasks:
+/// Spawns five tokio tasks:
 /// 1. Daily hot tier snapshot (every 24 hours).
 /// 2. Daily tier promotion/demotion check (every 24 hours).
 /// 3. Weekly entity health check (every 7 days).
 /// 4. Daily consolidation cycle (every 24 hours, checks per-namespace schedules).
+/// 5. Embedding backfill (once at startup, then every 15 minutes).
 ///
 /// All tasks are cancellable via the provided [`CancellationToken`].
 /// Returns a `Vec` of [`tokio::task::JoinHandle`] for each spawned task.
@@ -119,11 +135,13 @@ pub struct DuplicateEntityPair {
 /// # Arguments
 ///
 /// * `pool` — The **offline** database connection pool.
-/// * `ollama` — The Ollama LLM client for synthesis.
+/// * `llm` — The LLM client for synthesis and embeddings.
+/// * `llm_config` — Model settings for the embedding backfill.
 /// * `cancel_token` — Token to signal graceful shutdown of all jobs.
 pub fn start_scheduler(
     pool: PgPool,
     llm: LlmClient,
+    llm_config: LlmConfig,
     cancel_token: CancellationToken,
 ) -> Vec<tokio::task::JoinHandle<()>> {
     tracing::info!("starting scheduled task runner");
@@ -190,12 +208,96 @@ pub fn start_scheduler(
         .await;
     });
 
+    let backfill_pool = pool.clone();
+    let backfill_llm = llm.clone();
+    let backfill_token = cancel_token.clone();
+    let backfill_handle = tokio::spawn(async move {
+        tokio::select! {
+            _ = backfill_token.cancelled() => return,
+            result = run_embedding_backfill(&backfill_pool, &backfill_llm, &llm_config) => {
+                if let Err(e) = result {
+                    tracing::error!(task = "embedding_backfill", error = %e, "startup embedding backfill failed");
+                }
+            }
+        }
+        run_periodic(
+            "embedding_backfill",
+            EMBEDDING_BACKFILL_INTERVAL,
+            backfill_token,
+            move || {
+                let p = backfill_pool.clone();
+                let l = backfill_llm.clone();
+                let c = llm_config.clone();
+                async move { run_embedding_backfill(&p, &l, &c).await }
+            },
+        )
+        .await;
+    });
+
     vec![
         snapshot_handle,
         tier_handle,
         health_handle,
         consolidation_handle,
+        backfill_handle,
     ]
+}
+
+// ---------------------------------------------------------------------------
+// Embedding backfill
+// ---------------------------------------------------------------------------
+
+/// Embed every live entity and fact still missing a serving embedding.
+///
+/// Works namespace by namespace in batches of [`extract::EMBED_BATCH`]. A
+/// short batch means the namespace is drained or the embedder failed (the
+/// failure is already logged); either way move on and let the next run
+/// pick up the rest.
+async fn run_embedding_backfill(
+    pool: &PgPool,
+    llm: &LlmClient,
+    config: &LlmConfig,
+) -> Result<(), SchedulerError> {
+    let namespaces: Vec<String> = sqlx::query_scalar(
+        r#"
+        SELECT e.namespace FROM loom_entities e
+        JOIN loom_entity_state es ON es.entity_id = e.id
+        WHERE e.deleted_at IS NULL AND es.embedding IS NULL
+        UNION
+        SELECT f.namespace FROM loom_facts f
+        JOIN loom_fact_state fs ON fs.fact_id = f.id
+        WHERE f.deleted_at IS NULL AND fs.embedding IS NULL
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    for namespace in &namespaces {
+        let mut entities = 0;
+        loop {
+            let n = extract::embed_pending_entities(pool, llm, config, namespace).await?;
+            entities += n;
+            if (n as i64) < extract::EMBED_BATCH {
+                break;
+            }
+        }
+        let mut facts = 0;
+        loop {
+            let n = extract::embed_pending_facts(pool, llm, config, namespace).await?;
+            facts += n;
+            if (n as i64) < extract::EMBED_BATCH {
+                break;
+            }
+        }
+        tracing::info!(
+            namespace,
+            entities,
+            facts,
+            "embedding backfill pass complete"
+        );
+    }
+
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -881,8 +983,13 @@ mod tests {
         let cancel_token = CancellationToken::new();
         let pool = dummy_pool();
 
-        let handles = start_scheduler(pool, dummy_llm_client(), cancel_token.clone());
-        assert_eq!(handles.len(), 4, "should spawn 4 scheduled tasks");
+        let handles = start_scheduler(
+            pool,
+            dummy_llm_client(),
+            dummy_llm_config(),
+            cancel_token.clone(),
+        );
+        assert_eq!(handles.len(), 5, "should spawn 5 scheduled tasks");
 
         // Cancel immediately.
         cancel_token.cancel();
@@ -931,15 +1038,18 @@ mod tests {
     /// `LlmClient::new` builds a plain reqwest client with no network call,
     /// so this never fails or connects.
     fn dummy_llm_client() -> LlmClient {
-        let config = crate::config::LlmConfig {
+        LlmClient::new(&dummy_llm_config()).expect("should build client")
+    }
+
+    fn dummy_llm_config() -> LlmConfig {
+        crate::config::LlmConfig {
             ollama_url: "http://invalid.invalid:0".to_string(),
             extraction_model: "test-model".to_string(),
             classification_model: "test-model".to_string(),
             embedding_model: "test-model".to_string(),
             azure_openai_url: None,
             azure_openai_key: None,
-        };
-        LlmClient::new(&config).expect("should build client")
+        }
     }
 
     // -- Snapshot token estimation ------------------------------------------
@@ -1086,12 +1196,17 @@ mod tests {
     // -- Scheduler spawns correct number of tasks ---------------------------
 
     #[tokio::test]
-    async fn scheduler_spawns_four_tasks() {
+    async fn scheduler_spawns_five_tasks() {
         let cancel_token = CancellationToken::new();
         let pool = dummy_pool();
 
-        let handles = start_scheduler(pool, dummy_llm_client(), cancel_token.clone());
-        assert_eq!(handles.len(), 4, "scheduler should spawn exactly 4 tasks");
+        let handles = start_scheduler(
+            pool,
+            dummy_llm_client(),
+            dummy_llm_config(),
+            cancel_token.clone(),
+        );
+        assert_eq!(handles.len(), 5, "scheduler should spawn exactly 5 tasks");
 
         cancel_token.cancel();
         for handle in handles {

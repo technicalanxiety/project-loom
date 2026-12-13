@@ -655,9 +655,15 @@ Exactly one of `episode_id` or `fact_id`. Forgetting an episode:
 - deletes facts and procedures sourced only from it, and removes it from
   `source_episodes` of those with other sources;
 - invalidates summaries citing any deleted fact;
-- deletes entities left with no source episodes and no live facts.
+- deletes entities left with no source episodes and no live facts;
+- removes forgotten items from hot-tier snapshot history, and clears the
+  query text of audit entries whose package surfaced them.
 
-Forgetting a fact deletes it and invalidates summaries that cite it.
+Forgetting a fact deletes it and invalidates summaries that cite it. If
+the forgotten fact had superseded an older value, that value becomes
+current again: forgetting "X owned_by Bob" restores "X owned_by Alice".
+Audit entries keep only bare ids otherwise, but a query that *mentioned*
+the forgotten words without retrieving them keeps its text.
 Returns 404 for an id not in the namespace (including one already
 forgotten) and 409 for an episode that is mid-extraction (retry once it
 completes).
@@ -669,9 +675,12 @@ completes).
   "episodes_purged": 1,
   "facts_deleted": 3,
   "facts_detached": 1,
+  "facts_restored": 0,
   "summaries_invalidated": 1,
   "procedures_deleted": 0,
-  "entities_deleted": 2
+  "entities_deleted": 2,
+  "snapshots_scrubbed": 1,
+  "audit_queries_cleared": 0
 }
 ```
 

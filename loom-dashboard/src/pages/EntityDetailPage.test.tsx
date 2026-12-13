@@ -47,9 +47,12 @@ const report: ForgetReport = {
   episodes_purged: 0,
   facts_deleted: 1,
   facts_detached: 0,
+  facts_restored: 0,
   summaries_invalidated: 0,
   procedures_deleted: 0,
   entities_deleted: 0,
+  snapshots_scrubbed: 0,
+  audit_queries_cleared: 0,
 };
 
 function renderPage() {
