@@ -378,6 +378,13 @@ pub async fn run_full_extraction_pipeline(
     tracing::debug!(episode_id = %episode_id, "step 8: initializing fact serving state");
 
     state::initialize_fact_serving_state(pool, &fact_result.created_fact_ids).await?;
+    let restated: Vec<Uuid> = fact_result
+        .inserted_fact_ids
+        .iter()
+        .filter(|id| !fact_result.created_fact_ids.contains(id))
+        .copied()
+        .collect();
+    state::reinforce_facts(pool, &restated).await?;
     embed_pending_facts(pool, client, config, namespace).await?;
 
     // -- Step 9: Flag candidate procedures ----------------------------------

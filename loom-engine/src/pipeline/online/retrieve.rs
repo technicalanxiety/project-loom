@@ -271,6 +271,12 @@ pub struct FactCandidate {
     pub evidence_status: String,
     pub source_episodes: Vec<Uuid>,
     pub namespace: String,
+    /// When the fact became true; the recency clock for a fact never selected.
+    pub valid_from: chrono::DateTime<Utc>,
+    /// Last selection or restatement (ADR-013); restarts the recency clock.
+    pub last_accessed: Option<chrono::DateTime<Utc>>,
+    /// Serving-state salience, fed to the stability dimension.
+    pub salience: f64,
 }
 
 /// Payload for an episode candidate.
@@ -390,6 +396,9 @@ pub async fn execute_fact_lookup(
                1.0 - (fs.embedding <=> $1::vector) AS similarity,
                subj.name AS subject_name,
                obj.name AS object_name,
+               f.valid_from,
+               fs.last_accessed,
+               COALESCE(fs.salience_score, 0.5) AS salience,
                (
                  SELECT e.ingestion_mode
                  FROM loom_episodes e
@@ -411,6 +420,7 @@ pub async fn execute_fact_lookup(
           AND f.valid_until IS NULL
           AND f.deleted_at IS NULL
           AND fs.embedding IS NOT NULL
+          AND fs.tier IS DISTINCT FROM 'archived'
         ORDER BY fs.embedding <=> $1::vector ASC
         LIMIT $3
         "#,
@@ -449,6 +459,9 @@ pub async fn execute_fact_lookup(
                     evidence_status: row.evidence_status,
                     source_episodes: row.source_episodes,
                     namespace: row.namespace,
+                    valid_from: row.valid_from,
+                    last_accessed: row.last_accessed,
+                    salience: row.salience,
                 }),
                 provenance_mode,
             }
@@ -564,6 +577,9 @@ struct FactWithScore {
     similarity: f64,
     subject_name: String,
     object_name: String,
+    valid_from: chrono::DateTime<Utc>,
+    last_accessed: Option<chrono::DateTime<Utc>>,
+    salience: f64,
     /// Highest-authority ingestion_mode across source_episodes,
     /// ordered `live_mcp_capture > user_authored_seed > vendor_import`.
     best_ingestion_mode: Option<String>,
@@ -1536,6 +1552,9 @@ mod tests {
                 evidence_status: "extracted".to_string(),
                 source_episodes: vec![Uuid::new_v4()],
                 namespace: "default".to_string(),
+                valid_from: chrono::Utc::now(),
+                last_accessed: None,
+                salience: 0.5,
             }),
             provenance_mode: None,
         };

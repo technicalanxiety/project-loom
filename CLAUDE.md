@@ -177,6 +177,13 @@ burned once by mocked tests passing while a prod migration was broken.
   immediately. The scheduler runs four jobs now — `daily_consolidation` is the
   fourth, at a 24-hour interval. Per-namespace schedule and TTL knobs live in
   `loom_namespace_config` (migrations 018–020 added the columns).
+- **Touching salience, archival, or fact recency?** Re-read
+  [ADR-013](docs/adr/013-memory-lifecycle-salience-archival-recency.md).
+  Selection into a package bumps salience and stamps `last_accessed`;
+  daily tier management decays salience by elapsed time and moves warm
+  facts unused for `archival_ttl_days` (default 90) to `tier = 'archived'`,
+  which similarity fact lookup skips but graph traversal still reaches.
+  Fact recency is the later of `valid_from` and `last_accessed`.
 - **Touching the benchmark?** All three conditions (A/B/C) call the
   chat LLM so the `precision` column is comparable across the row —
   it measures fraction of expected entities mentioned in the answer.

@@ -62,7 +62,7 @@ pub struct FactState {
     pub access_count: Option<i32>,
     /// Last time this fact was accessed.
     pub last_accessed: Option<DateTime<Utc>>,
-    /// Tier placement: "hot" or "warm".
+    /// Tier placement: "hot", "warm", or (facts only) "archived".
     pub tier: Option<String>,
     /// Whether the user pinned this fact to hot tier.
     pub pinned: Option<bool>,

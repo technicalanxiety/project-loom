@@ -5,8 +5,8 @@
 //!
 //! - **Daily hot tier snapshot** — captures hot entities, facts, and procedures
 //!   per namespace and stores a snapshot in `loom_snapshots`.
-//! - **Daily tier management** — evaluates promotion and demotion criteria and
-//!   updates tier assignments on entity and fact serving state.
+//! - **Daily tier management** — decays salience, evaluates promotion and
+//!   demotion criteria, and archives facts unused for 90 days (ADR-013).
 //! - **Weekly entity health check** — identifies potential duplicate entity
 //!   pairs by embedding similarity and logs them for dashboard surfacing.
 //! - **Daily consolidation** — per-namespace synthesis and forgetting.
@@ -26,7 +26,7 @@ use uuid::Uuid;
 use crate::config::LlmConfig;
 use crate::db::snapshots::{self, NewSnapshot};
 use crate::llm::client::LlmClient;
-use crate::pipeline::offline::extract;
+use crate::pipeline::offline::{extract, state};
 use crate::worker::consolidator;
 
 // ---------------------------------------------------------------------------
@@ -47,6 +47,10 @@ pub enum SchedulerError {
     /// An extraction-pipeline error (embedding backfill).
     #[error("pipeline error: {0}")]
     Pipeline(#[from] extract::PipelineError),
+
+    /// A serving-state error (salience decay, archival).
+    #[error("serving state error: {0}")]
+    State(#[from] state::StateError),
 }
 
 // ---------------------------------------------------------------------------
@@ -404,7 +408,10 @@ pub async fn run_daily_snapshot(pool: &PgPool) -> Result<(), SchedulerError> {
 // Daily tier management
 // ---------------------------------------------------------------------------
 
-/// Evaluate promotion and demotion criteria and update tier assignments.
+/// Decay salience, then evaluate promotion, demotion, and archival.
+///
+/// **Salience decay**: by elapsed time since the last decay, per namespace
+/// `salience_daily_decay` (see [`state::decay_salience`]).
 ///
 /// **Promotion criteria** (warm → hot):
 /// - Item used in 5+ compilations within the last 14 days.
@@ -414,8 +421,15 @@ pub async fn run_daily_snapshot(pool: &PgPool) -> Result<(), SchedulerError> {
 /// - Fact is superseded (`evidence_status = 'superseded'`).
 /// - Hot tier exceeds namespace budget → demote lowest-salience item.
 ///
+/// **Archival** (warm → archived): current fact not selected or restated in
+/// `archival_ttl_days` (see [`state::archive_stale_facts`]).
+///
 /// **Validates: Requirements 24.1, 24.2, 24.3, 24.4, 24.5**
 pub async fn run_tier_management(pool: &PgPool) -> Result<(), SchedulerError> {
+    // Decay runs first so budget overflow demotes by up-to-date salience.
+    let decayed = state::decay_salience(pool).await?;
+    tracing::info!(decayed_count = decayed, "salience decayed");
+
     // --- Promotions --------------------------------------------------------
     let promoted = promote_eligible_items(pool).await?;
     tracing::info!(promoted_count = promoted, "tier promotions applied");
@@ -437,6 +451,10 @@ pub async fn run_tier_management(pool: &PgPool) -> Result<(), SchedulerError> {
         demoted_overflow = demoted_overflow,
         "budget overflow items demoted"
     );
+
+    // --- Archival: warm facts unused for archival_ttl_days -----------------
+    let archived = state::archive_stale_facts(pool).await?;
+    tracing::info!(archived_count = archived, "stale warm facts archived");
 
     Ok(())
 }

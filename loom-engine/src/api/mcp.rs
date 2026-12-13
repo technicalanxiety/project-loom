@@ -729,37 +729,11 @@ async fn fetch_warm_tier_budget(
         .unwrap_or(compile::DEFAULT_WARM_TIER_BUDGET))
 }
 
-/// Fire-and-forget update of access counts for selected candidates.
-///
-/// Increments `access_count` and sets `last_accessed = now()` on both
-/// `loom_fact_state` and `loom_entity_state` for the given IDs.
+/// Fire-and-forget record of the candidates selected into a package
+/// (salience bump, access count, last access; ADR-013).
 async fn update_access_counts(pool: &sqlx::PgPool, ids: &[Uuid]) {
-    for id in ids {
-        // Try fact state first.
-        let _ = sqlx::query(
-            r#"
-            UPDATE loom_fact_state
-            SET access_count = access_count + 1,
-                last_accessed = now()
-            WHERE fact_id = $1
-            "#,
-        )
-        .bind(id)
-        .execute(pool)
-        .await;
-
-        // Also try entity state.
-        let _ = sqlx::query(
-            r#"
-            UPDATE loom_entity_state
-            SET access_count = access_count + 1,
-                last_accessed = now()
-            WHERE entity_id = $1
-            "#,
-        )
-        .bind(id)
-        .execute(pool)
-        .await;
+    if let Err(e) = crate::pipeline::offline::state::record_selection(pool, ids).await {
+        tracing::error!(error = %e, count = ids.len(), "failed to record selected items");
     }
 }
 

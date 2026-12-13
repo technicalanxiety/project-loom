@@ -1044,6 +1044,9 @@ mod tests {
                 evidence_status: "extracted".to_string(),
                 source_episodes: vec![Uuid::new_v4()],
                 namespace: "default".to_string(),
+                valid_from: chrono::Utc::now(),
+                last_accessed: None,
+                salience: 0.5,
             }),
             provenance_mode: None,
         };
