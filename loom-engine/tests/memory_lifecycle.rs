@@ -439,6 +439,139 @@ mod summary_recall {
 }
 
 // ---------------------------------------------------------------------------
+// Procedure recall
+// ---------------------------------------------------------------------------
+
+mod procedure_recall {
+    use super::*;
+    use loom_engine::pipeline::online::compile::{compile_package, CompilationInput};
+    use loom_engine::pipeline::online::rank::rank_candidates;
+    use loom_engine::pipeline::online::retrieve::{execute_profiles, merge_profiles};
+    use loom_engine::pipeline::online::weight::apply_weights;
+    use loom_engine::types::classification::TaskClass;
+    use loom_engine::types::compilation::OutputFormat;
+    use pgvector::Vector;
+
+    fn axis(i: usize) -> Vector {
+        let mut v = vec![0.0f32; 768];
+        v[i] = 1.0;
+        Vector::from(v)
+    }
+
+    /// Insert a procedure with an embedding; `promoted` sets it to the state
+    /// the offline flagger leaves after enough observations.
+    async fn procedure(pool: &PgPool, ns: &str, pattern: &str, promoted: bool) -> Uuid {
+        let p = insert_procedure(
+            pool,
+            &NewProcedure {
+                pattern: pattern.to_string(),
+                category: None,
+                namespace: ns.to_string(),
+                source_episodes: vec![Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()],
+                evidence_status: "extracted".to_string(),
+                confidence: 0.3,
+            },
+        )
+        .await
+        .expect("insert procedure");
+        if promoted {
+            sqlx::query(
+                "UPDATE loom_procedures
+                 SET evidence_status = 'promoted', confidence = 0.9, observation_count = 4
+                 WHERE id = $1",
+            )
+            .bind(p.id)
+            .execute(pool)
+            .await
+            .expect("promote procedure");
+        }
+        sqlx::query("UPDATE loom_procedures SET embedding = $2 WHERE id = $1")
+            .bind(p.id)
+            .bind(axis(0))
+            .execute(pool)
+            .await
+            .expect("embed procedure");
+        p.id
+    }
+
+    /// Run the online pipeline the way `loom_think` does, minus classification
+    /// and query embedding.
+    async fn compile(pool: &PgPool, ns: &str, class: TaskClass, format: OutputFormat) -> String {
+        let profiles = merge_profiles(&class, None);
+        let retrieved = execute_profiles(pool, &profiles, &axis(0), ns, &[], &class)
+            .await
+            .expect("execute profiles");
+        let ranked = rank_candidates(apply_weights(retrieved.candidates, &class));
+        compile_package(CompilationInput {
+            namespace: ns.to_string(),
+            task_class: class,
+            target_model: "test".to_string(),
+            format,
+            warm_tier_budget: 3000,
+            hot_tier_items: vec![],
+            ranked_candidates: ranked,
+        })
+        .package
+        .context_package
+    }
+
+    #[tokio::test]
+    async fn promoted_procedure_reaches_both_package_formats() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let other_ns = unique_ns();
+        let pattern = format!("Check APIM logs before the app logs {}", Uuid::new_v4());
+        let unpromoted = format!("Unpromoted pattern {}", Uuid::new_v4());
+        let foreign = format!("Other namespace pattern {}", Uuid::new_v4());
+        procedure(&pool, &ns, &pattern, true).await;
+        procedure(&pool, &ns, &unpromoted, false).await;
+        procedure(&pool, &other_ns, &foreign, true).await;
+
+        // Writing maps only to fact_lookup: procedures must not depend on a
+        // profile slot to appear.
+        let structured = compile(&pool, &ns, TaskClass::Writing, OutputFormat::Structured).await;
+        let patterns = structured
+            .split("<patterns>")
+            .nth(1)
+            .and_then(|rest| rest.split("</patterns>").next())
+            .expect("structured package has a <patterns> section");
+        assert!(
+            patterns.contains(&pattern),
+            "procedure in <patterns>: {structured}"
+        );
+        assert!(
+            !structured.contains(&unpromoted),
+            "unpromoted procedure leaked"
+        );
+        assert!(
+            !structured.contains(&foreign),
+            "other namespace's procedure leaked"
+        );
+
+        let compact = compile(&pool, &ns, TaskClass::Debug, OutputFormat::Compact).await;
+        let parsed: serde_json::Value = serde_json::from_str(&compact).expect("compact is JSON");
+        let patterns = parsed["patterns"].as_array().expect("patterns array");
+        assert_eq!(
+            patterns.len(),
+            1,
+            "exactly the promoted procedure: {compact}"
+        );
+        assert_eq!(patterns[0]["p"], pattern.as_str());
+    }
+
+    #[tokio::test]
+    async fn compliance_packages_carry_no_procedures() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let pattern = format!("Skip the change review {}", Uuid::new_v4());
+        procedure(&pool, &ns, &pattern, true).await;
+
+        let structured = compile(&pool, &ns, TaskClass::Compliance, OutputFormat::Structured).await;
+        assert!(!structured.contains(&pattern), "compliance got a procedure");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Forgetting
 // ---------------------------------------------------------------------------
 

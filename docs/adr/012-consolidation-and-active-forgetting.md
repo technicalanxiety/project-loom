@@ -143,6 +143,35 @@ summary is admitted are the facts it cites dropped (rejection reason
 back to the budget. A summary cut for budget therefore never takes its
 facts with it.
 
+### Procedures in recall
+
+Promoted procedures reach compiled packages the same way: the
+`procedure_assist` lookup (`execute_procedure_assist`) runs on every
+`loom_think` retrieval alongside the class's profiles instead of taking a
+profile slot. Before this, no task class listed `ProcedureAssist` in
+`profiles_for_class`, so the lookup never ran and `<patterns>` was always
+empty outside the hot tier.
+
+It runs alongside rather than in a slot because:
+
+- The per-class `procedural` weights (debug 0.8, writing 0.6, architecture
+  and chat 0.3, compliance 0.0) already say how much procedures matter for
+  each class. Gating the lookup on a slot as well would make those weights
+  dead for every class that lacks the slot.
+- Slots are capped at three and choose which stores answer the query.
+  Adding `ProcedureAssist` to a class would change its tuned profile mix
+  and, under a secondary class, push out another profile.
+- The lookup is cheap and bounded: at most three rows, about 40 tokens
+  each, drawn only from promoted procedures in one namespace.
+
+The lookup keeps the spec's filters (promoted, confidence at least 0.8, at
+least 3 observations, not deleted, active namespace only) and returns the
+three closest to the query by embedding similarity, which is also the
+candidate score. Ordering by confidence alone would put the same three
+procedures in every package whatever the query. Compliance queries skip
+the lookup, matching their 0.0 weight. Ranking weights and provenance
+coefficients are unchanged.
+
 ### Forgetting on request (`db/forget.rs`)
 
 Automated pruning is one half of forgetting; the other is the user saying
