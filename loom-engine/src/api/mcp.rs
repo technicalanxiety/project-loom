@@ -299,18 +299,7 @@ pub async fn handle_loom_think(
                 }
             }
         } else {
-            match classify::classify_query(&state.llm_client, &state.config.llm, &req.query).await {
-                Ok(output) => output,
-                Err(e) => {
-                    // Classification failure: default to TaskClass::Chat.
-                    tracing::warn!(
-                        error = %e,
-                        query = %req.query,
-                        "classification failed, defaulting to TaskClass::Chat"
-                    );
-                    classify::apply_override(TaskClass::Chat)
-                }
-            }
+            classify::classify_query(&state.llm_client, &state.config.llm, &req.query).await
         };
 
     let latency_classify_ms = classify_start.elapsed().as_millis() as i32;

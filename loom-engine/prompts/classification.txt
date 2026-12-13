@@ -8,6 +8,8 @@ Classify the user query into exactly one of five task classes based on the prima
 4. **writing** — Documentation creation, drafting content, generating READMEs, writing specifications, creating reports, or producing any written artifact.
 5. **chat** — General conversation, unclear intent, greetings, meta-questions, or queries that do not clearly fit another class.
 
+Judge what the user is trying to do, not which words appear. "How is error handling layered across the services?" is architecture even though it mentions errors; "Why does the page hang after I submit?" is debug even though it names no error.
+
 Return a confidence score for EACH of the five classes. Scores must sum to approximately 1.0. Assign the highest score to the class that best matches the query intent.
 
 Return JSON only. No preamble, no explanation, no markdown fences.

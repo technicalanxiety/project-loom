@@ -16,7 +16,7 @@ use std::collections::HashSet;
 use proptest::prelude::*;
 use uuid::Uuid;
 
-use loom_engine::llm::classification::keyword_precheck;
+use loom_engine::llm::classification::keyword_classify;
 use loom_engine::pipeline::online::retrieve::{
     merge_profiles, profiles_for_class, RetrievalProfile,
 };
@@ -169,23 +169,26 @@ mod task_class_validity {
     proptest! {
         #![proptest_config(ProptestConfig { cases: 20, .. ProptestConfig::default() })]
 
-        /// Test that keyword_precheck always returns a valid TaskClass or None.
+        /// Test that keyword_classify always returns a valid TaskClass with
+        /// confidences in [0, 1] and a secondary no stronger than the primary.
         #[test]
-        fn keyword_precheck_returns_valid_class_or_none(
+        fn keyword_classify_returns_valid_class_and_bounded_confidence(
             query in random_query(),
         ) {
-            let result = keyword_precheck(&query);
+            let result = keyword_classify(&query);
 
-            if let Some(class) = result {
-                let class_str = class.to_string();
-                prop_assert!(
-                    VALID_TASK_CLASSES.contains(&class_str.as_str()),
-                    "keyword_precheck returned invalid class '{}' for query '{}'",
-                    class_str,
-                    query
-                );
+            let class_str = result.primary_class.to_string();
+            prop_assert!(
+                VALID_TASK_CLASSES.contains(&class_str.as_str()),
+                "keyword_classify returned invalid class '{}' for query '{}'",
+                class_str,
+                query
+            );
+            prop_assert!((0.0..=1.0).contains(&result.primary_confidence));
+            if let Some(secondary) = result.secondary_confidence {
+                prop_assert!(secondary <= result.primary_confidence);
+                prop_assert!(result.secondary_class.is_some());
             }
-            // None is also valid — means no keyword match.
         }
     }
 
