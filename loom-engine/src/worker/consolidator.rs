@@ -6,12 +6,13 @@
 
 use pgvector::Vector;
 use sqlx::PgPool;
+use std::collections::HashSet;
 use std::time::Instant;
 use uuid::Uuid;
 
 use crate::db::{consolidation, entities, procedures};
 use crate::llm::client::LlmClient;
-use crate::types::summary::{ConsolidationResult, SynthesisResponse};
+use crate::types::summary::{ConsolidationResult, CoverageItem, SynthesisResponse};
 
 /// Errors that can occur during consolidation.
 #[derive(Debug, thiserror::Error)]
@@ -28,6 +29,11 @@ pub enum ConsolidationError {
     /// Hallucination detected in synthesis.
     #[error("summary references non-existent fact: {0}")]
     HallucinatedFactReference(Uuid),
+    /// Synthesis left cluster facts uncited. The summary would still suppress
+    /// them at recall (it stores the whole cluster as `source_facts`), so they
+    /// would vanish from packages without the summary saying anything about them.
+    #[error("summary leaves {count} cluster fact(s) uncited, first: {first}")]
+    UncitedClusterFacts { count: usize, first: Uuid },
 }
 
 /// A cluster of facts about a single entity ready for consolidation.
@@ -234,14 +240,7 @@ async fn synthesize_cluster(
 
     let synthesis: SynthesisResponse = serde_json::from_value(response)?;
 
-    // Validate coverage: all referenced facts must be in the cluster
-    for coverage_item in &synthesis.coverage {
-        for fact_id in &coverage_item.source_fact_ids {
-            if !cluster.fact_ids.contains(fact_id) {
-                return Err(ConsolidationError::HallucinatedFactReference(*fact_id));
-            }
-        }
-    }
+    validate_coverage(&synthesis.coverage, &cluster.fact_ids)?;
 
     // All summaries start as "extracted" regardless of sole-source flagging.
     let evidence_status = "extracted";
@@ -450,7 +449,85 @@ fn format_consolidation_prompt(
         .replace("{{FACT_LIST}}", fact_list)
 }
 
+/// Check that the coverage map cites only cluster facts, and cites all of them.
+///
+/// This checks citations, not the summary text: the model writes both, so a
+/// passing map does not prove the paragraph is faithful to its facts.
+fn validate_coverage(
+    coverage: &[CoverageItem],
+    cluster_fact_ids: &[Uuid],
+) -> Result<(), ConsolidationError> {
+    let cited: HashSet<Uuid> = coverage
+        .iter()
+        .flat_map(|item| item.source_fact_ids.iter().copied())
+        .collect();
+
+    if let Some(stray) = cited.iter().find(|id| !cluster_fact_ids.contains(id)) {
+        return Err(ConsolidationError::HallucinatedFactReference(*stray));
+    }
+
+    let uncited: Vec<Uuid> = cluster_fact_ids
+        .iter()
+        .copied()
+        .filter(|id| !cited.contains(id))
+        .collect();
+    if let Some(&first) = uncited.first() {
+        return Err(ConsolidationError::UncitedClusterFacts {
+            count: uncited.len(),
+            first,
+        });
+    }
+
+    Ok(())
+}
+
 /// Estimate token count for text (simple heuristic: ~4 chars per token).
 fn estimate_tokens(text: &str) -> i32 {
     (text.len() / 4) as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(ids: &[Uuid]) -> CoverageItem {
+        CoverageItem {
+            claim: "claim".to_string(),
+            source_fact_ids: ids.to_vec(),
+        }
+    }
+
+    #[test]
+    fn full_coverage_passes() {
+        let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let coverage = [item(&[a, b]), item(&[b, c])];
+        assert!(validate_coverage(&coverage, &[a, b, c]).is_ok());
+    }
+
+    #[test]
+    fn stray_citation_is_rejected() {
+        let (a, stray) = (Uuid::new_v4(), Uuid::new_v4());
+        let err = validate_coverage(&[item(&[a, stray])], &[a]).unwrap_err();
+        assert!(matches!(err, ConsolidationError::HallucinatedFactReference(id) if id == stray));
+    }
+
+    #[test]
+    fn uncited_cluster_fact_is_rejected() {
+        let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let err = validate_coverage(&[item(&[a])], &[a, b, c]).unwrap_err();
+        assert!(matches!(
+            err,
+            ConsolidationError::UncitedClusterFacts { count: 2, first } if first == b
+        ));
+    }
+
+    #[test]
+    fn empty_coverage_is_rejected() {
+        let a = Uuid::new_v4();
+        let err = validate_coverage(&[], &[a]).unwrap_err();
+        assert!(matches!(
+            err,
+            ConsolidationError::UncitedClusterFacts { count: 1, .. }
+        ));
+    }
 }

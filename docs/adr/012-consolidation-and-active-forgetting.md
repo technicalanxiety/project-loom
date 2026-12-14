@@ -50,8 +50,14 @@ configurable schedule (default: nightly at 02:00 per namespace).
 3. **Hallucination guard.** After synthesis, every fact UUID cited in the
    coverage map is cross-checked against the cluster's source fact IDs. Any
    UUID not in the cluster causes the summary to be rejected with
-   `ConsolidationError::HallucinatedFactReference` — the run logs the failure
-   and moves to the next cluster.
+   `ConsolidationError::HallucinatedFactReference`. The map must also cite
+   every fact in the cluster; any left out cause rejection with
+   `ConsolidationError::UncitedClusterFacts`, because the stored summary's
+   `source_facts` is the whole cluster and recall suppresses all of them when
+   the summary is admitted. Either way the run logs the failure and moves to
+   the next cluster. The guard checks citations, not the paragraph: the model
+   writes both, so a summary that cites only real facts can still misstate
+   them.
 
 4. **Storage.** Accepted summaries are upserted into `loom_summaries`
    (migration 018) with full provenance: `source_facts` UUID array,
@@ -279,8 +285,9 @@ schema-constrained JSON (consistent with ADR-011).
   well-covered entity, reducing token consumption.
 - Stale procedures and ancient unresolved conflicts are automatically removed,
   keeping the hot tier free of useless weight.
-- The hallucination guard ensures summaries never introduce entity relationships
-  or facts that didn't come from the source cluster.
+- The hallucination guard ensures every citation in a summary points at a fact
+  in its cluster and that no cluster fact goes uncited. It does not verify the
+  paragraph against those facts.
 - All consolidation activity is auditable: `loom_consolidation_log` records
   every run with counters, duration, and error detail.
 
