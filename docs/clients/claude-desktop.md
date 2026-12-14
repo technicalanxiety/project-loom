@@ -69,9 +69,25 @@ a literal string and auth fails.
 ## Discipline block — Projects instructions
 
 Claude Desktop Projects has an "Instructions" field that the model
-treats as a system prompt for every chat in that project. Paste
-[templates/claude_desktop_projects_instructions.md](../../templates/claude_desktop_projects_instructions.md)
-into it.
+treats as a system prompt for every chat in that project. To set one up:
+
+1. Register the `loom` MCP server (above) and restart Desktop. Confirm the
+   four tools (`loom_learn`, `loom_think`, `loom_recall`, `loom_forget`)
+   appear in a new chat's tools menu.
+2. Projects → [your project] → Edit project → Instructions. Paste the block
+   below the `---` in
+   [templates/claude_desktop_projects_instructions.md](../../templates/claude_desktop_projects_instructions.md).
+3. Replace `your-project-namespace` on the last line. One namespace per
+   Project is the usual mapping.
+4. Smoke-test in a chat inside the Project: ask it to save a sentence
+   verbatim, check the episode lands in the dashboard with
+   `source = claude-desktop` and the right namespace, then (after
+   extraction settles) ask a question that should hit it.
+
+MCP servers are registered app-wide, not per Project; only the namespace
+and the discipline live in the Project instructions. Chats outside a
+Loom-configured Project still see the tools but have no namespace or
+verbatim rule — don't use Loom from them.
 
 The key line is "Do not summarize, paraphrase, or reconstruct. Do not
 pass your own descriptions of what was discussed. Only pass raw content
@@ -129,10 +145,10 @@ it — the template reserves a `Namespace:` line for you to fill in.
   will return a validation error. The Projects instructions template
   (`templates/claude_desktop_projects_instructions.md`) now includes this
   instruction — if you pasted an older version of the template, update it.
-- **Claude.ai web vs native Desktop serialization.** If you access a
-  Desktop Project through the Claude.ai browser interface rather than the
-  native app, MCP tool parameter serialization may behave differently.
-  Validate `loom_learn` calls on each surface you use: open the browser
-  interface, ask the model to save something, and confirm the server
-  receives all three required fields. `loom_think` and `loom_recall` (read
-  paths) are less sensitive to this because their schemas are simpler.
+- **Desktop only — not claude.ai web or mobile.** Projects sync across
+  surfaces, but the `mcp-remote` bridge runs locally inside Desktop, so
+  the same Project opened in a browser or on mobile has no Loom tools.
+  claude.ai's remote custom connectors would reach Loom directly, but they
+  authenticate with OAuth and Loom accepts only a static bearer token, so
+  that path is not wired up. The Projects template tells the model to say
+  when the tools are missing rather than pretend it saved anything.
