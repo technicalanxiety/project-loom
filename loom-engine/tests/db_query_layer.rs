@@ -877,9 +877,9 @@ mod predicate_candidate_counting {
 mod episode_processing_lifecycle {
     use super::*;
     use loom_engine::db::episodes::{
-        claim_episode_for_processing, count_failed_episodes, insert_episode, list_failed_episodes,
-        list_unprocessed_episodes, mark_episode_processed, record_processing_failure,
-        requeue_episode, NewEpisode,
+        claim_episode_for_processing, count_failed_episodes, get_episode_by_id, insert_episode,
+        list_failed_episodes, list_unprocessed_episodes, mark_episode_processed,
+        reclaim_stale_claims, record_processing_failure, requeue_episode, NewEpisode,
     };
 
     /// Build a minimal NewEpisode with unique source_event_id so each test
@@ -1093,6 +1093,97 @@ mod episode_processing_lifecycle {
             is_ready_in_ns(&pool, &namespace, 0).await,
             "episode outside backoff window must be considered ready"
         );
+    }
+
+    /// Claim an episode, then backdate the claim by `age_secs` and set its
+    /// attempt count, to simulate a worker that died mid-flight that long ago.
+    async fn claimed_with_age(pool: &PgPool, content: &str, age_secs: i64, attempts: i32) -> Uuid {
+        let ep = insert_episode(pool, &fresh_episode(content))
+            .await
+            .expect("insert");
+        claim_episode_for_processing(pool, ep.id)
+            .await
+            .expect("claim")
+            .expect("claimable");
+        sqlx::query(
+            "UPDATE loom_episodes \
+             SET processing_last_attempt = NOW() - $2 * interval '1 second', \
+                 processing_attempts = $3 \
+             WHERE id = $1",
+        )
+        .bind(ep.id)
+        .bind(age_secs)
+        .bind(attempts)
+        .execute(pool)
+        .await
+        .expect("backdate claim");
+        ep.id
+    }
+
+    async fn reload(pool: &PgPool, id: Uuid) -> loom_engine::types::episode::Episode {
+        get_episode_by_id(pool, id)
+            .await
+            .expect("get")
+            .expect("exists")
+    }
+
+    // Other tests share the database and the sweep is global, so every
+    // sweep here uses the same bound and max_attempts, and assertions read
+    // the reloaded row: a concurrent sweep may release it first, with the
+    // same outcome.
+
+    #[tokio::test]
+    async fn reclaim_returns_stale_claim_to_pending_without_resetting_backoff() {
+        let pool = setup_test_pool().await;
+        let id = claimed_with_age(&pool, "stale claim", 7200, 1).await;
+        let before = reload(&pool, id).await;
+
+        reclaim_stale_claims(&pool, 3600, 5).await.expect("reclaim");
+
+        let after = reload(&pool, id).await;
+        assert_eq!(after.processing_status, "pending");
+        assert_eq!(
+            after.processing_attempts, 1,
+            "the abandoned claim counts as an attempt; reclaim must not add or reset"
+        );
+        assert_eq!(
+            after.processing_last_attempt, before.processing_last_attempt,
+            "last_attempt must stay at the claim time so backoff still applies"
+        );
+        assert_eq!(after.processed, Some(false));
+        assert!(after
+            .processing_last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("claim abandoned")));
+    }
+
+    #[tokio::test]
+    async fn reclaim_leaves_fresh_claim_alone() {
+        let pool = setup_test_pool().await;
+        let id = claimed_with_age(&pool, "live claim", 60, 1).await;
+
+        let reclaimed = reclaim_stale_claims(&pool, 3600, 5).await.expect("reclaim");
+
+        assert!(reclaimed.iter().all(|ep| ep.id != id));
+        let after = reload(&pool, id).await;
+        assert_eq!(after.processing_status, "processing");
+        assert_eq!(after.processing_attempts, 1);
+        assert!(after.processing_last_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn reclaim_fails_stale_claim_at_max_attempts() {
+        let pool = setup_test_pool().await;
+        let id = claimed_with_age(&pool, "stale claim at max", 7200, 5).await;
+
+        reclaim_stale_claims(&pool, 3600, 5).await.expect("reclaim");
+
+        let after = reload(&pool, id).await;
+        assert_eq!(
+            after.processing_status, "failed",
+            "a claim that used the last attempt must park in failed, not retry"
+        );
+        assert_eq!(after.processed, Some(false));
     }
 
     #[tokio::test]

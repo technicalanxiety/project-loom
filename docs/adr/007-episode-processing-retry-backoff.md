@@ -112,6 +112,45 @@ second pass over the same episode:
 - Entity `source_episodes` links and procedure observations ignore an
   episode already present in their provenance arrays.
 
+Amendment: abandoned claims are reclaimed. The claim in step 2 is only
+released by step 3 or step 4, both of which run in the worker that holds
+it. If loom-engine crashes or restarts mid-pipeline (a `docker compose up
+-d --build loom-engine` on 2026-12-15 left four rows this way), the row
+stays in `processing` forever: the poll only reads `pending`, and nothing
+else touched `processing` rows.
+
+The fix adds no state and no shortcut around backoff:
+
+- **Claim deadline.** The worker wraps each claimed pipeline run in a
+  45-minute wall-clock limit (`CLAIM_DEADLINE` in
+  `worker/processor.rs`). One LLM call can take up to 15 minutes in the
+  worst case (300 s `REQUEST_TIMEOUT` × 3 retries), so this allows three
+  of those. A run that hits the limit is cancelled and recorded through
+  `record_processing_failure` like any other failure. Cancelling
+  mid-pipeline is the same as a crash, which the idempotency amendment
+  above already makes safe. The deadline is what turns "a live claim is
+  never older than X" from a hope into a bound.
+- **Stale sweep.** `reclaim_stale_claims` releases every `processing` row
+  whose `processing_last_attempt` is older than 60 minutes
+  (`STALE_CLAIM_SECS`, asserted at compile time to exceed the claim
+  deadline). It applies the same outcome rule as step 4: the claim
+  already counted the attempt, so the row goes to `failed` when
+  `processing_attempts >= max_attempts`, otherwise back to `pending`.
+  `processing_last_attempt` is left as the claim time, so the normal
+  backoff predicate decides when it runs again. `processing_last_error`
+  records that the claim was abandoned, and `processed` stays `false`.
+  `failed` rows are never touched; only `requeue_episode` retries them.
+- **When it runs.** The processing loop sweeps on startup and then once a
+  minute, not on every 5-second poll, because `processing` rows have no
+  index. After a restart, abandoned rows are therefore picked up within
+  about an hour of their claim, not immediately: the sweep cannot tell a
+  claim from the previous process apart from a live claim of another
+  replica, so it waits until no live claim could be that old.
+
+An engine that crashes on a specific episode (an OOM, say) is bounded the
+same way as any other poison pill: each crash burns an attempt, and the
+row parks in `failed` after `EPISODE_MAX_ATTEMPTS`.
+
 ## Alternatives considered
 
 1. **Dead-letter table.** Move `failed` rows to `loom_episodes_dead` for
@@ -135,6 +174,17 @@ second pass over the same episode:
    Ollama 500s, connection timeouts, and model cold-starts are common
    enough that a one-strike policy would park too many healthy
    episodes.
+
+5. **Reset every `processing` row to `pending` at startup.** Recovers
+   immediately after a restart, but would steal live claims from another
+   replica and would not count the lost attempt, so an episode that
+   crashes the engine would retry forever. Rejected in favour of the
+   age-bounded sweep above.
+
+6. **Heartbeat column refreshed by the running worker.** Would let the
+   sweep release abandoned claims within seconds, but adds a column, a
+   background writer per claim, and another failure mode. The claim
+   deadline gives a safe bound with neither.
 
 ## Consequences
 

@@ -58,6 +58,10 @@ pub enum ProcessorError {
     /// An error from the full extraction pipeline.
     #[error("pipeline error: {0}")]
     Pipeline(#[from] PipelineError),
+
+    /// The pipeline run outlived its claim deadline and was cancelled.
+    #[error("processing exceeded the {}s claim deadline", .0.as_secs())]
+    ClaimDeadline(Duration),
 }
 
 // ---------------------------------------------------------------------------
@@ -72,6 +76,23 @@ const DEFAULT_MAX_CONCURRENCY: usize = 4;
 
 /// Maximum number of unprocessed episodes to fetch per poll cycle.
 const BATCH_SIZE: i64 = 10;
+
+/// Wall-clock limit on one claimed pipeline run. A single LLM call can take
+/// up to 15 minutes in the worst case (300 s `REQUEST_TIMEOUT` x 3 retries),
+/// so this allows three such calls. The limit exists so that
+/// [`STALE_CLAIM_SECS`] is a real upper bound on a live claim's age.
+const CLAIM_DEADLINE: Duration = Duration::from_secs(45 * 60);
+
+/// Age after which a `processing` claim is presumed abandoned by a worker
+/// that crashed or restarted. Must exceed [`CLAIM_DEADLINE`] so a claim
+/// another worker is still running is never released under it.
+const STALE_CLAIM_SECS: i64 = 60 * 60;
+
+const _: () = assert!(STALE_CLAIM_SECS as u64 > CLAIM_DEADLINE.as_secs());
+
+/// How often the loop sweeps for abandoned claims. The sweep is not on the
+/// 5 s poll path because `processing` rows have no index.
+const RECLAIM_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Retry policy for the processing loop. Propagated from `AppConfig` so
 /// operators can tune both knobs without recompiling.
@@ -168,7 +189,14 @@ async fn processing_loop(
     interval: Duration,
     semaphore: Arc<Semaphore>,
 ) {
+    let mut last_reclaim: Option<tokio::time::Instant> = None;
+
     loop {
+        if last_reclaim.is_none_or(|t| t.elapsed() >= RECLAIM_INTERVAL) {
+            reclaim_abandoned_claims(&pool, retry_policy).await;
+            last_reclaim = Some(tokio::time::Instant::now());
+        }
+
         tokio::select! {
             _ = cancel_token.cancelled() => {
                 tracing::info!("processing loop received cancellation signal, shutting down");
@@ -189,6 +217,24 @@ async fn processing_loop(
     }
 
     tracing::info!("processing loop exited");
+}
+
+/// Return claims abandoned by a crashed or restarted worker to the normal
+/// retry path. See [`episodes::reclaim_stale_claims`].
+async fn reclaim_abandoned_claims(pool: &PgPool, retry_policy: RetryPolicy) {
+    match episodes::reclaim_stale_claims(pool, STALE_CLAIM_SECS, retry_policy.max_attempts).await {
+        Ok(rows) => {
+            for ep in rows {
+                tracing::warn!(
+                    episode_id = %ep.id,
+                    attempts = ep.processing_attempts,
+                    status = %ep.processing_status,
+                    "reclaimed abandoned processing claim"
+                );
+            }
+        }
+        Err(e) => tracing::error!(error = %e, "failed to reclaim abandoned processing claims"),
+    }
 }
 
 /// Poll for pending episodes (respecting backoff) and spawn processing tasks.
@@ -288,7 +334,14 @@ async fn process_with_retry_bookkeeping(
         "processing episode"
     );
 
-    match process_single_episode(pool, client, config, &claimed).await {
+    let outcome = tokio::time::timeout(
+        CLAIM_DEADLINE,
+        process_single_episode(pool, client, config, &claimed),
+    )
+    .await
+    .unwrap_or_else(|_| Err(ProcessorError::ClaimDeadline(CLAIM_DEADLINE)));
+
+    match outcome {
         Ok(()) => {
             tracing::info!(episode_id = %episode_id, "episode processing complete");
         }
