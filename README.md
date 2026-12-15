@@ -1061,11 +1061,8 @@ project-loom/
 │   ├── m365_copilot_agent_manifest.example.json
 │   └── m365_copilot_instructions.md
 │
-├── cli/
-│   └── loom-seed.py                    # Mode 1 user_authored_seed ingestion
-│
-└── .kiro/
-    └── specs/                          # Spec-driven development
+└── cli/
+    └── loom-seed.py                    # Mode 1 user_authored_seed ingestion
 ```
 
 ## Forking

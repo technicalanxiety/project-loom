@@ -152,7 +152,6 @@ burned once by mocked tests passing while a prod migration was broken.
 | Client templates (configs, hooks, instructions) | `templates/` |
 | Seed CLI | `cli/loom-seed.py` |
 | Benchmark seed corpus | `loom-engine/seed/benchmark/` |
-| Specs | `.kiro/specs/loom-memory-compiler/` |
 
 ## When in doubt
 
