@@ -325,6 +325,46 @@ pub async fn claim_episode_for_processing(
     Ok(row)
 }
 
+/// Release claims abandoned by a worker that died mid-flight.
+///
+/// A crash or restart between [`claim_episode_for_processing`] and the
+/// outcome write leaves the row in `processing` with nothing left to finish
+/// it. Any `processing` row whose claim is older than `stale_after_secs` is
+/// treated as a failed attempt: the claim already counted it, so the row
+/// goes to `failed` once `processing_attempts >= max_attempts`, otherwise
+/// back to `pending`. `processing_last_attempt` is left as the claim time,
+/// so the normal backoff predicate in [`list_unprocessed_episodes`] still
+/// governs when it is picked up again.
+///
+/// `stale_after_secs` must exceed the longest a live claim can run, or a
+/// claim another worker still holds would be released under it.
+pub async fn reclaim_stale_claims(
+    pool: &PgPool,
+    stale_after_secs: i64,
+    max_attempts: i32,
+) -> Result<Vec<Episode>, EpisodeError> {
+    let rows = sqlx::query_as::<_, Episode>(
+        r#"
+        UPDATE loom_episodes
+        SET processing_status = CASE
+                WHEN processing_attempts >= $2 THEN 'failed'
+                ELSE 'pending'
+            END,
+            processing_last_error = 'claim abandoned: worker stopped before recording an outcome',
+            processed = false
+        WHERE processing_status = 'processing'
+          AND processing_last_attempt < NOW() - $1 * interval '1 second'
+        RETURNING *
+        "#,
+    )
+    .bind(stale_after_secs)
+    .bind(max_attempts)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows)
+}
+
 /// Record a processing failure and transition back to a retryable state.
 ///
 /// If `processing_attempts >= max_attempts`, sets `processing_status =

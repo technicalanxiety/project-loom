@@ -78,6 +78,11 @@ The worker:
 4. On failure: if `processing_attempts >= EPISODE_MAX_ATTEMPTS` (default
    5), status → `failed` and retries stop. Otherwise status → `pending`
    and the backoff predicate excludes the row until its window elapses.
+5. Each claimed run is capped at `CLAIM_DEADLINE` (45 min). Once a minute
+   the loop releases `processing` rows whose claim is older than
+   `STALE_CLAIM_SECS` (60 min) through the same rule as step 4, so a
+   crash or restart mid-flight cannot strand a row. Keep the stale bound
+   above the deadline.
 
 Do not add states, short-circuit the backoff, or retry `failed` rows
 without going through `requeue_episode` (which resets the counter). The
