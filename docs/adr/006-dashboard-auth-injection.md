@@ -8,7 +8,7 @@ Accepted
 
 The operational dashboard is a React SPA served as static files from `/` by Caddy. It makes XHR calls to `/dashboard/api/*` endpoints on the loom-engine for all its data — pipeline health, compilation traces, entity graph, parser health, ingestion distribution, and so on. Every one of those endpoints sits behind the same bearer-token middleware that protects the MCP and REST surfaces.
 
-External clients of the MCP and REST paths (Claude Code, Claude Desktop, bootstrap parsers, the PostSession hook, the CLI seed tool) carry the bearer token themselves. They read it from their local env or config.
+External clients of the MCP and REST paths (Claude Code, Claude Desktop, bootstrap parsers, the SessionEnd hook, the CLI seed tool) carry the bearer token themselves. They read it from their local env or config.
 
 The browser cannot do that. When the SPA calls `fetch('/dashboard/api/health')`, there is no token in the fetch options and the request lands at the engine with no `Authorization` header. The engine's auth middleware correctly returns 401 — the behavior observed in logs as `auth rejected: missing Authorization header path=/dashboard/api/health`.
 

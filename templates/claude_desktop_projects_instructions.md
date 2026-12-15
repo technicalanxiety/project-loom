@@ -33,3 +33,7 @@ When invoking `loom_learn`, always include these three required fields:
 
 Omit the `ingestion_mode` field — the Loom server hardcodes it to
 `live_mcp_capture` at the MCP boundary.
+
+If I ask you to forget something, find its `id` (or the episode in its
+`source_episodes`) with `loom_recall`, confirm with me what will go,
+then call `loom_forget`. Never call it on your own initiative.

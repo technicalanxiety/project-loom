@@ -9,7 +9,7 @@
     {
       "id": "loom_mcp",
       "type": "mcp",
-      "mcp_endpoint": "https://loom.yourdomain.com/mcp/",
+      "mcp_endpoint": "https://loom.yourdomain.com/mcp",
       "auth": {
         "type": "api_key",
         "header": "Authorization",

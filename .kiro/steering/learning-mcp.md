@@ -12,11 +12,12 @@ provide extra context and explain protocol patterns.
 ## MCP Overview
 
 The Model Context Protocol (MCP) is a JSON-RPC 2.0 based protocol for AI tools to
-communicate with context providers. Loom implements an MCP server that exposes three tools:
+communicate with context providers. Loom implements an MCP server that exposes four tools:
 
 - **loom_think**: Online pipeline — classify intent, retrieve relevant memory, compile context.
 - **loom_learn**: Offline pipeline — ingest a new episode for processing.
 - **loom_recall**: Direct retrieval — fetch specific entities, facts, or episodes by ID/query.
+- **loom_forget**: Delete on request — purge an episode or a single fact (destructive; see ADR-012).
 
 ## JSON-RPC 2.0 Basics
 

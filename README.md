@@ -14,7 +14,7 @@ Loom is an evidence-grounded memory system for AI workflows. It ingests interact
 |------|----------------|---------------------|
 | `user_authored_seed` (Mode 1) | `cli/loom-seed.py` posts markdown you wrote | 0.8 |
 | `vendor_import` (Mode 2) | `bootstrap/*.py` parsers POST vendor export excerpts | 0.6 |
-| `live_mcp_capture` (Mode 3) | MCP `loom_learn` or `templates/loom-capture.sh` PostSession hook | 1.0 |
+| `live_mcp_capture` (Mode 3) | MCP `loom_learn` or `templates/loom-capture.sh` SessionEnd hook | 1.0 |
 
 The `llm_reconstruction` mode does not exist. LLM summaries of past conversations are not a valid ingestion path — passing one through `loom_learn` is a user-discipline violation that Loom cannot detect at runtime but actively discourages via the shipped templates and documentation.
 
@@ -161,7 +161,9 @@ The online and offline pipelines share PostgreSQL but use **separate connection 
 
 - **Online pipeline** (loom_think): classify → retrieve → weight → rank → compile. Target < 500ms p95.
 - **Offline pipeline** (loom_learn): embed → extract entities → resolve → extract facts → supersede → tier management. Runs as tokio spawned tasks, returns immediately. Each episode moves through a `pending → processing → completed | failed` state machine with exponential backoff on failure (see [ADR-007](docs/adr/007-episode-processing-retry-backoff.md)); permanently-unprocessable episodes surface on the dashboard for operator triage rather than retrying forever. Database side effects before completion are idempotent, so requeueing after a partial failure does not duplicate facts or inflate provenance. Embedding inputs are bounded at 8K characters and extraction output is constrained to a JSON Schema via Ollama's `response_format` so neither stage produces routine poison pills (see [ADR-011](docs/adr/011-bounded-inputs-constrained-outputs.md)).
-- **Consolidation cycle** (nightly, per namespace): the scheduler's fourth background job synthesizes clusters of ≥5 stable facts into `loom_summaries` via an LLM call with a hallucination guard (every cited fact UUID must exist in the source cluster), then runs a pruning pass that soft-deletes stale procedures (90-day TTL), auto-resolves long-unresolved conflicts (60-day TTL), and cleans up invalidated summaries (30-day TTL). See [ADR-012](docs/adr/012-consolidation-and-active-forgetting.md).
+- **Consolidation cycle** (nightly, per namespace): the scheduler's fourth background job synthesizes clusters of ≥5 stable facts into `loom_summaries` via an LLM call with a hallucination guard (every cited fact UUID must exist in the source cluster, and every cluster fact must be cited), then runs a pruning pass that soft-deletes stale procedures (90-day TTL), auto-resolves long-unresolved conflicts (60-day TTL), and cleans up invalidated summaries (30-day TTL). See [ADR-012](docs/adr/012-consolidation-and-active-forgetting.md).
+- **Memory lifecycle** (daily tier management, per namespace): selection into a package bumps a fact's salience and stamps `last_accessed`; salience decays daily (`salience_daily_decay`, default 0.95); warm facts unused for `archival_ttl_days` (default 90) move to the `archived` tier, which similarity lookup skips but graph traversal still reaches. Fact recency is the later of `valid_from` and `last_accessed`. See [ADR-013](docs/adr/013-memory-lifecycle-salience-archival-recency.md).
+- **Embedding backfill**: a scheduler job at startup and every 15 minutes embeds any entities or facts still missing a serving embedding, across all namespaces.
 - **Telemetry sampler**: a 1 Hz background task samples host CPU/memory, Ollama state, pipeline-stage p50 latency, queue counters, and recent failures into an in-process ring buffer. The dashboard subscribes via SSE at `/dashboard/api/stream/telemetry` (see [ADR-010](docs/adr/010-streaming-telemetry.md)). No new tables, no time-series store.
 
 ## Supported Clients
@@ -174,7 +176,7 @@ there is no "primary" target.
 
 | Client | MCP live capture | Vendor import | Guide |
 |--------|------------------|---------------|-------|
-| Claude Code | Yes — HTTP transport + PostSession hook | Yes — local JSONL | [docs/clients/claude-code.md](docs/clients/claude-code.md) |
+| Claude Code | Yes — HTTP transport + SessionEnd hook | Yes — local JSONL | [docs/clients/claude-code.md](docs/clients/claude-code.md) |
 | Claude Desktop | Yes — HTTP transport | Yes — Claude.ai export | [docs/clients/claude-desktop.md](docs/clients/claude-desktop.md) |
 | ChatGPT Desktop | Yes — Developer Mode apps (Business / Enterprise / Edu) | Yes — Data Controls export | [docs/clients/chatgpt-desktop.md](docs/clients/chatgpt-desktop.md) |
 | GitHub Copilot (VS Code) | Yes — `.vscode/mcp.json`, Agent mode | No — no Copilot Chat export published | [docs/clients/github-copilot.md](docs/clients/github-copilot.md) |
@@ -208,9 +210,10 @@ guide index and the checklist for wiring a new client.
 - **Three-pass entity resolution**: Exact match → alias match → semantic similarity (prefers fragmentation over collision)
 - **Pack-aware predicate system**: Canonical predicate registry with domain-specific packs (core, GRC, etc.)
 - **Four-dimension ranking**: Relevance (0.40), recency (0.25), stability (0.20), provenance (0.15)
-- **Intent classification**: Five task classes (debug, architecture, compliance, writing, chat) drive retrieval strategy
+- **Intent classification**: Five task classes (debug, architecture, compliance, writing, chat) drive retrieval strategy. The classification model decides via schema-constrained output; keyword matching is only a fallback when the LLM call fails ([ADR-014](docs/adr/014-intent-classification-llm-first.md))
 - **Temporal fact tracking**: Facts have valid_from/valid_until with supersession chains
-- **Hot/warm tier management**: Configurable per-namespace token budgets with automatic promotion/demotion
+- **Hot/warm/archived tier management**: Configurable per-namespace token budgets, salience that moves with use and decays with time, and archival of unused facts
+- **Delete on request**: `loom_forget` purges an episode or a single fact, cascades to knowledge sourced only from it, and scrubs snapshots and audit query text
 - **Comprehensive audit logging**: Every compilation decision is traced and inspectable
 - **Dual output formats**: XML structured (for Claude) and JSON compact (for local models)
 - **Strict namespace isolation**: Hard isolation by default, no cross-namespace leakage
@@ -365,6 +368,12 @@ All configuration is via environment variables. Copy `.env.example` to `.env` an
 | `DATABASE_URL_OFFLINE` | Offline pipeline pool connection | `postgres://loom:loom@postgres:5432/loom` |
 | `ONLINE_POOL_MAX` | Max connections for online pool | `10` |
 | `OFFLINE_POOL_MAX` | Max connections for offline pool | `5` |
+| `ONLINE_POOL_MIN` | Min idle connections for online pool | `2` |
+| `OFFLINE_POOL_MIN` | Min idle connections for offline pool | `1` |
+| `POOL_ACQUIRE_TIMEOUT_SECS` | Max wait for a pool connection | `5` |
+| `POOL_IDLE_TIMEOUT_SECS` | Idle connection lifetime | `300` |
+| `STATEMENT_TIMEOUT_SECS` | Per-statement timeout | `30` |
+| `HOT_TIER_CACHE_TTL_SECS` | Parsed at startup but not currently read by any code path | `60` |
 
 ### LLM / Ollama
 
@@ -691,7 +700,7 @@ completes).
 
 ### POST /api/learn — Direct Episode Ingestion
 
-General-purpose ingestion endpoint. Bootstrap parsers (per-client vendor exports), the `loom-seed` CLI, and live-capture hooks (like Claude Code's PostSession hook) all POST here. The caller specifies `ingestion_mode`; the server validates the enum and the parser-metadata coupling.
+General-purpose ingestion endpoint. Bootstrap parsers (per-client vendor exports), the `loom-seed` CLI, and live-capture hooks (like Claude Code's SessionEnd hook) all POST here. The caller specifies `ingestion_mode`; the server validates the enum and the parser-metadata coupling.
 
 ```bash
 curl -X POST https://localhost/api/learn \
@@ -984,7 +993,7 @@ project-loom/
 │   │       ├── summary.rs              # KnowledgeSummary, SynthesisResponse types
 │   │       ├── audit.rs
 │   │       └── mcp.rs
-│   ├── migrations/                     # PostgreSQL migrations (001-020)
+│   ├── migrations/                     # PostgreSQL migrations (001-024)
 │   └── prompts/                        # LLM prompt templates
 │       ├── entity_extraction.txt
 │       ├── fact_extraction.txt
@@ -1020,7 +1029,9 @@ project-loom/
 │   │   ├── 009-extraction-model-for-igpu.md          # qwen2.5:14b for shared-memory hosts
 │   │   ├── 010-streaming-telemetry.md                # SSE Runtime page
 │   │   ├── 011-bounded-inputs-constrained-outputs.md # 8K embed cap + json_schema extraction
-│   │   └── 012-consolidation-and-active-forgetting.md # Nightly consolidation + pruning pipeline
+│   │   ├── 012-consolidation-and-active-forgetting.md # Nightly consolidation + pruning pipeline
+│   │   ├── 013-memory-lifecycle-salience-archival-recency.md # Salience, archival tier, fact recency
+│   │   └── 014-intent-classification-llm-first.md    # LLM-first classification, keyword fallback
 │   └── clients/                        # Per-client integration guides
 │       ├── README.md                   # Index + new-client checklist
 │       ├── claude-code.md
@@ -1041,7 +1052,7 @@ project-loom/
 ├── templates/                          # Client-side configs + discipline blocks
 │   ├── README.md
 │   ├── CLAUDE.md                       # Claude Code project CLAUDE.md block
-│   ├── loom-capture.sh                 # Claude Code PostSession hook
+│   ├── loom-capture.sh                 # Claude Code SessionEnd hook
 │   ├── claude_desktop_config.example.json
 │   ├── claude_desktop_projects_instructions.md
 │   ├── chatgpt_custom_instructions.md

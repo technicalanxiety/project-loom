@@ -3,7 +3,7 @@
   "servers": {
     "loom": {
       "type": "http",
-      "url": "https://loom.yourdomain.com/mcp/",
+      "url": "https://loom.yourdomain.com/mcp",
       "headers": {
         "Authorization": "Bearer ${input:loom_token}"
       }
