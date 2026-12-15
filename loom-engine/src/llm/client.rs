@@ -42,10 +42,6 @@ pub enum LlmError {
     /// All retry attempts (including fallback) were exhausted.
     #[error("all retries exhausted: {0}")]
     RetriesExhausted(String),
-
-    /// Azure OpenAI fallback is not configured.
-    #[error("Azure OpenAI fallback not configured")]
-    NoFallback,
 }
 
 // ---------------------------------------------------------------------------
@@ -79,10 +75,15 @@ pub struct LlmClient {
     http: reqwest::Client,
     /// Ollama base URL (e.g. `http://ollama:11434`).
     ollama_url: String,
-    /// Optional Azure OpenAI endpoint URL.
-    azure_url: Option<String>,
-    /// Optional Azure OpenAI API key.
-    azure_key: Option<String>,
+    /// Azure OpenAI fallback; `None` disables fallback entirely.
+    azure: Option<AzureFallback>,
+}
+
+/// Azure OpenAI endpoint and key. Only constructed when both are set.
+#[derive(Debug, Clone)]
+struct AzureFallback {
+    url: String,
+    key: String,
 }
 
 impl LlmClient {
@@ -104,14 +105,24 @@ impl LlmClient {
             .timeout(REQUEST_TIMEOUT)
             .build()?;
 
+        let azure = match (&config.azure_openai_url, &config.azure_openai_key) {
+            (Some(url), Some(key)) => Some(AzureFallback {
+                url: url.trim_end_matches('/').to_string(),
+                key: key.clone(),
+            }),
+            (None, None) => None,
+            _ => {
+                tracing::warn!(
+                    "only one of AZURE_OPENAI_URL / AZURE_OPENAI_KEY is set — Azure OpenAI fallback disabled"
+                );
+                None
+            }
+        };
+
         Ok(Self {
             http,
             ollama_url: config.ollama_url.trim_end_matches('/').to_string(),
-            azure_url: config
-                .azure_openai_url
-                .as_deref()
-                .map(|u| u.trim_end_matches('/').to_string()),
-            azure_key: config.azure_openai_key.clone(),
+            azure,
         })
     }
 
@@ -179,15 +190,17 @@ impl LlmClient {
         let ollama_endpoint = format!("{}/v1/chat/completions", self.ollama_url);
         match self.post_with_retry(&ollama_endpoint, &body, None).await {
             Ok(resp) => parse_chat_response(&resp),
-            Err(e) if is_connection_error(&e) => {
-                tracing::warn!(
-                    error = %e,
-                    "Ollama unreachable, attempting Azure OpenAI fallback"
-                );
-                self.call_llm_azure_internal(system_prompt, user_prompt, schema)
-                    .await
-            }
-            Err(e) => Err(e),
+            Err(e) => match &self.azure {
+                Some(azure) if is_connection_error(&e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "Ollama unreachable, attempting Azure OpenAI fallback"
+                    );
+                    self.call_llm_azure_internal(azure, system_prompt, user_prompt, schema)
+                        .await
+                }
+                _ => Err(e),
+            },
         }
     }
 
@@ -235,14 +248,16 @@ impl LlmClient {
         let ollama_endpoint = format!("{}/v1/embeddings", self.ollama_url);
         match self.post_with_retry(&ollama_endpoint, &body, None).await {
             Ok(resp) => parse_embedding_response(&resp),
-            Err(e) if is_connection_error(&e) => {
-                tracing::warn!(
-                    error = %e,
-                    "Ollama unreachable for embeddings, attempting Azure OpenAI fallback"
-                );
-                self.call_embeddings_azure(input).await
-            }
-            Err(e) => Err(e),
+            Err(e) => match &self.azure {
+                Some(azure) if is_connection_error(&e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "Ollama unreachable for embeddings, attempting Azure OpenAI fallback"
+                    );
+                    self.call_embeddings_azure(azure, input).await
+                }
+                _ => Err(e),
+            },
         }
     }
 
@@ -256,44 +271,41 @@ impl LlmClient {
     /// Azure constrains output via the OpenAI structured-outputs path.
     async fn call_llm_azure_internal(
         &self,
+        azure: &AzureFallback,
         system_prompt: &str,
         user_prompt: &str,
         schema: Option<(&str, &serde_json::Value)>,
     ) -> Result<serde_json::Value, LlmError> {
-        let (url, key) = self.azure_config()?;
-
         let body = build_chat_body("gpt-4.1-mini", system_prompt, user_prompt, schema);
 
-        let endpoint = format!("{url}/v1/chat/completions");
-        let resp = self.post_with_retry_azure(&endpoint, &body, key).await?;
+        let endpoint = format!("{}/v1/chat/completions", azure.url);
+        let resp = self
+            .post_with_retry_azure(&endpoint, &body, &azure.key)
+            .await?;
         parse_chat_response(&resp)
     }
 
     /// Embedding generation via Azure OpenAI (fallback path).
     ///
     /// Uses extended retry logic for rate limits (429).
-    async fn call_embeddings_azure(&self, input: &str) -> Result<Vec<f32>, LlmError> {
-        let (url, key) = self.azure_config()?;
-
+    async fn call_embeddings_azure(
+        &self,
+        azure: &AzureFallback,
+        input: &str,
+    ) -> Result<Vec<f32>, LlmError> {
         let body = json!({
             "model": "text-embedding-3-small",
             "input": input,
         });
 
-        let endpoint = format!("{url}/v1/embeddings");
-        let resp = self.post_with_retry_azure(&endpoint, &body, key).await?;
+        let endpoint = format!("{}/v1/embeddings", azure.url);
+        let resp = self
+            .post_with_retry_azure(&endpoint, &body, &azure.key)
+            .await?;
         parse_embedding_response(&resp)
     }
 
     // -- helpers ------------------------------------------------------------
-
-    /// Return Azure config or [`LlmError::NoFallback`].
-    fn azure_config(&self) -> Result<(&str, &str), LlmError> {
-        match (&self.azure_url, &self.azure_key) {
-            (Some(url), Some(key)) => Ok((url.as_str(), key.as_str())),
-            _ => Err(LlmError::NoFallback),
-        }
-    }
 
     /// POST `body` to `url` with exponential-backoff retry.
     ///
@@ -753,9 +765,6 @@ mod tests {
 
     #[test]
     fn llm_error_display_messages() {
-        let err = LlmError::NoFallback;
-        assert_eq!(err.to_string(), "Azure OpenAI fallback not configured");
-
         let err = LlmError::ApiError {
             status: 500,
             body: "internal".into(),
@@ -785,13 +794,13 @@ mod tests {
         let client = LlmClient::new(&config).expect("should build");
         assert_eq!(client.ollama_url, "http://localhost:11434");
         assert_eq!(
-            client.azure_url.as_deref(),
+            client.azure.as_ref().map(|a| a.url.as_str()),
             Some("https://my-azure.openai.azure.com")
         );
     }
 
     #[test]
-    fn azure_config_returns_no_fallback_when_missing() {
+    fn azure_fallback_disabled_when_missing_or_partial() {
         let config = LlmConfig {
             ollama_url: "http://localhost:11434".to_string(),
             extraction_model: "gemma4:26b".to_string(),
@@ -802,8 +811,14 @@ mod tests {
         };
 
         let client = LlmClient::new(&config).expect("should build");
-        let err = client.azure_config().unwrap_err();
-        assert!(matches!(err, LlmError::NoFallback));
+        assert!(client.azure.is_none());
+
+        let partial = LlmConfig {
+            azure_openai_url: Some("https://my-azure.openai.azure.com".to_string()),
+            ..config
+        };
+        let client = LlmClient::new(&partial).expect("should build");
+        assert!(client.azure.is_none());
     }
 
     // -- Retry logic (integration-style with wiremock) ----------------------
@@ -995,7 +1010,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn azure_fallback_returns_no_fallback_when_not_configured() {
+    async fn unconfigured_azure_surfaces_ollama_error() {
         let config = LlmConfig {
             ollama_url: "http://127.0.0.1:1".to_string(),
             extraction_model: "test".to_string(),
@@ -1011,8 +1026,12 @@ mod tests {
             .await
             .unwrap_err();
 
-        // Should get NoFallback since Ollama is unreachable and Azure is not configured.
-        assert!(matches!(err, LlmError::NoFallback));
+        // With no Azure configured the caller sees the Ollama failure itself,
+        // not a fallback error that hides it.
+        match err {
+            LlmError::RetriesExhausted(msg) => assert!(msg.contains("error sending request")),
+            other => panic!("expected RetriesExhausted, got {other:?}"),
+        }
     }
 
     // -- 429 rate limit retry behavior --------------------------------------

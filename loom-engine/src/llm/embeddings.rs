@@ -364,7 +364,7 @@ mod tests {
         assert!(err.to_string().contains("768"));
         assert!(err.to_string().contains("512"));
 
-        let llm_err = LlmError::NoFallback;
+        let llm_err = LlmError::Parse("bad".into());
         let err = EmbeddingError::Llm(llm_err);
         assert!(err.to_string().contains("LLM client error"));
     }

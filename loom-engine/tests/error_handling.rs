@@ -264,14 +264,6 @@ mod llm_errors {
     }
 
     #[test]
-    fn no_fallback_error_displays_message() {
-        let err = LlmError::NoFallback;
-        assert!(err
-            .to_string()
-            .contains("Azure OpenAI fallback not configured"));
-    }
-
-    #[test]
     fn api_error_includes_status_code() {
         let err = LlmError::ApiError {
             status: 429,
@@ -454,7 +446,7 @@ mod llm_retry {
 
         assert!(matches!(
             err,
-            loom_engine::llm::client::LlmError::NoFallback
+            loom_engine::llm::client::LlmError::RetriesExhausted(_)
         ));
     }
 }
