@@ -67,8 +67,8 @@ The dispatcher lives in `loom-engine/src/api/mcp_rpc.rs`. It implements:
 | `initialize` | Returns `protocolVersion` (negotiated from the client's request), `capabilities: {tools: {}}`, and `serverInfo: {name: "loom", version: <crate version>}`. |
 | `notifications/initialized` | No response per JSON-RPC 2.0 (it's a notification — no `id`). HTTP 204. |
 | `ping` | Empty `result: {}`. |
-| `tools/list` | Returns the three Loom tools with full JSON Schema input schemas covering every field the REST endpoints accept. The `loom_learn` description carries the verbatim-content invariant (ADR-005) — it's the third line of defense alongside the per-client discipline templates and the DB CHECK constraints. |
-| `tools/call` | Deserializes `params.arguments` into the tool-specific Rust type (`LearnRequest` / `ThinkRequest` / `RecallRequest`), calls the existing `handle_loom_*` function, and wraps the response in MCP's `content: [{type: text, text: ...}]` envelope. Tool-level failures use `isError: true`; JSON-RPC-level failures (malformed params, unknown tool) use canonical JSON-RPC error codes. |
+| `tools/list` | Returns the Loom tools — originally three; `loom_forget` was added later (ADR-012), each with `readOnlyHint` / `destructiveHint` annotations — with full JSON Schema input schemas covering every field the REST endpoints accept. The `loom_learn` description carries the verbatim-content invariant (ADR-005) — it's the third line of defense alongside the per-client discipline templates and the DB CHECK constraints. |
+| `tools/call` | Deserializes `params.arguments` into the tool-specific Rust type (`LearnRequest` / `ThinkRequest` / `RecallRequest` / `ForgetRequest`), calls the existing `handle_loom_*` function, and wraps the response in MCP's `content: [{type: text, text: ...}]` envelope. Tool-level failures use `isError: true`; JSON-RPC-level failures (malformed params, unknown tool) use canonical JSON-RPC error codes. |
 | Any other method | JSON-RPC error `-32601 Method not found`. |
 
 The Caddyfile matcher is updated from `handle /mcp/*` (which does NOT

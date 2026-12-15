@@ -17,7 +17,7 @@ ChatGPT's MCP support lives behind Developer Mode.
    workspace settings (Business / Enterprise / Edu only, at time of
    writing — beta).
 2. In **Settings → Apps & connectors → Build**, create a new custom app
-   with the MCP endpoint URL `https://loom.yourdomain.com/mcp/` and the
+   with the MCP endpoint URL `https://loom.yourdomain.com/mcp` and the
    `Authorization: Bearer <LOOM_TOKEN>` header.
 3. Publish it for your workspace (or just yourself).
 4. In a conversation, open the **Plus menu → Developer mode** and

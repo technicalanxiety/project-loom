@@ -18,7 +18,7 @@ High-level flow:
 
 1. Install the **Microsoft 365 Agents Toolkit** extension in VS Code.
 2. Scaffold a new declarative agent. Pick **Start with an MCP server**.
-3. Enter `https://loom.yourdomain.com/mcp/` as the MCP URL. The toolkit
+3. Enter `https://loom.yourdomain.com/mcp` as the MCP URL. The toolkit
    fetches the tool list (`loom_learn`, `loom_think`, `loom_recall`,
    `loom_forget`) and
    generates the plugin spec.
@@ -98,7 +98,7 @@ pattern than letting the model pick.
   (via `@` or picker) for Loom to see the turn.
 - **Agent Action billing.** Tool calls cost Agent Actions. Watch this on
   high-traffic namespaces.
-- **No PostSession equivalent.** M365 Copilot has no hook analogous to
+- **No SessionEnd equivalent.** M365 Copilot has no hook analogous to
   Claude Code's. Live capture is what the agent calls `loom_learn` with
   during a turn; anything else has to come from the Purview export.
 - **Purview export requires admin.** End users can't self-serve the

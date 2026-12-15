@@ -29,9 +29,9 @@ localhost, {$LOOM_HOST:localhost} {
 	#
 	# `/mcp` (no trailing slash) is the JSON-RPC 2.0 dispatcher — this is
 	# what MCP clients hit. `/mcp/*` covers the per-tool REST endpoints
-	# (/mcp/loom_learn, /mcp/loom_think, /mcp/loom_recall). Caddy's `/mcp/*`
-	# matcher does NOT match the bare `/mcp` path, so a named matcher
-	# covers both in one route.
+	# (/mcp/loom_learn, /mcp/loom_think, /mcp/loom_recall, /mcp/loom_forget).
+	# Caddy's `/mcp/*` matcher does NOT match the bare `/mcp` path, so a
+	# named matcher covers both in one route.
 	@mcp path /mcp /mcp/*
 	handle @mcp {
 		reverse_proxy loom-engine:8080

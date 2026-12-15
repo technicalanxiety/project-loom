@@ -8,7 +8,7 @@ actively use and ship templates + parsers for; each has its own guide.
 
 | Client | MCP live capture | Vendor import | Guide |
 |--------|------------------|---------------|-------|
-| Claude Code | Yes — HTTP transport + PostSession hook for exhaustive capture | Yes — local JSONL session files | [claude-code.md](claude-code.md) |
+| Claude Code | Yes — HTTP transport + SessionEnd hook for exhaustive capture | Yes — local JSONL session files | [claude-code.md](claude-code.md) |
 | Claude Desktop | Yes — HTTP transport; Projects instructions for discipline | Yes — Claude.ai account export | [claude-desktop.md](claude-desktop.md) |
 | ChatGPT Desktop | Yes — Developer Mode apps (Business / Enterprise / Edu, beta) | Yes — Data Controls export (`conversations.json`) | [chatgpt-desktop.md](chatgpt-desktop.md) |
 | GitHub Copilot (VS Code) | Yes — `.vscode/mcp.json` or user profile config, Agent mode | No — Copilot Chat does not ship a conversation export | [github-copilot.md](github-copilot.md) |
@@ -44,7 +44,7 @@ and validates mode explicitly on `/api/learn`.
 | Path | Ingestion mode | Ranking coefficient |
 |------|----------------|---------------------|
 | MCP `loom_learn` (any client) | `live_mcp_capture` (server-hardcoded) | 1.0 |
-| PostSession / live hook POSTing to `/api/learn` | `live_mcp_capture` (client-asserted, trusted) | 1.0 |
+| SessionEnd / live hook POSTing to `/api/learn` | `live_mcp_capture` (client-asserted, trusted) | 1.0 |
 | Bootstrap parser POSTing vendor export | `vendor_import` (client-asserted, validated) | 0.6 |
 | `cli/loom-seed.py` POSTing user markdown | `user_authored_seed` | 0.8 |
 
@@ -56,7 +56,7 @@ content invariant every guide is enforcing.
 
 If you want to wire a different surface, the checklist is:
 
-1. Does it support MCP over HTTP? If yes, register `https://<loom>/mcp/`
+1. Does it support MCP over HTTP? If yes, register `https://<loom>/mcp`
    with a bearer token — that is the live-capture path.
 2. Does it emit a structured export? If yes, write a bootstrap parser
    under `bootstrap/` that asserts a pinned schema, posts verbatim
