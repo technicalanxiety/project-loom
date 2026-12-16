@@ -1353,3 +1353,51 @@ mod episode_processing_lifecycle {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Scheduler run records
+// ---------------------------------------------------------------------------
+
+mod scheduler_runs {
+    use super::*;
+    use loom_engine::db::scheduler_runs::{last_started_at, record_finished, record_started};
+
+    #[tokio::test]
+    async fn records_start_and_outcome_per_task() {
+        let pool = setup_test_pool().await;
+        let task = format!("test-task-{}", Uuid::new_v4());
+
+        assert_eq!(last_started_at(&pool, &task).await.unwrap(), None);
+
+        record_started(&pool, &task).await.unwrap();
+        let first = last_started_at(&pool, &task)
+            .await
+            .unwrap()
+            .expect("start recorded");
+        record_finished(&pool, &task, Some("boom")).await.unwrap();
+
+        let (finished, error): (Option<chrono::DateTime<Utc>>, Option<String>) = sqlx::query_as(
+            "SELECT last_finished_at, last_error FROM loom_scheduler_runs WHERE task = $1",
+        )
+        .bind(&task)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(finished.is_some());
+        assert_eq!(error.as_deref(), Some("boom"));
+
+        // A new start clears the previous outcome and moves the timestamp.
+        record_started(&pool, &task).await.unwrap();
+        let second = last_started_at(&pool, &task).await.unwrap().unwrap();
+        assert!(second >= first);
+        let (finished, error): (Option<chrono::DateTime<Utc>>, Option<String>) = sqlx::query_as(
+            "SELECT last_finished_at, last_error FROM loom_scheduler_runs WHERE task = $1",
+        )
+        .bind(&task)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(finished.is_none());
+        assert!(error.is_none());
+    }
+}

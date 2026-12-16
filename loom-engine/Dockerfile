@@ -36,8 +36,9 @@ RUN cargo build --release && \
 # ── Stage 2: Runtime (minimal Debian for shell + health checks) ─
 FROM debian:bookworm-slim
 
+# tzdata: scheduled jobs run at local clock times (TZ in .env).
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends curl ca-certificates && \
+    apt-get install -y --no-install-recommends curl ca-certificates tzdata && \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /build/target/release/loom-engine /loom-engine

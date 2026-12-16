@@ -1,15 +1,23 @@
-//! Periodic scheduled tasks via tokio.
+//! Scheduled background jobs via tokio, all cancellable via
+//! [`tokio_util::sync::CancellationToken`].
 //!
-//! Runs background jobs on fixed intervals, all cancellable via
-//! [`tokio_util::sync::CancellationToken`]:
+//! Daily and weekly jobs run at clock times in the engine's local timezone
+//! (set `TZ`). Every [`SCHEDULE_TICK`] each job compares its most recent
+//! slot with its last start in `loom_scheduler_runs`, so a restart neither
+//! delays a job by a full interval nor runs it twice: after downtime that
+//! spans a slot, the job runs once on the first tick.
 //!
-//! - **Daily hot tier snapshot** — captures hot entities, facts, and procedures
-//!   per namespace and stores a snapshot in `loom_snapshots`.
-//! - **Daily tier management** — decays salience, evaluates promotion and
-//!   demotion criteria, and archives facts unused for 90 days (ADR-013).
-//! - **Weekly entity health check** — identifies potential duplicate entity
-//!   pairs by embedding similarity and logs them for dashboard surfacing.
-//! - **Daily consolidation** — per-namespace synthesis and forgetting.
+//! - **Hot tier snapshot** (daily, [`SNAPSHOT_AT`]) — captures hot entities,
+//!   facts, and procedures per namespace and stores a snapshot in
+//!   `loom_snapshots`.
+//! - **Consolidation** (daily, per namespace at `consolidation_schedule`) —
+//!   synthesis and forgetting.
+//! - **Tier management** (daily, [`TIER_MANAGEMENT_AT`], after the default
+//!   consolidation time) — decays salience, evaluates promotion and demotion
+//!   criteria, and archives facts unused for 90 days (ADR-013).
+//! - **Entity health check** (weekly, [`HEALTH_CHECK_AT`]) — identifies
+//!   potential duplicate entity pairs by embedding similarity and logs them
+//!   for dashboard surfacing.
 //! - **Embedding backfill** — at startup and every 15 minutes, embeds every
 //!   live entity and fact still missing a serving embedding, in every
 //!   namespace. Extraction only backfills the namespace it just processed,
@@ -18,12 +26,14 @@
 
 use std::time::Duration;
 
+use chrono::{DateTime, Datelike, Days, Local, NaiveDate, NaiveTime, TimeZone, Utc, Weekday};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::config::LlmConfig;
+use crate::db::scheduler_runs;
 use crate::db::snapshots::{self, NewSnapshot};
 use crate::llm::client::LlmClient;
 use crate::pipeline::offline::{extract, state};
@@ -60,11 +70,78 @@ pub enum SchedulerError {
 /// Interval for the embedding backfill job.
 const EMBEDDING_BACKFILL_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
-/// Interval for the daily snapshot job (24 hours).
-const DAILY_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// How often clock-scheduled jobs check whether they are due.
+const SCHEDULE_TICK: Duration = Duration::from_secs(5 * 60);
 
-/// Interval for the weekly entity health check (7 days).
-const WEEKLY_INTERVAL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// When a clock-scheduled job runs, in the engine's local timezone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Schedule {
+    Daily(NaiveTime),
+    Weekly(Weekday, NaiveTime),
+}
+
+const fn at(hour: u32, min: u32) -> NaiveTime {
+    match NaiveTime::from_hms_opt(hour, min, 0) {
+        Some(t) => t,
+        None => panic!("invalid schedule time"),
+    }
+}
+
+const SNAPSHOT_AT: Schedule = Schedule::Daily(at(1, 30));
+const TIER_MANAGEMENT_AT: Schedule = Schedule::Daily(at(3, 0));
+const HEALTH_CHECK_AT: Schedule = Schedule::Weekly(Weekday::Sun, at(4, 0));
+
+/// Used when a namespace's `consolidation_schedule` is not `HH:MM`.
+const DEFAULT_CONSOLIDATION_AT: NaiveTime = at(2, 0);
+
+impl Schedule {
+    /// The most recent scheduled time at or before `now`.
+    fn latest_slot<Tz: TimeZone>(&self, now: &DateTime<Tz>) -> DateTime<Tz> {
+        let tz = now.timezone();
+        let today = now.date_naive();
+        let (day, time) = match *self {
+            Schedule::Daily(time) => (today, time),
+            Schedule::Weekly(weekday, time) => {
+                let back = (7 + today.weekday().num_days_from_monday()
+                    - weekday.num_days_from_monday())
+                    % 7;
+                (today - Days::new(u64::from(back)), time)
+            }
+        };
+        let slot = local_time(&tz, day, time);
+        if slot <= *now {
+            return slot;
+        }
+        let period = match self {
+            Schedule::Daily(_) => 1,
+            Schedule::Weekly(..) => 7,
+        };
+        local_time(&tz, day - Days::new(period), time)
+    }
+}
+
+/// `day` at `time` in `tz`. A time that a DST jump skips resolves to the
+/// same wall-clock time an hour later.
+fn local_time<Tz: TimeZone>(tz: &Tz, day: NaiveDate, time: NaiveTime) -> DateTime<Tz> {
+    let naive = day.and_time(time);
+    tz.from_local_datetime(&naive)
+        .earliest()
+        .or_else(|| {
+            tz.from_local_datetime(&(naive + chrono::Duration::hours(1)))
+                .earliest()
+        })
+        .expect("a local time exists within an hour of any DST gap")
+}
+
+/// Whether a job last started at `last_started` is due for `slot`.
+fn is_due(last_started: Option<DateTime<Utc>>, slot: DateTime<Utc>) -> bool {
+    last_started.is_none_or(|t| t < slot)
+}
+
+/// Parse a `consolidation_schedule` value (`HH:MM`).
+fn parse_schedule_time(value: &str) -> Option<NaiveTime> {
+    NaiveTime::parse_from_str(value.trim(), "%H:%M").ok()
+}
 
 // ---------------------------------------------------------------------------
 // Result types for scheduled queries
@@ -154,45 +231,48 @@ pub fn start_scheduler(
     let snapshot_pool = pool.clone();
     let snapshot_token = cancel_token.clone();
     let snapshot_handle = tokio::spawn(async move {
-        run_periodic(
-            "daily_snapshot",
-            DAILY_INTERVAL,
-            snapshot_token,
-            move || {
-                let p = snapshot_pool.clone();
-                async move { run_daily_snapshot(&p).await }
-            },
-        )
+        run_every_tick("daily_snapshot", snapshot_token, move || {
+            let p = snapshot_pool.clone();
+            async move {
+                run_if_due(&p, "daily_snapshot", SNAPSHOT_AT, run_daily_snapshot(&p)).await
+            }
+        })
         .await;
     });
 
     let tier_pool = pool.clone();
     let tier_token = cancel_token.clone();
     let tier_handle = tokio::spawn(async move {
-        run_periodic(
-            "daily_tier_management",
-            DAILY_INTERVAL,
-            tier_token,
-            move || {
-                let p = tier_pool.clone();
-                async move { run_tier_management(&p).await }
-            },
-        )
+        run_every_tick("daily_tier_management", tier_token, move || {
+            let p = tier_pool.clone();
+            async move {
+                run_if_due(
+                    &p,
+                    "daily_tier_management",
+                    TIER_MANAGEMENT_AT,
+                    run_tier_management(&p),
+                )
+                .await
+            }
+        })
         .await;
     });
 
     let health_pool = pool.clone();
     let health_token = cancel_token.clone();
     let health_handle = tokio::spawn(async move {
-        run_periodic(
-            "weekly_entity_health_check",
-            WEEKLY_INTERVAL,
-            health_token,
-            move || {
-                let p = health_pool.clone();
-                async move { run_entity_health_check(&p).await }
-            },
-        )
+        run_every_tick("weekly_entity_health_check", health_token, move || {
+            let p = health_pool.clone();
+            async move {
+                run_if_due(
+                    &p,
+                    "weekly_entity_health_check",
+                    HEALTH_CHECK_AT,
+                    run_entity_health_check(&p),
+                )
+                .await
+            }
+        })
         .await;
     });
 
@@ -201,17 +281,12 @@ pub fn start_scheduler(
     let consolidation_model = llm_config.extraction_model.clone();
     let consolidation_token = cancel_token.clone();
     let consolidation_handle = tokio::spawn(async move {
-        run_periodic(
-            "daily_consolidation",
-            DAILY_INTERVAL,
-            consolidation_token,
-            move || {
-                let p = consolidation_pool.clone();
-                let l = consolidation_llm.clone();
-                let m = consolidation_model.clone();
-                async move { run_consolidation_cycle(&p, &l, &m).await }
-            },
-        )
+        run_every_tick("daily_consolidation", consolidation_token, move || {
+            let p = consolidation_pool.clone();
+            let l = consolidation_llm.clone();
+            let m = consolidation_model.clone();
+            async move { run_due_consolidations(&p, &l, &m).await }
+        })
         .await;
     });
 
@@ -310,6 +385,58 @@ async fn run_embedding_backfill(
 // ---------------------------------------------------------------------------
 // Generic periodic runner
 // ---------------------------------------------------------------------------
+
+/// Call `task_fn` now and then every [`SCHEDULE_TICK`] until cancelled.
+///
+/// Cancellation also abandons a call in flight; a job interrupted that way
+/// already has its start recorded and runs again at its next slot.
+async fn run_every_tick<F, Fut>(name: &str, cancel_token: CancellationToken, task_fn: F)
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<(), SchedulerError>>,
+{
+    tracing::info!(task = name, "scheduled task registered");
+    loop {
+        tokio::select! {
+            _ = cancel_token.cancelled() => break,
+            result = task_fn() => {
+                if let Err(e) = result {
+                    tracing::error!(task = name, error = %e, "scheduled task failed");
+                }
+            }
+        }
+        tokio::select! {
+            _ = cancel_token.cancelled() => break,
+            _ = tokio::time::sleep(SCHEDULE_TICK) => {}
+        }
+    }
+    tracing::info!(task = name, "scheduled task received cancellation, exiting");
+}
+
+/// Run `job` if `schedule`'s most recent slot is later than the task's last
+/// recorded start. The start is recorded before running, so a failed or
+/// interrupted job waits for its next slot instead of retrying every tick.
+async fn run_if_due(
+    pool: &PgPool,
+    task: &str,
+    schedule: Schedule,
+    job: impl std::future::Future<Output = Result<(), SchedulerError>>,
+) -> Result<(), SchedulerError> {
+    let slot = schedule.latest_slot(&Local::now()).with_timezone(&Utc);
+    if !is_due(scheduler_runs::last_started_at(pool, task).await?, slot) {
+        return Ok(());
+    }
+
+    tracing::info!(task, %slot, "executing scheduled task");
+    scheduler_runs::record_started(pool, task).await?;
+    let result = job.await;
+    let error = result.as_ref().err().map(ToString::to_string);
+    scheduler_runs::record_finished(pool, task, error.as_deref()).await?;
+    if result.is_ok() {
+        tracing::info!(task, "scheduled task completed successfully");
+    }
+    result
+}
 
 /// Run a task function on a fixed interval until the cancellation token fires.
 async fn run_periodic<F, Fut>(
@@ -854,78 +981,88 @@ async fn query_duplicate_entity_pairs(
 // Consolidation Phase
 // ---------------------------------------------------------------------------
 
-/// Run the consolidation cycle: synthesis and pruning for all due namespaces.
-///
-/// Checks each namespace's configuration to see if consolidation is due
-/// (per the configured schedule), then runs both consolidation and pruning
-/// phases sequentially. Results are logged.
-async fn run_consolidation_cycle(
+/// Run synthesis and pruning for every namespace whose
+/// `consolidation_schedule` slot has passed since its last run.
+async fn run_due_consolidations(
     pool: &PgPool,
     llm: &LlmClient,
     synthesis_model: &str,
 ) -> Result<(), SchedulerError> {
-    // Query all active namespaces
-    let namespaces: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT namespace FROM loom_namespace_config ORDER BY namespace",
+    let namespaces = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT namespace, consolidation_schedule FROM loom_namespace_config ORDER BY namespace",
     )
     .fetch_all(pool)
     .await?;
 
-    for namespace in namespaces {
-        // Get namespace config
-        let (min_cluster_opt, _schedule, procedure_ttl_opt, conflict_ttl_opt, summary_ttl) =
-            sqlx::query_as::<_, (Option<i32>, String, Option<i32>, Option<i32>, i32)>(
-                r#"
-                SELECT consolidation_min_cluster,
-                       consolidation_schedule,
-                       pruning_procedure_ttl_days,
-                       pruning_conflict_ttl_days,
-                       COALESCE(summary_invalidation_ttl_days, 30) as summary_invalidation_ttl_days
-                FROM loom_namespace_config
-                WHERE namespace = $1
-                "#,
-            )
-            .bind(&namespace)
-            .fetch_one(pool)
-            .await?;
+    for (namespace, schedule) in namespaces {
+        let time = schedule
+            .as_deref()
+            .and_then(parse_schedule_time)
+            .unwrap_or_else(|| {
+                tracing::warn!(
+                    namespace = %namespace,
+                    schedule = ?schedule,
+                    "consolidation_schedule is not HH:MM; using the default"
+                );
+                DEFAULT_CONSOLIDATION_AT
+            });
+        let task = format!("consolidation:{namespace}");
+        let job = consolidate_namespace(pool, llm, synthesis_model, &namespace);
+        if let Err(e) = run_if_due(pool, &task, Schedule::Daily(time), job).await {
+            tracing::warn!(namespace = %namespace, error = %e, "consolidation run failed");
+        }
+    }
 
-        let min_cluster = min_cluster_opt.unwrap_or(5);
-        let procedure_ttl = procedure_ttl_opt.unwrap_or(90);
-        let conflict_ttl = conflict_ttl_opt.unwrap_or(60);
+    Ok(())
+}
 
-        // Run consolidation phase
-        match consolidator::run_consolidation_phase(
-            pool,
-            llm,
-            &namespace,
-            min_cluster,
-            synthesis_model,
+/// Synthesis then pruning for one namespace. Phase failures are logged and
+/// recorded in `loom_consolidation_log`, not returned.
+async fn consolidate_namespace(
+    pool: &PgPool,
+    llm: &LlmClient,
+    synthesis_model: &str,
+    namespace: &str,
+) -> Result<(), SchedulerError> {
+    let (min_cluster_opt, procedure_ttl_opt, conflict_ttl_opt, summary_ttl) =
+        sqlx::query_as::<_, (Option<i32>, Option<i32>, Option<i32>, i32)>(
+            r#"
+            SELECT consolidation_min_cluster,
+                   pruning_procedure_ttl_days,
+                   pruning_conflict_ttl_days,
+                   COALESCE(summary_invalidation_ttl_days, 30) as summary_invalidation_ttl_days
+            FROM loom_namespace_config
+            WHERE namespace = $1
+            "#,
         )
+        .bind(namespace)
+        .fetch_one(pool)
+        .await?;
+
+    let min_cluster = min_cluster_opt.unwrap_or(5);
+    let procedure_ttl = procedure_ttl_opt.unwrap_or(90);
+    let conflict_ttl = conflict_ttl_opt.unwrap_or(60);
+
+    // Run consolidation phase
+    match consolidator::run_consolidation_phase(pool, llm, namespace, min_cluster, synthesis_model)
         .await
-        {
-            Ok(log) => {
-                if let Err(e) = crate::db::consolidation::insert_consolidation_log(pool, &log).await
-                {
-                    tracing::warn!(namespace = %namespace, error = %e, "failed to log consolidation");
-                }
-            }
-            Err(e) => {
-                tracing::warn!(namespace = %namespace, error = %e, "consolidation phase failed");
+    {
+        Ok(log) => {
+            if let Err(e) = crate::db::consolidation::insert_consolidation_log(pool, &log).await {
+                tracing::warn!(namespace = %namespace, error = %e, "failed to log consolidation");
             }
         }
+        Err(e) => {
+            tracing::warn!(namespace = %namespace, error = %e, "consolidation phase failed");
+        }
+    }
 
-        // Run pruning phase
-        let log = consolidator::run_pruning_phase(
-            pool,
-            &namespace,
-            procedure_ttl,
-            conflict_ttl,
-            summary_ttl,
-        )
-        .await;
-        if let Err(e) = crate::db::consolidation::insert_consolidation_log(pool, &log).await {
-            tracing::warn!(namespace = %namespace, error = %e, "failed to log pruning");
-        }
+    // Run pruning phase
+    let log =
+        consolidator::run_pruning_phase(pool, namespace, procedure_ttl, conflict_ttl, summary_ttl)
+            .await;
+    if let Err(e) = crate::db::consolidation::insert_consolidation_log(pool, &log).await {
+        tracing::warn!(namespace = %namespace, error = %e, "failed to log pruning");
     }
 
     Ok(())
@@ -1007,6 +1144,78 @@ mod tests {
         let json = serde_json::to_value(&pair).expect("should serialize");
         assert_eq!(json["name_a"], "APIM");
         assert!(json["similarity"].as_f64().unwrap() > 0.9);
+    }
+
+    // -- Clock schedule --------------------------------------------------------
+
+    fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap()
+    }
+
+    #[test]
+    fn daily_slot_is_today_once_the_time_has_passed() {
+        let s = Schedule::Daily(at(2, 0));
+        assert_eq!(
+            s.latest_slot(&utc(2026, 12, 16, 9, 0)),
+            utc(2026, 12, 16, 2, 0)
+        );
+        assert_eq!(
+            s.latest_slot(&utc(2026, 12, 16, 2, 0)),
+            utc(2026, 12, 16, 2, 0)
+        );
+    }
+
+    #[test]
+    fn daily_slot_is_yesterday_before_the_time() {
+        let s = Schedule::Daily(at(2, 0));
+        assert_eq!(
+            s.latest_slot(&utc(2026, 12, 16, 1, 59)),
+            utc(2026, 12, 15, 2, 0)
+        );
+    }
+
+    #[test]
+    fn weekly_slot_finds_the_most_recent_weekday() {
+        let s = Schedule::Weekly(Weekday::Sun, at(4, 0));
+        // 2026-12-16 is a Wednesday; the previous Sunday is the 13th.
+        assert_eq!(
+            s.latest_slot(&utc(2026, 12, 16, 9, 0)),
+            utc(2026, 12, 13, 4, 0)
+        );
+        // Sunday before 04:00 belongs to the week before.
+        assert_eq!(
+            s.latest_slot(&utc(2026, 12, 13, 3, 0)),
+            utc(2026, 12, 6, 4, 0)
+        );
+        assert_eq!(
+            s.latest_slot(&utc(2026, 12, 13, 5, 0)),
+            utc(2026, 12, 13, 4, 0)
+        );
+    }
+
+    #[test]
+    fn slot_uses_the_wall_clock_of_the_given_timezone() {
+        let central = chrono::FixedOffset::west_opt(6 * 3600).unwrap();
+        let now = utc(2026, 12, 16, 9, 0).with_timezone(&central); // 03:00 local
+        let slot = Schedule::Daily(at(2, 0)).latest_slot(&now);
+        assert_eq!(slot.with_timezone(&Utc), utc(2026, 12, 16, 8, 0));
+    }
+
+    #[test]
+    fn due_when_never_run_or_last_run_predates_slot() {
+        let slot = utc(2026, 12, 16, 2, 0);
+        assert!(is_due(None, slot));
+        assert!(is_due(Some(utc(2026, 12, 15, 2, 0)), slot));
+        // A restart after today's run must not run it again.
+        assert!(!is_due(Some(utc(2026, 12, 16, 2, 1)), slot));
+    }
+
+    #[test]
+    fn parses_hh_mm_schedule_times() {
+        assert_eq!(parse_schedule_time("02:00"), Some(at(2, 0)));
+        assert_eq!(parse_schedule_time(" 23:45 "), Some(at(23, 45)));
+        assert_eq!(parse_schedule_time("25:00"), None);
+        assert_eq!(parse_schedule_time("nightly"), None);
     }
 
     // -- CancellationToken stops scheduler ----------------------------------
