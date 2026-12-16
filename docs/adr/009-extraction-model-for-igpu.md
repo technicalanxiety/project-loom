@@ -142,7 +142,7 @@ moved with the set of voters.
 | `gemma4:26b` (MoE, 4B active) | **8/8** | **8.2** | **8.4** | 15.0 | none |
 | `gemma4:12b` | 4/8 | 18.5 | 20.8 | 7.1 | repetition loops (a name repeated to the token cap) |
 | `qwen2.5:14b` | 3/8 | 35.8 | 30.7 | 14.1 | 3 fact calls timed out at 300 s, 1 hit the token cap |
-| `qwen3.8:27b` (dense) | 7/8 | 50.0 | 78.0 | 18.1 | over-extracts numerals and percentages as entities (`0.03`, `15%`, `zero`); 1 fact output exceeded 4,096 tokens |
+| `qwen3.8:27b` (dense) | 7/8 | 50.0 | 78.0 | 18.1 | over-extracts: 283 entities to `gemma4:26b`'s 122 across the same episodes (71 vs 11 on one 4,914-char episode), 9 of them bare numbers (`0.03`, `15%`, `zero`); 1 fact output exceeded 4,096 tokens |
 
 Medians are over the calls that passed. `Ternary-Bonsai-2.5-27B`
 (Q2_0 GGUF) could not be tested: Ollama 0.40.22 refuses to load it
