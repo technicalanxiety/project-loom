@@ -132,7 +132,7 @@ async fn identify_clusters(
         r#"
         SELECT e.id, e.name, e.entity_type, COUNT(f.id) as fact_count
         FROM loom_entities e
-        JOIN loom_facts f ON f.subject_entity_id = e.id
+        JOIN loom_facts f ON f.subject_id = e.id
             AND f.deleted_at IS NULL
             AND f.superseded_by IS NULL
             AND f.created_at < now() - INTERVAL '48 hours'
