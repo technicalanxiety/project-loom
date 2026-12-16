@@ -147,6 +147,20 @@ pub struct ThinkResponse {
 /// Response payload for the `loom_recall` endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecallResponse {
-    /// Raw facts matching the recall query.
-    pub facts: Vec<Fact>,
+    /// Facts matching the recall query, with entity names resolved.
+    pub facts: Vec<RecalledFact>,
+}
+
+/// A fact as `loom_recall` returns it: every `loom_facts` column plus the
+/// names of its subject and object, so a client can read the triple
+/// without a second lookup.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecalledFact {
+    /// Name of the subject entity.
+    pub subject: String,
+    /// Name of the object entity.
+    pub object: String,
+    /// The underlying fact row.
+    #[serde(flatten)]
+    pub fact: Fact,
 }

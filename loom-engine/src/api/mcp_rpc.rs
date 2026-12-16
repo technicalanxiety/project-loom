@@ -235,7 +235,7 @@ fn tools_catalog() -> Value {
             {
                 "name": "loom_recall",
                 "annotations": { "readOnlyHint": true },
-                "description": "Direct fact lookup for named entities. Bypasses intent classification and retrieval profiles. Returns raw facts with provenance — useful when you already know which entity you care about and want its current (or historical) relationships.",
+                "description": "Direct fact lookup for named entities. Bypasses intent classification and retrieval profiles. Returns facts with provenance, each with its subject and object entity names alongside the ids — useful when you already know which entity you care about and want its current (or historical) relationships.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

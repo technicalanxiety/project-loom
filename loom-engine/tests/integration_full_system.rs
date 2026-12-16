@@ -1938,6 +1938,56 @@ mod cross_cutting {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
+    /// MCP endpoint loom_recall returns subject and object names with each fact.
+    #[tokio::test]
+    async fn loom_recall_returns_entity_names() {
+        use loom_engine::db::entities::{insert_entity, NewEntity};
+        use loom_engine::db::facts::{insert_fact, NewFact};
+
+        let app = build_full_test_app().await;
+        let pools = DbPools::init(&test_config()).await.expect("test DB pools");
+        let ns = format!("recall-names-{}", Uuid::new_v4());
+        let entity = |name: &str| NewEntity {
+            name: name.to_string(),
+            entity_type: "project".to_string(),
+            namespace: ns.clone(),
+            properties: None,
+            source_episodes: None,
+        };
+        let loom = insert_entity(&pools.online, &entity("Loom")).await.unwrap();
+        let pg = insert_entity(&pools.online, &entity("PostgreSQL"))
+            .await
+            .unwrap();
+        insert_fact(
+            &pools.online,
+            &NewFact {
+                subject_id: loom.id,
+                predicate: "depends_on".to_string(),
+                object_id: pg.id,
+                namespace: ns.clone(),
+                source_episodes: vec![Uuid::new_v4()],
+                evidence_status: "extracted".to_string(),
+                evidence_strength: Some("explicit".to_string()),
+                properties: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let body = serde_json::json!({ "entity_names": ["loom"], "namespace": ns });
+        let resp = post_authed(app, "/mcp/loom_recall", body).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let json = body_json(resp).await;
+        let facts = json["facts"].as_array().unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0]["subject"], "Loom");
+        assert_eq!(facts[0]["predicate"], "depends_on");
+        assert_eq!(facts[0]["object"], "PostgreSQL");
+        assert_eq!(facts[0]["subject_id"], loom.id.to_string());
+        assert_eq!(facts[0]["object_id"], pg.id.to_string());
+    }
+
     /// Health check endpoint is unauthenticated and returns 200.
     #[tokio::test]
     async fn health_check_unauthenticated() {

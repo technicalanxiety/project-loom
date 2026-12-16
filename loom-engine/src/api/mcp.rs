@@ -45,8 +45,8 @@ use crate::types::classification::TaskClass;
 use crate::types::compilation::OutputFormat;
 use crate::types::ingestion::IngestionMode;
 use crate::types::mcp::{
-    ForgetRequest, LearnRequest, LearnResponse, RecallRequest, RecallResponse, ThinkRequest,
-    ThinkResponse,
+    ForgetRequest, LearnRequest, LearnResponse, RecallRequest, RecallResponse, RecalledFact,
+    ThinkRequest, ThinkResponse,
 };
 
 // ---------------------------------------------------------------------------
@@ -562,15 +562,28 @@ pub async fn handle_loom_recall(
     let mut seen = std::collections::HashSet::new();
     all_facts.retain(|f| seen.insert(f.id));
 
+    let names = fetch_entity_names(&state.pools.online, &all_facts, &req.namespace)
+        .await
+        .map_err(|e| McpError::Database(e.to_string()))?;
+    let name_of = |id: &Uuid| names.get(id).cloned().unwrap_or_default();
+    let facts: Vec<RecalledFact> = all_facts
+        .into_iter()
+        .map(|fact| RecalledFact {
+            subject: name_of(&fact.subject_id),
+            object: name_of(&fact.object_id),
+            fact,
+        })
+        .collect();
+
     tracing::info!(
         namespace = %req.namespace,
         entity_count = entity_ids.len(),
-        fact_count = all_facts.len(),
+        fact_count = facts.len(),
         include_historical = req.include_historical,
         "loom_recall: facts retrieved"
     );
 
-    Ok(Json(RecallResponse { facts: all_facts }))
+    Ok(Json(RecallResponse { facts }))
 }
 
 // ---------------------------------------------------------------------------
@@ -598,6 +611,28 @@ async fn resolve_entity_ids(
         }
     }
     Ok(ids)
+}
+
+/// Names of every subject and object entity referenced by `facts`.
+///
+/// Soft-deleted entities are included: a historical fact can outlive the
+/// entity it points at, and its name is still the readable label.
+async fn fetch_entity_names(
+    pool: &sqlx::PgPool,
+    facts: &[crate::types::fact::Fact],
+    namespace: &str,
+) -> Result<std::collections::HashMap<Uuid, String>, sqlx::Error> {
+    let ids: Vec<Uuid> = facts
+        .iter()
+        .flat_map(|f| [f.subject_id, f.object_id])
+        .collect();
+    let rows: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT id, name FROM loom_entities WHERE id = ANY($1) AND namespace = $2")
+            .bind(&ids)
+            .bind(namespace)
+            .fetch_all(pool)
+            .await?;
+    Ok(rows.into_iter().collect())
 }
 
 /// Fetch all facts for an entity including superseded ones. Soft-deleted
