@@ -12,7 +12,7 @@ The amendment that motivated this ADR called out three real ingestion paths and 
 
 1. **Mode 1 — user-authored seed.** Markdown the user writes describing their domain. Ingested via a CLI. An LLM may help draft, but the user is the author.
 2. **Mode 2 — vendor export import.** Parsed content from published vendor exports. Current parsers cover Claude Code local JSONL, Claude.ai / Claude Desktop account export, ChatGPT Data Controls export, and Microsoft 365 Copilot Purview audit export. Historical backfill where export fidelity allows. Surfaces without a published export (currently GitHub Copilot Chat) have no Mode 2 path and rely on Mode 3 live capture only.
-3. **Mode 3 — live MCP capture.** Real-time verbatim capture via MCP-aware clients — Claude Code, Claude Desktop, ChatGPT Desktop (Developer Mode), GitHub Copilot (VS Code Agent mode), and M365 Copilot (declarative agents) — plus the Claude Code PostSession hook for exhaustive capture on that surface.
+3. **Mode 3 — live MCP capture.** Real-time verbatim capture via MCP-aware clients — Claude Code, Claude Desktop, ChatGPT Desktop (Developer Mode), GitHub Copilot (VS Code Agent mode), and M365 Copilot (declarative agents) — plus the Claude Code SessionEnd hook for exhaustive capture on that surface.
 4. **Rejected — LLM reconstruction.** Summaries, paraphrases, "what we discussed" recaps. Confident-sounding generation, not recall. No door in the architecture.
 
 Pre-amendment, all episodes flowed through the same `/api/learn` surface with no provenance tag. Ranking knew only evidence status (user_asserted > observed > extracted > inferred) — a semantic property of the extracted fact, not the episode it came from. A fact sourced from a seed document and a fact sourced from a live transcript were indistinguishable downstream.
@@ -24,7 +24,7 @@ Add `ingestion_mode` to `loom_episodes` with a CHECK constraint pinning it to ex
 - **Database**: CHECK constraint rejects invalid values. Separate constraint `chk_parser_fields_vendor_import` couples `parser_version` and `parser_source_schema` to vendor_import mode and forbids them elsewhere.
 - **MCP server**: hardcodes `ingestion_mode = live_mcp_capture` at the handler boundary regardless of what the client sent. Clients cannot claim any other mode through MCP.
 - **REST /api/learn**: requires `ingestion_mode` on every request (HTTP 400 if absent); validates parser-metadata coupling before insert.
-- **Writers**: the CLI seed tool sets `user_authored_seed`, bootstrap parsers set `vendor_import` + their parser metadata, the PostSession hook sets `live_mcp_capture`.
+- **Writers**: the CLI seed tool sets `user_authored_seed`, bootstrap parsers set `vendor_import` + their parser metadata, the SessionEnd hook sets `live_mcp_capture`.
 
 The mode is read back at ranking time (via a provenance coefficient: live=1.0, seed=0.8, vendor=0.6) and at compilation time (via the sole-source flag — true iff the fact's only provenance is seed). For facts with multiple source episodes, retrieval pre-computes the MAX mode so one live-captured supporter wins.
 

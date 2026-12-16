@@ -13,7 +13,7 @@ templates, see [docs/clients/](../docs/clients/).
 | File | Purpose |
 |------|---------|
 | `CLAUDE.md` | Discipline block for project-scoped `CLAUDE.md`. Enforces the verbatim-content invariant on in-session `loom_learn` calls. |
-| `loom-capture.sh` | PostSession hook. Reads raw session JSONL and POSTs it verbatim to `/api/learn` with `ingestion_mode=live_mcp_capture`. |
+| `loom-capture.sh` | SessionEnd hook. Reads raw session JSONL and POSTs it verbatim to `/api/learn` with `ingestion_mode=live_mcp_capture`. |
 
 ## Claude Desktop
 

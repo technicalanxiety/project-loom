@@ -11,9 +11,9 @@ asks it to, following the Projects instructions.
 
 ## Live MCP capture
 
-Claude Desktop is **stdio-only** in shipped versions at time of writing —
-the client does not hit HTTP MCP endpoints directly. The established
-bridge is [`mcp-remote`](https://www.npmjs.com/package/mcp-remote), a
+Servers in `claude_desktop_config.json` are launched as local stdio
+processes — the file has no way to point Desktop straight at an HTTP
+MCP endpoint with a static bearer header. The established bridge is [`mcp-remote`](https://www.npmjs.com/package/mcp-remote), a
 small Node shim that Claude Desktop spawns via stdio and that speaks
 HTTP to Loom.
 
@@ -34,9 +34,10 @@ into the client's config file:
         "mcp-remote",
         "https://loom.yourdomain.com/mcp",
         "--header",
-        "Authorization:Bearer REPLACE_WITH_LOOM_BEARER_TOKEN"
+        "Authorization:${LOOM_AUTH_HEADER}"
       ],
       "env": {
+        "LOOM_AUTH_HEADER": "Bearer REPLACE_WITH_LOOM_BEARER_TOKEN",
         "NODE_TLS_REJECT_UNAUTHORIZED": "0"
       }
     }
@@ -59,12 +60,43 @@ deploying Loom behind a real domain with a Let's Encrypt cert — leaving
 certificate verification disabled in production is the kind of thing
 that shows up in a post-incident review.
 
-### Variable interpolation gotcha
+### Token placement
 
-Claude Desktop does **not** perform `${ENV_VAR}` interpolation on values
-in this file. Write the literal bearer token into the `--header` arg;
-do not wrap it in `${…}`. That shell-style syntax gets sent to Loom as
-a literal string and auth fails.
+Claude Desktop itself does **not** expand `${ENV_VAR}` in this file,
+but `mcp-remote` does: it replaces `${NAME}` inside a `--header` value
+with that variable from its own environment, which is the `env` block
+above. Keeping the token in `env` and the header as
+`Authorization:${LOOM_AUTH_HEADER}` also avoids a known problem with
+spaces inside `args` on Windows. Write the header with no space after
+the colon. A `${…}` reference to a variable that is not in `env` is
+sent to Loom literally and auth fails.
+
+### Plain HTTP on a LAN
+
+If clients reach the engine directly on port 8080 (bypassing Caddy, so
+no TLS), use `http://<host>:8080/mcp` and add `--allow-http` to `args` —
+`mcp-remote` refuses non-HTTPS URLs other than localhost without it.
+The bearer token then crosses the network in clear text; prefer Caddy's
+HTTPS endpoint where you can.
+
+### Troubleshooting: "Dynamic Client Registration rejected (HTTP 404)"
+
+This error in the `mcp-remote` log almost always means **the token is
+wrong**, not that OAuth is misconfigured. When Loom answers a request
+with 401, `mcp-remote` assumes the server wants an OAuth sign-in and
+tries to register a client; Loom deliberately returns 404 on the OAuth
+discovery and registration paths, so that attempt fails with this
+message. Compare the token in `env` with `LOOM_BEARER_TOKEN` in the
+server's `.env`, then check it directly:
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" -X POST https://loom.yourdomain.com/mcp \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+200 means the token is good; 401 means it does not match the server.
+Restart Claude Desktop after editing the config.
 
 ## Discipline block — Projects instructions
 
@@ -128,14 +160,14 @@ it — the template reserves a `Namespace:` line for you to fill in.
 
 ## Known gaps
 
-- **No PostSession hook.** Live capture depends on the model's
+- **No session-end hook.** Live capture depends on the model's
   discipline to call `loom_learn` when you ask. Desktop sessions that
   ended without a `loom_learn` call are lost to live capture; they only
   enter Loom via the account export, if at all.
 - **Selective capture is lossy by design.** The Desktop path is "save
   the things I pointed at." Everything else goes through the
   exhaustive-capture gap. If you need every turn, use Claude Code with
-  the PostSession hook instead.
+  the SessionEnd hook instead.
 - **Vendor export cadence is user-driven.** You have to re-request the
   export when you want new conversations backfilled. The parser dedups
   by content hash, so re-ingesting the overlap is free.

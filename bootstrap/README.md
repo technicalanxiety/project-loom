@@ -24,11 +24,21 @@ surface the error, let the user decide to retry / skip / halt.
 
 | Parser | Asserted schema | Supported client(s) |
 |--------|-----------------|---------------------|
-| [`claude_code_parser.py`](claude_code_parser.py) | `claude_code_jsonl_v1` | Claude Code (local session JSONL) |
+| [`claude_code_parser.py`](claude_code_parser.py) | `claude_code_jsonl_v2` | Claude Code (local session JSONL) |
 | [`claude_ai_parser.py`](claude_ai_parser.py) | `claude_ai_export_v2` | Claude Desktop / Claude.ai (account data export) |
 | [`chatgpt_parser.py`](chatgpt_parser.py) | `chatgpt_export_v1` | ChatGPT (Data Controls export `conversations.json`) |
 | [`github_copilot_parser.py`](github_copilot_parser.py) | — (stub) | GitHub Copilot — no export available; stub exits with pointer to live-capture path |
 | [`m365_copilot_parser.py`](m365_copilot_parser.py) | `m365_copilot_audit_v1` | Microsoft 365 Copilot (Purview Content Search / eDiscovery export) |
+
+Episode granularity differs by parser. `claude_code_parser.py` splits
+each session file into chunks of at most 4 KiB at record boundaries (a
+single record larger than that becomes its own oversized chunk) and
+posts one episode per chunk, skipping `file-history-snapshot` and
+`queue-operation` records. Tool-heavy Claude Code JSONL tokenizes at
+roughly one character per token, so larger chunks overflow the
+embedding and extraction context windows. The Claude.ai and ChatGPT
+parsers post one episode per conversation; the M365 parser posts one
+per audit record.
 
 Claude Code is the reference because its local JSONL is the most stable
 export surface — the file format is driven by the CLI's own write path,
@@ -48,15 +58,22 @@ When a schema assertion fails, the parser:
 2. Exits non-zero.
 3. Does not retry, does not silently skip, does not best-effort parse.
 
-Previously-ingested episodes from the same export remain in Loom — the
-`content_hash` idempotency check protects re-runs after a vendor
-regenerates the export.
+Previously-ingested episodes from the same export remain in Loom, and
+re-runs are safe: `/api/learn` dedups on
+`(namespace, source, source_event_id)` and on `content_hash` within the
+namespace, so re-ingesting an overlapping export only adds what is new.
 
 ## Running a parser
 
 Every parser reads `LOOM_URL` and `LOOM_TOKEN` from the environment and
-takes `--namespace` as a required flag. Input flags are parser-specific
-(`--session-dir`, `--export`, `--export-dir`).
+takes `--namespace` as a required flag. Input flags are parser-specific:
+`--session-dir` (Claude Code, defaults to `~/.claude/projects`),
+`--export` (Claude.ai, ChatGPT, or a single M365 file), and
+`--export-dir` (an M365 bundle; mutually exclusive with `--export`).
+
+`LOOM_URL` is the base URL — the parsers append `/api/learn`. Through
+Caddy that is `https://<host>`; straight to the engine (bypassing Caddy)
+it is `http://<host>:8080`.
 
 For localhost development where Caddy serves a self-signed cert via its
 local CA, set `LOOM_TLS_INSECURE=1` so Python's urllib tolerates the

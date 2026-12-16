@@ -24,7 +24,7 @@ calling `loom_learn`. If the user says "save this" and points at
 content, the `content` argument must be the exact text they pointed at.
 
 Do not call `loom_learn` for casual exchanges, clarifications, or
-end-of-turn summaries. Copilot Chat has no PostSession equivalent, so
+end-of-turn summaries. Copilot Chat has no SessionEnd equivalent, so
 there is no automatic exhaustive-capture fallback on this client — if
 the user asks you to capture something, capture exactly what they
 pointed at, nothing extra.

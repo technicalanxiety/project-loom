@@ -4,7 +4,7 @@ This file is auto-loaded by Codex when working in this repo. It
 documents the invariants and conventions you need to respect when making
 changes.
 
-For **integration setup** (how to wire Loom to Codex, Codex
+For **integration setup** (how to wire Loom to Claude Code, Claude
 Desktop, ChatGPT, GitHub Copilot, or M365 Copilot as an MCP memory
 server), see [docs/clients/](docs/clients/). Each client has its own
 guide.
@@ -33,7 +33,7 @@ Every episode carries exactly one `ingestion_mode`:
 |------|------|---------------------|
 | `user_authored_seed` | `cli/loom-seed.py` posts user-authored markdown | 0.8 |
 | `vendor_import` | `bootstrap/*.py` parsers post vendor-export excerpts with `parser_version` + `parser_source_schema` | 0.6 |
-| `live_mcp_capture` | MCP `loom_learn` (server-hardcoded) or PostSession hook POST to `/api/learn` | 1.0 |
+| `live_mcp_capture` | MCP `loom_learn` (server-hardcoded) or SessionEnd hook POST to `/api/learn` | 1.0 |
 
 No `llm_reconstruction` mode exists. See
 [ADR-004](docs/adr/004-ingestion-modes.md).
@@ -51,8 +51,8 @@ paraphrase, or reconstruct" language — it's load-bearing.
 ### Namespace isolation
 
 Memory in `namespace=a` is invisible to queries in `namespace=b`. No
-cross-namespace retrieval. Every episode, entity, fact, and procedure
-belongs to exactly one namespace.
+cross-namespace retrieval. Every episode, entity, fact, procedure, and
+summary belongs to exactly one namespace.
 
 Idempotency keys are namespace-scoped too. `source_event_id` dedup is
 `(namespace, source, source_event_id)`, not global. Re-ingesting the
@@ -142,7 +142,9 @@ burned once by mocked tests passing while a prod migration was broken.
 | Thing | Location |
 |-------|----------|
 | Engine source | `loom-engine/src/` |
-| DB migrations | `loom-engine/migrations/` (001–016+) |
+| DB migrations | `loom-engine/migrations/` (001–024+) |
+| Consolidation worker | `loom-engine/src/worker/consolidator.rs` |
+| Consolidation prompt | `loom-engine/prompts/consolidation.txt` |
 | Dashboard SPA | `loom-dashboard/src/` |
 | Per-client integration guides | `docs/clients/` |
 | Architecture Decision Records | `docs/adr/` |
@@ -150,7 +152,6 @@ burned once by mocked tests passing while a prod migration was broken.
 | Client templates (configs, hooks, instructions) | `templates/` |
 | Seed CLI | `cli/loom-seed.py` |
 | Benchmark seed corpus | `loom-engine/seed/benchmark/` |
-| Specs | `.kiro/specs/loom-memory-compiler/` |
 
 ## When in doubt
 
@@ -168,7 +169,7 @@ burned once by mocked tests passing while a prod migration was broken.
   [ADR-009](docs/adr/009-extraction-model-for-igpu.md) (extraction
   model tiers — `qwen2.5:14b` on iGPU/APU, `gemma4:26b` on discrete,
   `gemma4:e4b` last resort) and [ADR-011](docs/adr/011-bounded-inputs-constrained-outputs.md)
-  (8K embedding char cap, schema-constrained extraction via
+  (8K embedding char cap + adaptive context-length retry, schema-constrained extraction via
   `response_format: json_schema`). The 300 s `REQUEST_TIMEOUT` is not
   configurable — keeps the operating envelope honest.
 - **Touching the MCP wire protocol?** Re-read [ADR-008](docs/adr/008-mcp-wire-protocol.md).
@@ -179,6 +180,32 @@ burned once by mocked tests passing while a prod migration was broken.
   [ADR-010](docs/adr/010-streaming-telemetry.md). The SSE stream at
   `/dashboard/api/stream/telemetry` pushes a `TelemetrySnapshot` every
   second from an in-process ring buffer — no time-series store.
+- **Touching the consolidation pipeline or summaries?** Re-read
+  [ADR-012](docs/adr/012-consolidation-and-active-forgetting.md). Key
+  invariants: summaries are derived artifacts (not episode content — ADR-005
+  still applies); every claim in a synthesis must cite a source fact UUID from
+  the cluster (hallucination guard rejects uncited UUIDs); invalidated summaries
+  are soft-deleted after `summary_invalidation_ttl_days` (default 30), not
+  immediately. The guard also rejects a summary that leaves any cluster
+  fact uncited, because recall suppresses all of a summary's source facts
+  once it is admitted. The scheduler runs five jobs: daily snapshot,
+  daily tier management, weekly entity health, `daily_consolidation`
+  (24 h), and an embedding backfill (at startup, then every 15 minutes).
+  Per-namespace schedule, TTL and lifecycle knobs live in
+  `loom_namespace_config` (migrations 018–020 and 024 added the columns).
+- **Touching salience, archival, or fact recency?** Re-read
+  [ADR-013](docs/adr/013-memory-lifecycle-salience-archival-recency.md).
+  Selection into a package bumps salience and stamps `last_accessed`;
+  daily tier management decays salience by elapsed time and moves warm
+  facts unused for `archival_ttl_days` (default 90) to `tier = 'archived'`,
+  which similarity fact lookup skips but graph traversal still reaches.
+  Fact recency is the later of `valid_from` and `last_accessed`.
+- **Touching intent classification?** Re-read
+  [ADR-014](docs/adr/014-intent-classification-llm-first.md).
+  `classify_intent` always asks `classification_model` via schema-constrained
+  output; keyword matching is only the fallback when the LLM call fails or
+  its output can't be parsed (audit model `keyword_fallback`).
+  Classification never fails a `loom_think` call.
 - **Touching the benchmark?** All three conditions (A/B/C) call the
   chat LLM so the `precision` column is comparable across the row —
   it measures fraction of expected entities mentioned in the answer.

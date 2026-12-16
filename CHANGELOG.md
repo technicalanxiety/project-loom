@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `loom_forget` MCP tool (JSON-RPC + `POST /mcp/loom_forget`) and dashboard
+  `DELETE /dashboard/api/episodes/{id}` / `DELETE /dashboard/api/facts/{id}`
+  with Forget buttons on Entity Detail. Purges episode content and
+  embedding (keeps an audit tombstone), deletes knowledge sourced only from
+  it, hands a forgotten fact's slot back to its predecessor, invalidates
+  citing summaries, and scrubs hot-tier snapshots and audit query text.
+  MCP tools now carry `readOnlyHint` / `destructiveHint` annotations.
+- Memory lifecycle (ADR-013, migration 024): selection bumps salience and
+  stamps `last_accessed`; daily decay by `salience_daily_decay`; warm facts
+  unused for `archival_ttl_days` (default 90) move to `tier = 'archived'`;
+  fact recency decays from `max(valid_from, last_accessed)`.
+- Embedding backfill scheduler job (startup + every 15 minutes, all
+  namespaces) — the scheduler now runs five jobs.
+- Conflicts page **Merge** folds the duplicate entity into the chosen
+  target (`db::entity_merge`); hot-tier items recorded in
+  `loom_audit_log.hot_items` (migration 023) and shown on Compilation
+  Detail.
+
+### Changed
+
+- Intent classification is LLM-first with schema-constrained output;
+  keyword matching is only the fallback, audited as `keyword_fallback`
+  (ADR-014). Classification can no longer fail a `loom_think` call.
+- Only single-valued predicates supersede (migration 021); one current fact
+  per triple, with restatements adding source episodes (migration 022);
+  entities embedded as `"{name} ({type})"`.
+- Summaries and promoted procedures are retrieved for every task class; a
+  summary's source facts are dropped from a package only once the summary
+  is admitted, and the consolidation guard rejects summaries that leave a
+  cluster fact uncited.
+
+### Documentation
+
+- Client guides and templates use `/mcp` (no trailing slash — `/mcp/`
+  returns 404). Claude Code guide uses current `claude mcp add` syntax
+  and `.mcp.json`; the capture hook is a `SessionEnd` hook that reads
+  `transcript_path` from stdin (there is no `PostSession` event).
+- Claude Desktop guide: `mcp-remote` env-var header expansion,
+  `--allow-http` for LAN HTTP, and the 401 → "Dynamic Client Registration
+  rejected (HTTP 404)" troubleshooting note.
+- `bootstrap/README.md`: `claude_code_jsonl_v2`, 4 KiB chunking, dedup
+  keys, per-parser flags.
+
 ### Fixed
 
 #### Benchmark run lifecycle and verification cleanup

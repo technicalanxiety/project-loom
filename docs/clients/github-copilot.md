@@ -24,7 +24,7 @@ Workspace config — commit this into your repo to share with the team:
   "servers": {
     "loom": {
       "type": "http",
-      "url": "https://loom.yourdomain.com/mcp/",
+      "url": "https://loom.yourdomain.com/mcp",
       "headers": {
         "Authorization": "Bearer ${input:loom_token}"
       }
@@ -100,16 +100,16 @@ parser will be filled in.
 
 ## Namespaces
 
-Copilot Chat in VS Code has access to the workspace folder. Bake the
-namespace into the MCP config's `url` query string if you want it
-fixed per-workspace, or into `.github/copilot-instructions.md` so the
-model includes it in `loom_learn` / `loom_think` calls.
+Loom takes the namespace only as a tool argument — it is not read from
+the MCP URL or a header. Fix it per-workspace by putting it in
+`.github/copilot-instructions.md` so the model includes it in every
+`loom_learn` / `loom_think` / `loom_recall` / `loom_forget` call.
 
 ## Known gaps
 
 - **No export, no hook.** Live capture is "what the model calls
   `loom_learn` with during the conversation." There is no exhaustive
-  fallback like the Claude Code PostSession hook.
+  fallback like the Claude Code SessionEnd hook.
 - **Agent mode only.** Users in Ask / Edit mode see no Loom tools.
 - **Tool confirmation dialogs.** Copilot prompts before every write.
   Expected and appreciated — this is the enterprise posture — but it

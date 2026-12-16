@@ -11,34 +11,39 @@ Register Loom as an MCP server in Claude Code:
 ```bash
 export LOOM_BEARER_TOKEN="your-token-here"
 
-claude mcp add loom-memory \
-  --transport http \
-  --url https://localhost/mcp/ \
+claude mcp add --transport http --scope user loom https://localhost/mcp \
   --header "Authorization: Bearer $LOOM_BEARER_TOKEN"
 ```
 
-Or edit `~/.claude/mcp_servers.json` (or the project-level
-`.claude/mcp_servers.json`) directly:
+Use `--scope project` instead to write a shareable `.mcp.json` at the
+repo root (keep the token out of it — reference an env var, below), or
+omit `--scope` for a local, this-project-only registration. Or edit
+`.mcp.json` directly:
 
 ```json
 {
-  "loom-memory": {
-    "transport": "http",
-    "url": "https://localhost/mcp/",
-    "headers": {
-      "Authorization": "Bearer your-token-here",
-      "Content-Type": "application/json"
+  "mcpServers": {
+    "loom": {
+      "type": "http",
+      "url": "https://localhost/mcp",
+      "headers": {
+        "Authorization": "Bearer ${LOOM_BEARER_TOKEN}"
+      }
     }
   }
 }
 ```
 
+Claude Code expands `${VAR}` in `.mcp.json` from its own environment.
+The URL is `/mcp` with **no trailing slash** — the engine routes the
+JSON-RPC dispatcher at exactly `POST /mcp`, and `/mcp/` returns 404.
+
 Verify:
 
 ```bash
-curl -s https://localhost/api/health | jq '.status'   # "ok"
+curl -sk https://localhost/api/health | jq '.status'   # "ok"
 
-curl -s -X POST https://localhost/mcp/loom_recall \
+curl -sk -X POST https://localhost/mcp/loom_recall \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer $LOOM_BEARER_TOKEN" \
   -d '{"entity_names": ["test"], "namespace": "default"}' | jq
@@ -54,7 +59,7 @@ Drop [templates/CLAUDE.md](../../templates/CLAUDE.md) into the project's
 follow on this transport: `loom_learn` is only for verbatim content, and
 exhaustive capture is the hook's job, not the model's.
 
-## Exhaustive live capture — PostSession hook
+## Exhaustive live capture — SessionEnd hook
 
 Claude Code can run a shell hook after every session. The shipped hook
 at [templates/loom-capture.sh](../../templates/loom-capture.sh) reads
@@ -74,12 +79,19 @@ Add to `~/.claude/settings.json`:
 ```json
 {
   "hooks": {
-    "PostSession": [
-      { "matcher": "", "command": "~/.claude/hooks/loom-capture.sh" }
+    "SessionEnd": [
+      {
+        "hooks": [
+          { "type": "command", "command": "~/.claude/hooks/loom-capture.sh" }
+        ]
+      }
     ]
   }
 }
 ```
+
+Claude Code hands the hook a JSON object on stdin; the script reads the
+session file from its `transcript_path` field (it needs `jq`).
 
 Export the env vars (the hook refuses to run without them):
 
@@ -97,27 +109,37 @@ content-hash layer within the configured namespace.
 
 If you have Claude Code sessions on disk that predate the hook, backfill
 them with [bootstrap/claude_code_parser.py](../../bootstrap/claude_code_parser.py).
-It walks `~/.claude/projects/*.jsonl`, asserts the `claude_code_jsonl_v1`
-schema on each record, and POSTs each session as one `vendor_import`
-episode.
+It walks every `*.jsonl` under `~/.claude/projects/` (recursively),
+asserts the `claude_code_jsonl_v2` envelope (`type` + `sessionId`) on
+each record, skips `file-history-snapshot` and `queue-operation`
+records, and splits each session at record boundaries into chunks of
+at most 4 KiB. Each chunk is one `vendor_import` episode with
+`source_event_id = claude-code-bootstrap:<relative path>:<chunk index>`.
+The small chunk size is deliberate: tool-heavy JSONL tokenizes at about
+one character per token, and larger chunks overflow the embedding and
+extraction context windows.
 
 ```bash
 export LOOM_URL="https://localhost"
 export LOOM_TOKEN="your-bearer-token"
+export LOOM_TLS_INSECURE=1   # only for Caddy's self-signed localhost cert
 
 python3 bootstrap/claude_code_parser.py \
     --session-dir ~/.claude/projects \
     --namespace my-project
 ```
 
-Sessions are deduped by content hash within the namespace plus
-`(namespace, source, source_event_id)`, so this is safe to re-run — the
-hook-captured episodes and the backfilled episodes coexist.
+Chunks are deduped by content hash within the namespace plus
+`(namespace, source, source_event_id)`, so this is safe to re-run. The
+hook and the parser use different `source_event_id` schemes and chunk
+differently, so a session captured by both is stored twice — once as
+one whole-session `live_mcp_capture` episode, once as `vendor_import`
+chunks. Backfill only sessions that predate the hook.
 
 ## Namespaces
 
 Pick a consistent namespace per project (usually the repo name) and use
-it across all `loom_learn` / `loom_think` / `loom_recall` calls.
+it across all `loom_learn` / `loom_think` / `loom_recall` / `loom_forget` calls.
 Namespace isolation is strict — memory in `namespace=a` is invisible to
 queries in `namespace=b`.
 
@@ -129,3 +151,10 @@ queries in `namespace=b`.
 - The hook fires after the session ends — in-session `loom_learn` calls
   during the conversation still need discipline to pass verbatim content.
   See [ADR-005](../adr/005-verbatim-content-invariant.md).
+- The hook posts a whole session as **one** episode, unchunked. Only the
+  first 8K characters are embedded ([ADR-011](../adr/011-bounded-inputs-constrained-outputs.md)),
+  and a multi-megabyte session can overflow the extraction model's
+  context window and end up `failed` after the retry budget
+  ([ADR-007](../adr/007-episode-processing-retry-backoff.md)). The
+  bootstrap parser chunks at 4 KiB for this reason; the hook does not
+  yet.
