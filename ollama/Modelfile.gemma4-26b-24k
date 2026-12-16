@@ -1,0 +1,11 @@
+# Extraction model: gemma4:26b with a 24K context.
+#
+# The default 32K context makes gemma4:26b occupy 20.5 GiB, which leaves no
+# room for the classifier inside the ~25 GiB Metal budget of a 32 GB Mac, so
+# every classification during extraction waited for an eviction. 24K still
+# covers the largest episode (~59K chars ≈ 18K tokens) plus the fact prompt
+# and the 4,096-token output cap.
+#
+#   ollama create gemma4-26b-24k -f ollama/Modelfile.gemma4-26b-24k
+FROM gemma4:26b
+PARAMETER num_ctx 24576
