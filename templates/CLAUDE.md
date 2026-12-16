@@ -23,15 +23,16 @@ must be the exact text they pointed at.
 Always include all three required fields: `content`, `namespace`, and
 `source`. Set `source` to `"claude-code"` for Claude Code sessions.
 
-The SessionEnd hook (`loom-capture.sh`) handles exhaustive session capture
-automatically. Your in-session `loom_learn` calls are only for the user's
-explicit "save this" moments — not for end-of-session summaries, not for
-recaps, not for "here's what we discussed" blocks.
+The SessionEnd hook (`loom-capture.py`) captures the session automatically:
+the user's prompts and your replies, word for word. Your in-session
+`loom_learn` calls are only for the user's explicit "save this" moments —
+not for end-of-session summaries, not for recaps, not for "here's what we
+discussed" blocks.
 
 If you are tempted to call `loom_learn` with a summary of the conversation
-so far, don't. The hook has the raw JSONL and will ingest it verbatim. Your
-summary would be an LLM reconstruction, which Loom treats as a first-class
-authority violation.
+so far, don't. The hook reads the raw JSONL and will ingest the
+conversation verbatim. Your summary would be an LLM reconstruction, which
+Loom treats as a first-class authority violation.
 
 If the user asks to forget something, find its `id` (or the episode in its
 `source_episodes`) with `loom_recall`, confirm with the user what will go,

@@ -14,7 +14,7 @@ Loom is an evidence-grounded memory system for AI workflows. It ingests interact
 |------|----------------|---------------------|
 | `user_authored_seed` (Mode 1) | `cli/loom-seed.py` posts markdown you wrote | 0.8 |
 | `vendor_import` (Mode 2) | `bootstrap/*.py` parsers POST vendor export excerpts | 0.6 |
-| `live_mcp_capture` (Mode 3) | MCP `loom_learn` or `templates/loom-capture.sh` SessionEnd hook | 1.0 |
+| `live_mcp_capture` (Mode 3) | MCP `loom_learn` or `templates/loom-capture.py` SessionEnd hook | 1.0 |
 
 The `llm_reconstruction` mode does not exist. LLM summaries of past conversations are not a valid ingestion path — passing one through `loom_learn` is a user-discipline violation that Loom cannot detect at runtime but actively discourages via the shipped templates and documentation.
 
@@ -1060,7 +1060,7 @@ project-loom/
 ├── templates/                          # Client-side configs + discipline blocks
 │   ├── README.md
 │   ├── CLAUDE.md                       # Claude Code project CLAUDE.md block
-│   ├── loom-capture.sh                 # Claude Code SessionEnd hook
+│   ├── loom-capture.py                 # Claude Code SessionEnd hook
 │   ├── claude_desktop_config.example.json
 │   ├── claude_desktop_projects_instructions.md
 │   ├── chatgpt_custom_instructions.md

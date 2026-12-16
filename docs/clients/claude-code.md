@@ -59,22 +59,59 @@ Drop [templates/CLAUDE.md](../../templates/CLAUDE.md) into the project's
 follow on this transport: `loom_learn` is only for verbatim content, and
 exhaustive capture is the hook's job, not the model's.
 
-## Exhaustive live capture — SessionEnd hook
+## Live capture — SessionEnd hook
 
-Claude Code can run a shell hook after every session. The shipped hook
-at [templates/loom-capture.sh](../../templates/loom-capture.sh) reads
-the raw session JSONL from disk and POSTs it to `/api/learn` verbatim
-with `ingestion_mode = live_mcp_capture`. No LLM inference at the
-boundary — the transcript is the transcript.
+Claude Code can run a hook when a session ends. The shipped hook at
+[templates/loom-capture.py](../../templates/loom-capture.py) reads the
+session JSONL from disk and POSTs the conversation to `/api/learn` with
+`ingestion_mode = live_mcp_capture`. No LLM inference at the boundary.
 
-Install:
+It keeps two kinds of record, word for word: what you typed, and the
+text Claude wrote back. Tool calls, tool output, thinking, injected
+skill or system text, and the compaction summaries Claude Code writes
+when a context fills are left out. Those summaries are LLM
+reconstructions, which [ADR-005](../adr/005-verbatim-content-invariant.md)
+forbids as episode content. The kept text is cut at message boundaries
+into episodes of at most 7,500 characters, so each fits the embedding
+and extraction context windows. A long session of 10 MB or more
+becomes about a dozen episodes. Posting the raw JSONL whole would
+overflow both windows and end up `failed`.
+
+Only sessions in folders listed in the config are sent, each to the
+namespace its folder maps to. Worktrees under a mapped folder inherit
+its namespace. A state file per session remembers the last message
+posted, so a resumed session that ends again sends only what is new.
+
+Install (needs Python 3, standard library only):
 
 ```bash
-cp templates/loom-capture.sh ~/.claude/hooks/loom-capture.sh
-chmod +x ~/.claude/hooks/loom-capture.sh
+mkdir -p ~/.claude/hooks ~/.claude/loom-capture
+install -m 755 templates/loom-capture.py ~/.claude/hooks/loom-capture.py
+# Caddy's local CA, so the hook can verify https://localhost
+docker compose exec -T caddy cat /data/caddy/pki/authorities/local/root.crt \
+  > ~/.claude/loom-capture/caddy-root.crt
 ```
 
-Add to `~/.claude/settings.json`:
+Write `~/.claude/loom-capture.json`:
+
+```json
+{
+  "url": "https://localhost",
+  "ca_file": "~/.claude/loom-capture/caddy-root.crt",
+  "token_env_file": "~/Projects/project-loom/.env",
+  "participants": ["Your Name", "Claude"],
+  "namespaces": {
+    "~/Projects/project-loom": "project-loom",
+    "~/Projects/another-repo": "another-namespace"
+  }
+}
+```
+
+The bearer token comes from `$LOOM_TOKEN` if set, else from the
+`LOOM_BEARER_TOKEN` line of `token_env_file`, so it is never copied
+into the config.
+
+Add the hook to `~/.claude/settings.json`:
 
 ```json
 {
@@ -82,7 +119,7 @@ Add to `~/.claude/settings.json`:
     "SessionEnd": [
       {
         "hooks": [
-          { "type": "command", "command": "~/.claude/hooks/loom-capture.sh" }
+          { "type": "command", "command": "~/.claude/hooks/loom-capture.py", "timeout": 60 }
         ]
       }
     ]
@@ -90,20 +127,11 @@ Add to `~/.claude/settings.json`:
 }
 ```
 
-Claude Code hands the hook a JSON object on stdin; the script reads the
-session file from its `transcript_path` field (it needs `jq`).
-
-Export the env vars (the hook refuses to run without them):
-
-```bash
-export LOOM_URL="https://localhost"
-export LOOM_TOKEN="your-bearer-token"
-export LOOM_NAMESPACE="your-project-namespace"
-```
-
-The hook derives its `source_event_id` from the session file's path +
-mtime, so re-running it on the same session is a no-op at the
-content-hash layer within the configured namespace.
+Each episode's `source_event_id` is
+`claude-code:<session id>:<first message uuid>:<piece>`. The hook logs
+each run, and any HTTP or connection error, to
+`~/.claude/loom-capture/capture.log`. To capture a session by hand, pass
+its JSONL path: `~/.claude/hooks/loom-capture.py <path>`.
 
 ## Vendor import — bootstrap from local JSONL
 
@@ -133,7 +161,7 @@ Chunks are deduped by content hash within the namespace plus
 `(namespace, source, source_event_id)`, so this is safe to re-run. The
 hook and the parser use different `source_event_id` schemes and chunk
 differently, so a session captured by both is stored twice — once as
-one whole-session `live_mcp_capture` episode, once as `vendor_import`
+`live_mcp_capture` episodes, once as `vendor_import`
 chunks. Backfill only sessions that predate the hook.
 
 ## Namespaces
