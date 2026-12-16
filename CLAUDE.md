@@ -16,9 +16,10 @@ guide.
 Project Loom is a PostgreSQL-native memory compiler for AI workflows.
 It ingests episodes (verbatim interaction records), extracts entities
 and facts, and compiles context packages for AI queries. It runs as
-five Docker containers: loom-engine (Rust / axum / sqlx), loom-dashboard
-(React SPA), PostgreSQL 17 with pgvector, Ollama for local LLM
-inference, and Caddy as the reverse proxy.
+four Docker containers — loom-engine (Rust / axum / sqlx), loom-dashboard
+(React SPA), PostgreSQL 17 with pgvector, and Caddy as the reverse proxy —
+plus Ollama for local LLM inference, native on the host by default
+(ADR-002 amendment; required on Apple Silicon for Metal).
 
 This is **personal infrastructure**, not a maintained product. No PRs
 reviewed, no issues answered. See [PROJECT-STANCE.md](PROJECT-STANCE.md).
@@ -143,6 +144,8 @@ burned once by mocked tests passing while a prod migration was broken.
 | Bootstrap parsers (vendor imports) | `bootstrap/` |
 | Client templates (configs, hooks, instructions) | `templates/` |
 | Seed CLI | `cli/loom-seed.py` |
+| Extraction model bake-off harness | `cli/extraction-bakeoff.py` |
+| Ollama Modelfiles (context-sized models) | `ollama/` |
 | Benchmark seed corpus | `loom-engine/seed/benchmark/` |
 | Specs | `.kiro/specs/loom-memory-compiler/` |
 
@@ -159,12 +162,22 @@ burned once by mocked tests passing while a prod migration was broken.
   coefficient (live 1.0, seed 0.8, vendor 0.6) are tuned. Don't
   retune without benchmark evidence.
 - **Touching the LLM client or extraction prompts?** Re-read
-  [ADR-009](docs/adr/009-extraction-model-for-igpu.md) (extraction
-  model tiers — `qwen2.5:14b` on iGPU/APU, `gemma4:26b` on discrete,
-  `gemma4:e4b` last resort) and [ADR-011](docs/adr/011-bounded-inputs-constrained-outputs.md)
+  [ADR-009](docs/adr/009-extraction-model-for-igpu.md) and its 2026-12
+  amendment (models chosen by bake-off: `gemma4:26b` at 24K context for
+  extraction and synthesis, `gemma4:e4b-it-qat` at 8K for classification,
+  `nomic-embed-text` for embeddings, all co-resident; built from
+  [ollama/](ollama/README.md)) and [ADR-011](docs/adr/011-bounded-inputs-constrained-outputs.md)
   (8K embedding char cap + adaptive context-length retry, schema-constrained extraction via
-  `response_format: json_schema`). The 300 s `REQUEST_TIMEOUT` is not
-  configurable — keeps the operating envelope honest.
+  `response_format: json_schema`). Invariants: the JSON Schema must cover
+  every key the prompt example shows, in the same order — the grammar
+  forbids omitted keys, and a gap makes the model loop until the
+  4,096-token output cap (`LlmError::OutputTruncated`). Ollama requests
+  send `reasoning_effort: "none"`, or thinking models return no JSON.
+  Doc comments on schema types become schema descriptions sent to the
+  model; put rationale in `//` comments. The 300 s `REQUEST_TIMEOUT` is
+  not configurable and timeouts are not retried in-client. Before
+  changing `EXTRACTION_MODEL`, run `cli/extraction-bakeoff.py` on real
+  episodes rather than choosing by reputation.
 - **Touching the MCP wire protocol?** Re-read [ADR-008](docs/adr/008-mcp-wire-protocol.md).
   The JSON-RPC dispatcher at `POST /mcp` and the per-tool REST
   endpoints share handler code; the server hardcodes
@@ -179,9 +192,19 @@ burned once by mocked tests passing while a prod migration was broken.
   still applies); every claim in a synthesis must cite a source fact UUID from
   the cluster (hallucination guard rejects uncited UUIDs); invalidated summaries
   are soft-deleted after `summary_invalidation_ttl_days` (default 30), not
-  immediately. The scheduler runs four jobs now — `daily_consolidation` is the
-  fourth, at a 24-hour interval. Per-namespace schedule and TTL knobs live in
-  `loom_namespace_config` (migrations 018–020 added the columns).
+  immediately. Synthesis uses the configured `EXTRACTION_MODEL` — don't
+  hardcode model names. Per-namespace schedule and TTL knobs live in
+  `loom_namespace_config` (migrations 018–020 added the columns); every
+  namespace has a row, created by `insert_episode` with the first episode.
+- **Touching the scheduler?** Daily and weekly jobs run at clock times in
+  the engine's `TZ` (snapshot 01:30, consolidation per namespace at
+  `consolidation_schedule`, tier management 03:00, health check Sunday
+  04:00), not on intervals from process start. Each job checks every
+  5 minutes whether its latest slot is newer than its last start in
+  `loom_scheduler_runs`, so a restart neither delays nor repeats a run.
+  Record the start before running, so a failing job waits for its next
+  slot instead of hitting the LLM every tick. The embedding backfill is
+  the exception: at startup and every 15 minutes.
 - **Touching salience, archival, or fact recency?** Re-read
   [ADR-013](docs/adr/013-memory-lifecycle-salience-archival-recency.md).
   Selection into a package bumps salience and stamps `last_accessed`;

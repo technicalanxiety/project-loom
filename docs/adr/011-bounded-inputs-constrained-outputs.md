@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted. Amended 2026-12 (schema completeness, output cap, thinking off).
 
 ## Context
 
@@ -239,3 +239,37 @@ schema enforcement is incomplete.
   rollout: confirm entity and fact richness has not degraded vs.
   free-form prompting (theoretical risk: schema rigidity could push
   the model toward emptier output).
+
+## Amendment (2026-12): Schema completeness, output cap, thinking off
+
+The schema constraint guarantees *valid* output only if generation can
+reach the end. Two failure modes stopped it from getting there; both
+showed up as 300 s timeouts (ADR-009 amendment has the measurements):
+
+- **The schema must cover every key the prompt shows.** Ollama's grammar
+  enforces the schema's key order and forbids keys it omits.
+  `ExtractedEntity.properties` was `#[schemars(skip)]` but present in
+  the prompt's example. After `aliases` the model could neither emit
+  `properties` nor close the object, and repeated aliases indefinitely.
+  `properties` is now in the schema as an open object. The fact
+  prompt's example now follows schema order and leaves out
+  `"valid_until": null`. When adding a field, add it to the struct, the
+  schema, and the prompt example in the same order. Rationale for a
+  field belongs in a `//` comment, because doc comments become schema
+  descriptions sent to the model.
+- **Thinking off.** Thinking models (gemma4, Qwen3.x) spend the output
+  budget on reasoning before any JSON. `build_ollama_chat_body` sends
+  `reasoning_effort: "none"`. Azure requests are unchanged.
+
+Two bounds turn what is left into fast, named failures:
+
+- **Output cap.** Every chat request sends `max_tokens: 4096`. A
+  response that stops with `finish_reason = "length"` fails with
+  `LlmError::OutputTruncated` ("likely a generation loop") instead of
+  passing truncated JSON to the parser or running into the timeout.
+- **Timeouts are not retried in-client.** The same prompt on the same
+  model times out again; retrying tripled the time a poison episode
+  held the worker. ADR-007's backoff owns the retry. `LlmError::Http`
+  now prints the error's source chain, so the cause (timeout,
+  connection refused) appears in `processing_last_error` instead of a
+  generic message.

@@ -220,14 +220,32 @@ episodes, which is what gets purged.
 
 ### Scheduling
 
-The scheduler (`worker/scheduler.rs`) was extended to spawn a fourth
-background job — `daily_consolidation` — on a 24-hour interval alongside the
-existing snapshot, tier management, and entity health check jobs. The cycle
-iterates over all configured namespaces, reading per-namespace consolidation
-settings from `loom_namespace_config` (migration 020 adds
-`consolidation_min_cluster`, `consolidation_schedule`,
+The scheduler (`worker/scheduler.rs`) runs `daily_consolidation`
+alongside the snapshot, tier management, and entity health check jobs. It
+reads per-namespace settings from `loom_namespace_config` (migration 020
+adds `consolidation_min_cluster`, `consolidation_schedule`,
 `pruning_procedure_ttl_days`, `pruning_conflict_ttl_days`,
 `pruning_summary_invalidation_ttl_days`).
+
+*Amended 2026-12.* Jobs originally ran on fixed intervals counted from
+process start, so a host that restarted more often than daily never ran
+them, and `consolidation_schedule` was never read. Now:
+
+- Each namespace consolidates daily at its `consolidation_schedule`
+  (`HH:MM`, engine local time via `TZ`, default 02:00). Fixed times for
+  the other jobs: snapshot 01:30, tier management 03:00 (after
+  consolidation), health check Sunday 04:00.
+- Every 5 minutes each job compares its latest scheduled time with its
+  last start in `loom_scheduler_runs` (migration 026, keyed by job name or
+  `consolidation:<namespace>`). After downtime that spans a scheduled
+  time, the job runs once; a restart after a run does not repeat it. The
+  start is recorded before the run, so a failing job waits for its next
+  slot instead of retrying against the LLM every tick.
+- Every namespace has a config row. `insert_episode` creates one with the
+  table defaults alongside the first episode, and migration 025
+  backfilled existing namespaces. Before this the table was empty on
+  hosts that never configured a namespace by hand, so no scheduled job
+  visited any namespace.
 
 ### Dashboard
 
@@ -248,10 +266,14 @@ rows for `consolidation` and `pruning` run types, each carrying a status
 
 ### LLM model selection
 
-The synthesis model is selected from `loom_namespace_config.hot_tier_budget`
-using the same heuristic as ADR-009: namespaces with `hot_tier_budget > 1000`
-use `qwen2.5:32b`; others use `qwen2.5:14b`. The consolidation prompt is
-schema-constrained JSON (consistent with ADR-011).
+Synthesis uses the configured `EXTRACTION_MODEL`, for both scheduled and
+dashboard-triggered runs. The consolidation prompt is schema-constrained
+JSON (consistent with ADR-011).
+
+*Amended 2026-12.* The original selection hardcoded `qwen2.5:32b` (when
+`hot_tier_budget > 1000`) or `qwen2.5:14b`, models a host need not have
+pulled, so synthesis failed wherever they were absent. One configured
+model also keeps a single model resident (ADR-009 amendment).
 
 ## Alternatives considered
 
