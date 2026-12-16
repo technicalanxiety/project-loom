@@ -23,15 +23,24 @@ loom-seed.py --namespace my-project path/to/domain-overview.md
 
 # Seed every .md in a directory
 loom-seed.py --namespace my-project path/to/seeds/
+
+# List what would be sent, send nothing
+loom-seed.py --namespace my-project --dry-run path/to/seeds/
 ```
+
+A document whose YAML frontmatter has a ``date:`` (``YYYY-MM-DD`` or a full
+ISO 8601 timestamp) is sent with that date as ``occurred_at``, so recency
+ranking reflects when it was written rather than when it was seeded.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import ssl
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
@@ -55,6 +64,27 @@ def _ssl_context() -> ssl.SSLContext | None:
 
 SOURCE = "seed"
 
+FRONTMATTER_DATE = re.compile(r"\A---\r?\n(?:.*?\r?\n)??date:[ \t]*(.+?)[ \t]*\r?\n(?:.*?\r?\n)??---", re.S)
+
+
+def frontmatter_date(content: str, path: Path) -> str | None:
+    """Return the frontmatter ``date:`` as an RFC 3339 UTC timestamp, or None.
+
+    A date that is present but unparseable is an error: silently falling
+    back to "now" would misdate the document in recency ranking.
+    """
+    m = FRONTMATTER_DATE.match(content)
+    if not m:
+        return None
+    raw = m.group(1).strip().strip("'\"")
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        raise SystemExit(f"error: {path}: frontmatter date {raw!r} is not ISO 8601")
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
 
 def iter_markdown(paths: Iterable[Path]) -> Iterable[Path]:
     """Yield every *.md file under the given paths.
@@ -76,6 +106,7 @@ def post_seed(
     namespace: str,
     content: str,
     source_event_id: str,
+    occurred_at: str | None,
 ) -> None:
     """POST one markdown document as a user_authored_seed episode.
 
@@ -90,6 +121,8 @@ def post_seed(
         "ingestion_mode": "user_authored_seed",
         "source_event_id": source_event_id,
     }
+    if occurred_at:
+        payload["occurred_at"] = occurred_at
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         f"{base_url.rstrip('/')}/api/learn",
@@ -128,11 +161,16 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="One or more .md files or directories containing .md files.",
     )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="List each document with its occurred_at and size; send nothing.",
+    )
     args = parser.parse_args(argv)
 
     loom_url = os.environ.get("LOOM_URL")
     loom_token = os.environ.get("LOOM_TOKEN")
-    if not loom_url or not loom_token:
+    if not args.dry_run and (not loom_url or not loom_token):
         print("error: set LOOM_URL and LOOM_TOKEN in the environment", file=sys.stderr)
         return 2
 
@@ -147,12 +185,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"skip empty {md}", file=sys.stderr)
             continue
         source_event_id = f"seed:{md.resolve()}"
+        occurred_at = frontmatter_date(content, md)
+        if args.dry_run:
+            print(f"would send {md} occurred_at={occurred_at or 'now'} chars={len(content)}")
+            continue
         post_seed(
             base_url=loom_url,
             token=loom_token,
             namespace=args.namespace,
             content=content,
             source_event_id=source_event_id,
+            occurred_at=occurred_at,
         )
 
     return 0
