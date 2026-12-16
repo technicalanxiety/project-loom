@@ -38,7 +38,7 @@ pub struct KnowledgeSummary {
     /// Tier placement: 'hot' or 'warm'.
     pub tier: String,
     /// Salience score for ranking.
-    pub salience_score: f32,
+    pub salience_score: f64,
     /// When this summary was created.
     pub created_at: DateTime<Utc>,
     /// When this summary was last re-synthesized.
