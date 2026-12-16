@@ -70,12 +70,10 @@ pub struct FactState {
     pub updated_at: Option<DateTime<Utc>>,
 }
 
+// Raw extraction output that feeds predicate matching and fact storage.
+// The `JsonSchema` derive is the grammar Ollama constrains generation with
+// (ADR-011); doc comments here become schema descriptions the model reads.
 /// A fact extracted from an LLM response before predicate resolution.
-///
-/// This is the raw extraction output that feeds into predicate matching
-/// and fact storage. The `JsonSchema` derive emits the schema that
-/// Ollama's `response_format: json_schema` uses to constrain qwen2.5:14b
-/// output (see ADR-011).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ExtractedFact {
     /// Subject entity name as extracted.

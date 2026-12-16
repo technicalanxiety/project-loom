@@ -31,14 +31,14 @@ pub struct KnowledgeSummary {
     pub evidence_status: String,
     /// Whether any source fact has evidence_status='sole_source_flagged'.
     pub contains_sole_source: bool,
-    /// Model used to synthesize this summary (e.g., 'qwen2.5:32b').
+    /// Model used to synthesize this summary (the configured extraction model).
     pub synthesis_model: String,
     /// Version of the consolidation prompt (e.g., 'consolidation_v1').
     pub synthesis_prompt_ver: String,
     /// Tier placement: 'hot' or 'warm'.
     pub tier: String,
     /// Salience score for ranking.
-    pub salience_score: f32,
+    pub salience_score: f64,
     /// When this summary was created.
     pub created_at: DateTime<Utc>,
     /// When this summary was last re-synthesized.

@@ -123,9 +123,11 @@ The fix adds no state and no shortcut around backoff:
 
 - **Claim deadline.** The worker wraps each claimed pipeline run in a
   45-minute wall-clock limit (`CLAIM_DEADLINE` in
-  `worker/processor.rs`). One LLM call can take up to 15 minutes in the
-  worst case (300 s `REQUEST_TIMEOUT` × 3 retries), so this allows three
-  of those. A run that hits the limit is cancelled and recorded through
+  `worker/processor.rs`). When this was written one LLM call could take
+  up to 15 minutes (300 s `REQUEST_TIMEOUT` × 3 retries), so this allowed
+  three of those. Since 2026-12 timeouts are not retried in-client
+  (ADR-011 amendment), so one call is bounded at 300 s and the deadline
+  has more headroom. A run that hits the limit is cancelled and recorded through
   `record_processing_failure` like any other failure. Cancelling
   mid-pipeline is the same as a crash, which the idempotency amendment
   above already makes safe. The deadline is what turns "a live claim is

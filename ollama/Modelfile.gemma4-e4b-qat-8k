@@ -1,0 +1,12 @@
+# Classification model: gemma4:e4b (QAT, llama.cpp build) with an 8K context.
+#
+# The bare `gemma4:e4b` tag resolves to the 9.5 GB MLX nvfp4 build on Apple
+# Silicon, which with gemma4:26b did not fit the Metal budget, so the two
+# evicted each other. The quantization-aware-trained build is the same E4B
+# model at 6.1 GB. Classification prompts are under 1K tokens; the
+# benchmark's answer step also runs here with a context package of up to
+# ~3.5K tokens, so 8K covers both.
+#
+#   ollama create gemma4-e4b-qat-8k -f ollama/Modelfile.gemma4-e4b-qat-8k
+FROM gemma4:e4b-it-qat
+PARAMETER num_ctx 8192

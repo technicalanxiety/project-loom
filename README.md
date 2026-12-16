@@ -42,7 +42,7 @@ The `llm_reconstruction` mode does not exist. LLM summaries of past conversation
 
 ## Architecture
 
-Loom runs as five Docker containers orchestrated via Docker Compose:
+Loom runs as four Docker containers orchestrated via Docker Compose, plus Ollama running natively on the host (a fifth, Dockered Ollama is opt-in for Linux/CUDA):
 
 ```mermaid
 graph TB
@@ -73,7 +73,7 @@ graph TB
         end
 
         subgraph "Online Pipeline — Query Serving"
-            Classify[Intent Classifier<br/>gemma4:e4b]
+            Classify[Intent Classifier<br/>gemma4:e4b-it-qat]
             Profiles[Retrieval Profiles<br/>tokio::join! parallel]
             Ranker[4-Dimension Ranker]
             Compiler[Context Compiler<br/>XML + JSON output]
@@ -81,7 +81,7 @@ graph TB
 
         subgraph "Offline Pipeline — tokio Spawned Tasks"
             Embed[Episode Embedder<br/>nomic-embed-text 768d]
-            Extract[Entity + Fact Extractor<br/>qwen2.5:14b · gemma4:26b · gemma4:e4b<br/>schema-constrained output]
+            Extract[Entity + Fact Extractor<br/>gemma4:26b · thinking off<br/>schema-constrained output]
             Resolve[3-Pass Entity Resolver]
             Supersede[Supersession Resolver]
             Consolidate[Consolidation Worker<br/>Fact clustering · LLM synthesis<br/>Stale-artifact pruning]
@@ -97,7 +97,7 @@ graph TB
     end
 
     subgraph "Ollama (native by default, docker opt-in)"
-        Models[Extraction tier per ADR-009:<br/>qwen2.5:14b iGPU/APU · gemma4:26b dGPU<br/>gemma4:e4b classifier · nomic-embed-text]
+        Models[Co-resident per ADR-009:<br/>gemma4:26b extraction + synthesis<br/>gemma4:e4b-it-qat classifier · nomic-embed-text]
     end
 
     subgraph "PostgreSQL 17"
@@ -197,7 +197,7 @@ guide index and the checklist for wiring a new client.
 |-------|-----------|---------|
 | **Engine** | Rust (tokio + axum 0.8 + sqlx 0.8) | Single binary serving all APIs. `ring` is the rustls crypto provider (keeps `aws-lc-sys` out of the build). |
 | **Database** | PostgreSQL 17 + pgvector (pgAudit optional) | Single system of record. Vector similarity, graph traversal, application-level audit logging via `loom_audit_log`. |
-| **LLM Inference** | Ollama (native by default) | Hardware-tier extraction model — `qwen2.5:14b` for iGPU/APU, `gemma4:26b` for discrete GPU, `gemma4:e4b` for tight memory (see [ADR-009](docs/adr/009-extraction-model-for-igpu.md)). `gemma4:e4b` for classification, `nomic-embed-text` for embeddings (768d). Extraction calls use `response_format: json_schema` for guaranteed-parseable output ([ADR-011](docs/adr/011-bounded-inputs-constrained-outputs.md)). |
+| **LLM Inference** | Ollama (native by default) | Models chosen by bake-off ([ADR-009](docs/adr/009-extraction-model-for-igpu.md)): `gemma4:26b` for extraction and consolidation synthesis (thinking off), `gemma4:e4b-it-qat` for classification, `nomic-embed-text` for embeddings (768d), sized to stay loaded together ([ollama/](ollama/README.md)). `qwen2.5:14b` remains the recorded iGPU/APU tier. Extraction calls use `response_format: json_schema` for guaranteed-parseable output ([ADR-011](docs/adr/011-bounded-inputs-constrained-outputs.md)). |
 | **Dashboard** | React 19 + Vite 8 + TypeScript 6 + vitest 4 + biome 2 | 14 pages: Runtime (SSE-driven live status), Pipeline Health, Compilations + detail, Entities + detail, Predicates + Pack detail, Metrics, Benchmarks, Conflicts, Parser Health, Ingestion Distribution, Consolidation health. |
 | **Reverse Proxy** | Caddy | Automatic TLS, static file serving, API routing, bearer-token injection on `/dashboard/api/*`. |
 | **Auth** | Bearer token (tower middleware) | Constant-time comparison, applied at router level. External clients (MCP / REST) carry their own token; Caddy injects on behalf of the in-browser SPA. |
@@ -222,10 +222,11 @@ guide index and the checklist for wiring a new client.
 ## Prerequisites
 
 - [Docker](https://docs.docker.com/get-docker/) and [Docker Compose](https://docs.docker.com/compose/install/) v2+
-- 16 GB+ RAM. Extraction-model choice follows hardware tier per [ADR-009](docs/adr/009-extraction-model-for-igpu.md):
-  - **Discrete GPU (≥16 GB VRAM)**: `gemma4:26b` — full MoE extractor.
-  - **iGPU / APU / CPU-only with ≥16 GB system RAM**: `qwen2.5:14b` — best quality/speed for shared-memory hosts (~30–60 s per episode on a Beelink SER5-class Ryzen).
-  - **Very tight memory (≤16 GB total, no discrete GPU)**: `gemma4:e4b` accepting lower extraction quality, or run extraction off-host via Azure OpenAI fallback.
+- [Ollama](https://ollama.com) installed natively on the host.
+- 16 GB+ RAM. Extraction-model choice follows hardware tier per [ADR-009](docs/adr/009-extraction-model-for-igpu.md), whose 2026-12 amendment has the bake-off behind it:
+  - **Apple Silicon with ≥32 GB, or a discrete GPU with ≥16 GB VRAM**: `gemma4:26b` (MoE, 4B active). On a 32 GB Mac mini (M6) it passed 8 of 8 real episodes at ~8 s per extraction stage; `qwen2.5:14b` passed 3 of 8. On Apple Silicon, run it at a 24K context so the classifier and embedder stay loaded beside it — see [ollama/README.md](ollama/README.md).
+  - **iGPU / APU / CPU-only with ≥16 GB system RAM**: `qwen2.5:14b` is the recorded recommendation (~30–60 s per episode on a Beelink SER5-class Ryzen). That measurement predates the schema fixes, so re-measure with `cli/extraction-bakeoff.py` before relying on it.
+  - **Very tight memory (≤16 GB total, no discrete GPU)**: `gemma4:e4b-it-qat` for both roles, accepting lower extraction quality, or run extraction off-host via Azure OpenAI fallback.
 
 ## Quick Start
 
@@ -251,7 +252,7 @@ echo "LOOM_BEARER_TOKEN=$LOOM_BEARER_TOKEN" >> .env
 docker compose up -d
 ```
 
-This starts all five containers. PostgreSQL migrations run automatically on first boot.
+This starts the four containers (engine, dashboard, PostgreSQL, Caddy). PostgreSQL migrations run automatically on first boot.
 
 ### 3. Pull Ollama models (first run only)
 
@@ -262,12 +263,18 @@ app), then:
 
 ```bash
 ollama pull nomic-embed-text
-ollama pull gemma4:e4b        # always — used for classification on every host
+ollama pull gemma4:e4b-it-qat   # classifier; the -it-qat build, not bare gemma4:e4b
+ollama pull gemma4:26b          # extractor (see Prerequisites for other tiers)
+```
 
-# Pick ONE extraction-tier model per ADR-009:
-ollama pull qwen2.5:14b       # iGPU / APU / CPU-only with ≥16 GB system RAM
-# ollama pull gemma4:26b      # discrete GPU with ≥16 GB VRAM
-# (very tight memory) reuse gemma4:e4b — set EXTRACTION_MODEL=gemma4:e4b
+On a 32 GB Apple Silicon host, build the context-sized variants so all
+three models stay loaded together, set `OLLAMA_KEEP_ALIVE=-1`, and point
+`.env` at the variants. [ollama/README.md](ollama/README.md) has the
+steps and how to verify with `ollama ps`:
+
+```bash
+ollama create gemma4-26b-24k -f ollama/Modelfile.gemma4-26b-24k
+ollama create gemma4-e4b-qat-8k -f ollama/Modelfile.gemma4-e4b-qat-8k
 ```
 
 If you are on Linux with CUDA and prefer to run Ollama in a container,
@@ -275,7 +282,7 @@ enable the `with-docker-ollama` Compose profile instead — see the
 comment in `docker-compose.yml` and set
 `OLLAMA_URL=http://ollama:11434` in `.env`.
 
-> Pull `nomic-embed-text` first — it's small and needed for basic operation. The larger Gemma models can download in the background.
+> Pull `nomic-embed-text` first — it's small and needed for basic operation. `gemma4:26b` (~17 GB) can download in the background.
 
 ### 4. Verify health
 
@@ -380,10 +387,11 @@ All configuration is via environment variables. Copy `.env.example` to `.env` an
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `OLLAMA_URL` | Ollama API base URL | `http://host.docker.internal:11434` (native Ollama on the Docker host — see [ADR-002](docs/adr/002-local-llm-inference.md) amendment) |
-| `EXTRACTION_MODEL` | Model for entity/fact extraction. Tier guidance per [ADR-009](docs/adr/009-extraction-model-for-igpu.md) — `gemma4:26b` (discrete GPU), `qwen2.5:14b` (iGPU/APU/CPU), or `gemma4:e4b` (very tight memory, lower quality). | `gemma4:e4b` |
-| `CLASSIFICATION_MODEL` | Model for intent classification | `gemma4:e4b` |
-| `EMBEDDING_MODEL` | Model for embeddings (768d) | `nomic-embed-text` |
-| `WORKER_CONCURRENCY` | Parallel offline-extraction workers. Set to `1` on iGPU/APU hosts to serialize inference — parallel runs thrash shared memory bandwidth and end up *slower*. Discrete-GPU hosts can leave the default. | `4` |
+| `EXTRACTION_MODEL` | Model for entity/fact extraction and consolidation synthesis. Tier guidance per [ADR-009](docs/adr/009-extraction-model-for-igpu.md) — `gemma4-26b-24k` (Apple Silicon ≥32 GB, built from [ollama/](ollama/README.md)), `gemma4:26b` (discrete GPU), `qwen2.5:14b` (iGPU/APU/CPU), or `gemma4:e4b-it-qat` (very tight memory, lower quality). Required. | `gemma4-26b-24k` |
+| `CLASSIFICATION_MODEL` | Model for intent classification. Use the QAT build: on Apple Silicon bare `gemma4:e4b` is a 9.5 GB MLX build that won't fit beside the extractor. Required. | `gemma4-e4b-qat-8k` |
+| `EMBEDDING_MODEL` | Model for embeddings (768d). Required. | `nomic-embed-text` |
+| `WORKER_CONCURRENCY` | Parallel offline-extraction workers. Set to `1` on iGPU/APU and Apple Silicon hosts to serialize inference — parallel runs thrash shared memory bandwidth and end up *slower*. Discrete-GPU hosts can leave the default. | `4` |
+| `TZ` | Timezone for the daily and weekly scheduled jobs (IANA name, e.g. `America/Chicago`). | `UTC` |
 
 ### Azure OpenAI (Fallback)
 
@@ -927,7 +935,7 @@ project-loom/
 ├── SECURITY.md                         # Security policy
 ├── CHANGELOG.md                        # Release history
 ├── .env.example                        # Environment variable template
-├── docker-compose.yml                  # Production deployment (5 containers)
+├── docker-compose.yml                  # Production deployment (4 containers + opt-in Ollama)
 ├── docker-compose.test.yml             # Test database
 ├── Caddyfile                           # Reverse proxy configuration
 │
@@ -1026,7 +1034,7 @@ project-loom/
 │   │   ├── 006-dashboard-auth-injection.md
 │   │   ├── 007-episode-processing-retry-backoff.md   # poison-pill bounded retries
 │   │   ├── 008-mcp-wire-protocol.md                  # JSON-RPC 2.0 dispatcher at POST /mcp
-│   │   ├── 009-extraction-model-for-igpu.md          # qwen2.5:14b for shared-memory hosts
+│   │   ├── 009-extraction-model-for-igpu.md          # model tiers + 2026-12 bake-off
 │   │   ├── 010-streaming-telemetry.md                # SSE Runtime page
 │   │   ├── 011-bounded-inputs-constrained-outputs.md # 8K embed cap + json_schema extraction
 │   │   ├── 012-consolidation-and-active-forgetting.md # Nightly consolidation + pruning pipeline
@@ -1061,8 +1069,11 @@ project-loom/
 │   ├── m365_copilot_agent_manifest.example.json
 │   └── m365_copilot_instructions.md
 │
-└── cli/
-    └── loom-seed.py                    # Mode 1 user_authored_seed ingestion
+├── cli/
+│   ├── loom-seed.py                    # Mode 1 user_authored_seed ingestion
+│   └── extraction-bakeoff.py           # Compare extraction models on real episodes
+│
+└── ollama/                             # Context-sized Modelfiles + setup (README.md)
 ```
 
 ## Forking

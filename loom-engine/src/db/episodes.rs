@@ -63,6 +63,10 @@ pub struct NewEpisode {
 ///
 /// If an episode with the same `(namespace, source, source_event_id)` already
 /// exists the existing row is returned instead of inserting a duplicate.
+///
+/// The first episode in a namespace also creates its `loom_namespace_config`
+/// row (all defaults), in the same statement: the scheduled jobs and the
+/// dashboard enumerate namespaces from that table.
 pub async fn insert_episode(pool: &PgPool, ep: &NewEpisode) -> Result<Episode, EpisodeError> {
     // Check for existing episode by (namespace, source, source_event_id) when
     // an event id is present.
@@ -89,6 +93,11 @@ pub async fn insert_episode(pool: &PgPool, ep: &NewEpisode) -> Result<Episode, E
 
     let row = sqlx::query_as::<_, Episode>(
         r#"
+        WITH ensure_namespace AS (
+            INSERT INTO loom_namespace_config (namespace)
+            VALUES ($7)
+            ON CONFLICT (namespace) DO NOTHING
+        )
         INSERT INTO loom_episodes (
             source, source_id, source_event_id, content, content_hash,
             occurred_at, namespace, metadata, participants,

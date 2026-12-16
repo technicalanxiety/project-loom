@@ -122,15 +122,10 @@ pub struct EntityState {
     pub updated_at: Option<DateTime<Utc>>,
 }
 
+// Raw extraction output that feeds the 3-pass resolution algorithm. The
+// `JsonSchema` derive is the grammar Ollama constrains generation with
+// (ADR-011); doc comments here become schema descriptions the model reads.
 /// An entity extracted from an LLM response before resolution.
-///
-/// This is the raw extraction output that feeds into the 3-pass
-/// resolution algorithm. The `JsonSchema` derive emits the schema that
-/// Ollama's `response_format: json_schema` uses to constrain qwen2.5:14b
-/// output (see ADR-011). The `properties` field is skipped from the
-/// schema because `serde_json::Value` produces an untyped fragment that
-/// Ollama's GBNF backend rejects; serde's `default` populates it as
-/// `null` if the LLM doesn't emit it, which is the common case.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ExtractedEntity {
     /// Entity name as extracted by the LLM.
@@ -140,12 +135,25 @@ pub struct ExtractedEntity {
     /// Alias names found in the episode.
     #[serde(default)]
     pub aliases: Vec<String>,
-    /// Additional properties extracted by the LLM. Hidden from the JSON
-    /// Schema so Ollama's structured-output validator accepts the
-    /// schema; deserializes via `#[serde(default)]` when present.
+    /// Additional properties extracted by the LLM.
+    // Must stay in the schema: the prompt's example output includes
+    // `"properties": {}`, and when the grammar forbade that key the model
+    // stayed inside `aliases` and repeated strings until the request timed
+    // out. (A `//` comment, not `///`: doc text becomes the schema's
+    // description and is sent to the model.)
     #[serde(default)]
-    #[schemars(skip)]
+    #[schemars(schema_with = "open_object_schema")]
     pub properties: serde_json::Value,
+}
+
+/// Schema for a free-form JSON object. `serde_json::Value`'s own schema is
+/// an untyped fragment that Ollama's structured-output validator rejects.
+fn open_object_schema(_: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+    schemars::schema::SchemaObject {
+        instance_type: Some(schemars::schema::InstanceType::Object.into()),
+        ..Default::default()
+    }
+    .into()
 }
 
 /// Result of the 3-pass entity resolution algorithm.

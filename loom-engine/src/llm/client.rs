@@ -4,8 +4,9 @@
 //! API (`/v1/chat/completions`, `/v1/embeddings`) and falls back to Azure
 //! OpenAI when Ollama is unreachable (connection error or timeout).
 //!
-//! All calls include exponential-backoff retry (3 attempts) and structured
-//! logging via [`tracing`].
+//! Calls retry transient failures (5xx, 429, connection errors) with
+//! exponential backoff; a request that hits [`REQUEST_TIMEOUT`] is not
+//! retried. Structured logging via [`tracing`].
 
 use std::time::Duration;
 
@@ -22,8 +23,10 @@ use crate::config::LlmConfig;
 /// Errors produced by the LLM client layer.
 #[derive(Debug, Error)]
 pub enum LlmError {
-    /// An HTTP-level error from reqwest (connection refused, DNS, TLS, etc.).
-    #[error("HTTP request failed: {0}")]
+    /// An HTTP-level error from reqwest (connection refused, DNS, TLS,
+    /// timeout). The message includes the source chain because reqwest's own
+    /// Display stops at "error sending request" and hides the cause.
+    #[error("HTTP request failed: {}", error_chain(.0))]
     Http(#[from] reqwest::Error),
 
     /// The upstream API returned a non-2xx status code.
@@ -38,6 +41,12 @@ pub enum LlmError {
     /// Failed to parse the upstream JSON response.
     #[error("failed to parse response JSON: {0}")]
     Parse(String),
+
+    /// Generation stopped at [`MAX_OUTPUT_TOKENS`] (`finish_reason: length`).
+    /// The JSON is cut off, and no extraction legitimately needs this much
+    /// output, so the model was almost certainly looping.
+    #[error("output hit the {MAX_OUTPUT_TOKENS}-token cap — likely a generation loop")]
+    OutputTruncated,
 
     /// All retry attempts (including fallback) were exhausted.
     #[error("all retries exhausted: {0}")]
@@ -55,11 +64,22 @@ const MAX_RETRIES: u32 = 3;
 /// Uses escalating backoff: 1s, 2s, 4s, 8s, 16s.
 const AZURE_RATE_LIMIT_MAX_RETRIES: u32 = 5;
 
-/// Per-request timeout. 300s accommodates large-model inference (e.g.
-/// gemma4:26b) on iGPU hardware where a complex extraction prompt can
-/// take several minutes. Embeddings always return in under a second so
-/// the long timeout has no practical cost on that path.
+/// Per-request timeout. 300s accommodates large-model inference on slow
+/// shared-memory hardware, where a complex extraction prompt can take
+/// minutes (on Apple Silicon gemma4:26b takes ~10s). Embeddings always
+/// return in under a second, so the long timeout costs nothing there.
+///
+/// A timeout is not retried in-client: the same prompt on the same model
+/// will time out again, and retrying tripled the time each poison episode
+/// held the worker (3 × 300s per attempt). The episode worker's backoff
+/// (ADR-007) owns retrying it.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Upper bound on generated tokens per chat call. At ~15 tok/s on Apple
+/// Silicon this ends a runaway generation in about 4.5 minutes, inside
+/// [`REQUEST_TIMEOUT`], and with a named error rather than a timeout.
+/// Real extraction output is a few hundred to ~2K tokens.
+const MAX_OUTPUT_TOKENS: u32 = 4096;
 
 /// Base delay for exponential backoff (doubles each retry).
 const BACKOFF_BASE: Duration = Duration::from_millis(500);
@@ -89,8 +109,15 @@ struct AzureFallback {
 impl LlmClient {
     /// Create a new [`LlmClient`] from the application's [`LlmConfig`].
     ///
-    /// The underlying reqwest client is configured with a 30-second timeout.
+    /// The underlying reqwest client is configured with [`REQUEST_TIMEOUT`].
     pub fn new(config: &LlmConfig) -> Result<Self, LlmError> {
+        Self::with_timeout(config, REQUEST_TIMEOUT)
+    }
+
+    /// Construct with an explicit request timeout. Private so the timeout
+    /// stays fixed in production; tests use it to exercise the timeout path
+    /// without waiting 300s.
+    fn with_timeout(config: &LlmConfig, timeout: Duration) -> Result<Self, LlmError> {
         // Ensure the rustls crypto provider is installed before reqwest
         // attempts any TLS handshake. reqwest is compiled with
         // `rustls-no-provider` so that aws-lc-sys is not pulled in; callers
@@ -101,9 +128,7 @@ impl LlmClient {
         // declare `mod crypto`).
         crate::crypto::ensure_crypto_provider();
 
-        let http = reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .build()?;
+        let http = reqwest::Client::builder().timeout(timeout).build()?;
 
         let azure = match (&config.azure_openai_url, &config.azure_openai_key) {
             (Some(url), Some(key)) => Some(AzureFallback {
@@ -151,8 +176,8 @@ impl LlmClient {
     /// On Ollama ≥ 0.5 and Azure OpenAI this forces the model to emit
     /// output conforming to `schema` via constrained generation
     /// (llama.cpp GBNF on the Ollama side). Eliminates the parse-failure
-    /// mode that free-form prompting produces on smaller models like
-    /// `qwen2.5:14b`. See ADR-011.
+    /// mode that free-form prompting produces on smaller models. See
+    /// ADR-011.
     ///
     /// Ollama reads only `json_schema.schema`; the `name` and `strict`
     /// fields are passed through for OpenAI/Azure compatibility but are
@@ -185,7 +210,7 @@ impl LlmClient {
         user_prompt: &str,
         schema: Option<(&str, &serde_json::Value)>,
     ) -> Result<serde_json::Value, LlmError> {
-        let body = build_chat_body(model, system_prompt, user_prompt, schema);
+        let body = build_ollama_chat_body(model, system_prompt, user_prompt, schema);
 
         let ollama_endpoint = format!("{}/v1/chat/completions", self.ollama_url);
         match self.post_with_retry(&ollama_endpoint, &body, None).await {
@@ -378,8 +403,13 @@ impl LlmClient {
                     });
                 }
                 Err(e) => {
-                    tracing::warn!(url, attempt, error = %e, "HTTP request error");
-                    last_err = Some(LlmError::Http(e));
+                    let err = LlmError::Http(e);
+                    if is_timeout(&err) {
+                        tracing::warn!(url, attempt, error = %err, "LLM request timed out — not retrying");
+                        return Err(err);
+                    }
+                    tracing::warn!(url, attempt, error = %err, "HTTP request error");
+                    last_err = Some(err);
                 }
             }
         }
@@ -459,8 +489,13 @@ impl LlmClient {
                     });
                 }
                 Err(e) => {
-                    tracing::warn!(url, attempt, error = %e, "Azure OpenAI HTTP request error");
-                    last_err = Some(LlmError::Http(e));
+                    let err = LlmError::Http(e);
+                    if is_timeout(&err) {
+                        tracing::warn!(url, attempt, error = %err, "Azure OpenAI request timed out — not retrying");
+                        return Err(err);
+                    }
+                    tracing::warn!(url, attempt, error = %err, "Azure OpenAI HTTP request error");
+                    last_err = Some(err);
                 }
             }
         }
@@ -494,6 +529,7 @@ fn build_chat_body(
             { "role": "user",   "content": user_prompt },
         ],
         "temperature": 0.1,
+        "max_tokens": MAX_OUTPUT_TOKENS,
     });
 
     if let Some((name, schema)) = schema {
@@ -510,6 +546,23 @@ fn build_chat_body(
     body
 }
 
+/// Ollama chat body: [`build_chat_body`] with model thinking disabled.
+///
+/// Thinking models (gemma4, Qwen3.x) otherwise spend the whole
+/// [`MAX_OUTPUT_TOKENS`] budget on reasoning and emit no JSON; models that
+/// don't think ignore the field. Azure gets the plain body because
+/// gpt-4.1-mini rejects `reasoning_effort`.
+fn build_ollama_chat_body(
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    schema: Option<(&str, &serde_json::Value)>,
+) -> serde_json::Value {
+    let mut body = build_chat_body(model, system_prompt, user_prompt, schema);
+    body["reasoning_effort"] = json!("none");
+    body
+}
+
 // ---------------------------------------------------------------------------
 // Response parsers
 // ---------------------------------------------------------------------------
@@ -523,6 +576,14 @@ fn build_chat_body(
 /// If the content is not valid JSON it is returned as a
 /// [`serde_json::Value::String`].
 fn parse_chat_response(resp: &serde_json::Value) -> Result<serde_json::Value, LlmError> {
+    if resp
+        .pointer("/choices/0/finish_reason")
+        .and_then(|r| r.as_str())
+        == Some("length")
+    {
+        return Err(LlmError::OutputTruncated);
+    }
+
     let content = resp
         .get("choices")
         .and_then(|c| c.get(0))
@@ -608,6 +669,27 @@ fn is_reqwest_connection_error(e: &reqwest::Error) -> bool {
         || msg.contains("error sending request")
 }
 
+/// Return `true` if `err` is a request that hit [`REQUEST_TIMEOUT`].
+fn is_timeout(err: &LlmError) -> bool {
+    matches!(err, LlmError::Http(e) if e.is_timeout())
+}
+
+/// Render an error and every `source()` beneath it, joined with ": ".
+fn error_chain(err: &dyn std::error::Error) -> String {
+    let mut msg = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        // hyper and reqwest sometimes repeat the inner message in the outer one.
+        if !msg.contains(&text) {
+            msg.push_str(": ");
+            msg.push_str(&text);
+        }
+        source = cause.source();
+    }
+    msg
+}
+
 /// Return `true` if `err` is a 400 indicating the input exceeded the model's
 /// context window. Used by [`LlmClient::call_embeddings`] to decide whether
 /// to retry with a shorter input.
@@ -661,6 +743,34 @@ mod tests {
 
         let result = parse_chat_response(&resp).expect("should parse");
         assert_eq!(result, serde_json::Value::String("Hello, world!".into()));
+    }
+
+    #[test]
+    fn parse_chat_response_rejects_length_cutoff() {
+        let resp = json!({
+            "choices": [{
+                "finish_reason": "length",
+                "message": { "content": "{\"entities\": [{\"name\": \"Jarvis\", \"aliases\": [\"a\", \"a\"," }
+            }]
+        });
+        let err = parse_chat_response(&resp).unwrap_err();
+        assert!(matches!(err, LlmError::OutputTruncated));
+    }
+
+    #[test]
+    fn chat_body_caps_output_tokens() {
+        let body = build_chat_body("m", "s", "u", None);
+        assert_eq!(body["max_tokens"], MAX_OUTPUT_TOKENS);
+    }
+
+    #[test]
+    fn only_ollama_body_disables_thinking() {
+        let ollama = build_ollama_chat_body("m", "s", "u", None);
+        assert_eq!(ollama["reasoning_effort"], "none");
+        assert_eq!(ollama["max_tokens"], MAX_OUTPUT_TOKENS);
+
+        let azure = build_chat_body("gpt-4.1-mini", "s", "u", None);
+        assert!(azure.get("reasoning_effort").is_none());
     }
 
     #[test]
@@ -1112,6 +1222,49 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(err, LlmError::RetriesExhausted(_)));
+    }
+
+    // -- timeout handling ---------------------------------------------------
+
+    #[tokio::test]
+    async fn timeout_is_not_retried_and_names_cause() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(2))
+                    .set_body_json(json!({ "choices": [{ "message": { "content": "{}" } }] })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let config = LlmConfig {
+            ollama_url: server.uri(),
+            extraction_model: "test".to_string(),
+            classification_model: "test".to_string(),
+            embedding_model: "test".to_string(),
+            azure_openai_url: None,
+            azure_openai_key: None,
+        };
+
+        let client =
+            LlmClient::with_timeout(&config, Duration::from_millis(200)).expect("should build");
+        let err = client
+            .call_llm("test-model", "system", "user")
+            .await
+            .unwrap_err();
+
+        assert!(is_timeout(&err), "expected a timeout, got {err:?}");
+        assert!(
+            err.to_string().contains("timed out"),
+            "cause missing from message: {err}"
+        );
     }
 
     // -- context-length retry for embeddings --------------------------------

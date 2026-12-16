@@ -33,7 +33,7 @@ Use canonical predicates from the registry below when they fit. If no canonical 
 
 Return ONLY valid JSON with no preamble, no markdown fencing, and no explanation. Use exactly this structure:
 
-{"facts": [{"subject": "EntityA", "predicate": "uses", "object": "EntityB", "evidence_strength": "explicit", "custom": false, "temporal_markers": {"valid_from": "2025-01-15T00:00:00Z", "valid_until": null}}]}
+{"facts": [{"subject": "EntityA", "predicate": "uses", "object": "EntityB", "custom": false, "evidence_strength": "explicit", "temporal_markers": {"valid_from": "2025-01-15T00:00:00Z"}}]}
 
 If no facts are found, return: {"facts": []}
 
