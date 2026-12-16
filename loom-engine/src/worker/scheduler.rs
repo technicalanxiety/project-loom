@@ -140,7 +140,8 @@ pub struct DuplicateEntityPair {
 ///
 /// * `pool` — The **offline** database connection pool.
 /// * `llm` — The LLM client for synthesis and embeddings.
-/// * `llm_config` — Model settings for the embedding backfill.
+/// * `llm_config` — Model settings for consolidation synthesis and the
+///   embedding backfill.
 /// * `cancel_token` — Token to signal graceful shutdown of all jobs.
 pub fn start_scheduler(
     pool: PgPool,
@@ -197,6 +198,7 @@ pub fn start_scheduler(
 
     let consolidation_pool = pool.clone();
     let consolidation_llm = llm.clone();
+    let consolidation_model = llm_config.extraction_model.clone();
     let consolidation_token = cancel_token.clone();
     let consolidation_handle = tokio::spawn(async move {
         run_periodic(
@@ -206,7 +208,8 @@ pub fn start_scheduler(
             move || {
                 let p = consolidation_pool.clone();
                 let l = consolidation_llm.clone();
-                async move { run_consolidation_cycle(&p, &l).await }
+                let m = consolidation_model.clone();
+                async move { run_consolidation_cycle(&p, &l, &m).await }
             },
         )
         .await;
@@ -856,7 +859,11 @@ async fn query_duplicate_entity_pairs(
 /// Checks each namespace's configuration to see if consolidation is due
 /// (per the configured schedule), then runs both consolidation and pruning
 /// phases sequentially. Results are logged.
-async fn run_consolidation_cycle(pool: &PgPool, llm: &LlmClient) -> Result<(), SchedulerError> {
+async fn run_consolidation_cycle(
+    pool: &PgPool,
+    llm: &LlmClient,
+    synthesis_model: &str,
+) -> Result<(), SchedulerError> {
     // Query all active namespaces
     let namespaces: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT namespace FROM loom_namespace_config ORDER BY namespace",
@@ -887,7 +894,15 @@ async fn run_consolidation_cycle(pool: &PgPool, llm: &LlmClient) -> Result<(), S
         let conflict_ttl = conflict_ttl_opt.unwrap_or(60);
 
         // Run consolidation phase
-        match consolidator::run_consolidation_phase(pool, llm, &namespace, min_cluster).await {
+        match consolidator::run_consolidation_phase(
+            pool,
+            llm,
+            &namespace,
+            min_cluster,
+            synthesis_model,
+        )
+        .await
+        {
             Ok(log) => {
                 if let Err(e) = crate::db::consolidation::insert_consolidation_log(pool, &log).await
                 {

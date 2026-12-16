@@ -63,18 +63,16 @@ struct FactWithText {
 ///
 /// Called at the start of a consolidation cycle. Identifies entities with
 /// 5+ stable facts, synthesizes summaries via LLM, and stores results.
+/// `synthesis_model` is the configured extraction model: one model, one set
+/// of prompts to tune, and it is the one validated on this host.
 pub async fn run_consolidation_phase(
     pool: &PgPool,
     llm: &LlmClient,
     namespace: &str,
     min_cluster_size: i32,
+    synthesis_model: &str,
 ) -> Result<consolidation::NewConsolidationLog, ConsolidationError> {
     let start = Instant::now();
-
-    // Get namespace configuration
-    let config = get_namespace_config(pool, namespace)
-        .await
-        .map_err(|e| ConsolidationError::Database(e.to_string()))?;
 
     // Identify fact clusters
     let clusters = identify_clusters(pool, namespace, min_cluster_size as usize)
@@ -87,7 +85,7 @@ pub async fn run_consolidation_phase(
 
     // Synthesize summaries for each cluster
     for cluster in clusters {
-        match synthesize_cluster(pool, llm, &cluster, &config.synthesis_model).await {
+        match synthesize_cluster(pool, llm, &cluster, synthesis_model).await {
             Ok(ConsolidationResult::Created(_)) => {
                 summaries_created += 1;
             }
@@ -401,37 +399,6 @@ async fn delete_long_invalidated_summaries(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-/// Configuration for a namespace's consolidation behavior.
-struct NamespaceConsolidationConfig {
-    synthesis_model: String,
-}
-
-/// Get consolidation configuration for a namespace.
-///
-/// `min_cluster_size` is not read here — callers (e.g.
-/// `scheduler::run_consolidation_cycle`) already fetch the per-namespace
-/// `consolidation_min_cluster` value and pass it directly into
-/// [`run_consolidation_phase`].
-async fn get_namespace_config(
-    pool: &PgPool,
-    namespace: &str,
-) -> Result<NamespaceConsolidationConfig, sqlx::Error> {
-    let (hot_budget,): (Option<i32>,) =
-        sqlx::query_as("SELECT hot_tier_budget FROM loom_namespace_config WHERE namespace = $1")
-            .bind(namespace)
-            .fetch_one(pool)
-            .await?;
-
-    // Determine synthesis model based on tier budget (simple heuristic)
-    let synthesis_model = if hot_budget.unwrap_or(0) > 1000 {
-        "qwen2.5:32b".to_string()
-    } else {
-        "qwen2.5:14b".to_string()
-    };
-
-    Ok(NamespaceConsolidationConfig { synthesis_model })
-}
 
 /// Format the consolidation prompt with cluster details.
 fn format_consolidation_prompt(

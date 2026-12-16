@@ -31,7 +31,7 @@ pub struct KnowledgeSummary {
     pub evidence_status: String,
     /// Whether any source fact has evidence_status='sole_source_flagged'.
     pub contains_sole_source: bool,
-    /// Model used to synthesize this summary (e.g., 'qwen2.5:32b').
+    /// Model used to synthesize this summary (the configured extraction model).
     pub synthesis_model: String,
     /// Version of the consolidation prompt (e.g., 'consolidation_v1').
     pub synthesis_prompt_ver: String,
