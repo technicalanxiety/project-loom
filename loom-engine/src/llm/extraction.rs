@@ -427,7 +427,8 @@ mod tests {
         // or generation degrades (dropped entities, mangled names).
         let schema = serde_json::to_value(schema_for!(ExtractedEntity)).unwrap();
         let keys: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
-        assert_eq!(keys, ["name", "entity_type", "aliases"]);
+        assert_eq!(keys, ["name", "entity_type", "aliases", "properties"]);
+        assert_eq!(schema["properties"]["properties"]["type"], "object");
     }
 
     #[test]
