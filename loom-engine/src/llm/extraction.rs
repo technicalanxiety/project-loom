@@ -1,6 +1,6 @@
 //! Entity and fact extraction prompt execution via the configured extraction
-//! model (see ADR-009 for tier guidance — `qwen2.5:14b` on iGPU/APU hosts,
-//! `gemma4:26b` on discrete-GPU hosts, `gemma4:e4b` as a last resort).
+//! model (ADR-009 and its 2026-12 amendment: `gemma4:26b` at a 24K context
+//! on Apple Silicon and discrete GPUs, chosen by `cli/extraction-bakeoff.py`).
 //!
 //! Provides [`extract_entities`] and [`extract_facts`] functions that call
 //! the LLM via [`LlmClient::call_llm_with_schema`], passing JSON Schemas
@@ -412,6 +412,20 @@ fn strip_code_fences(s: &str) -> &str {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Writes the sanitized entity/fact schemas the engine sends to
+    /// `$LOOM_SCHEMA_DUMP`, the input `cli/extraction-bakeoff.py` takes.
+    #[test]
+    #[ignore = "writes a file; run on demand for the bake-off"]
+    fn dump_extraction_schemas() {
+        let path = std::env::var("LOOM_SCHEMA_DUMP").expect("set LOOM_SCHEMA_DUMP");
+        let mut entity = serde_json::to_value(schema_for!(ExtractionResponse)).unwrap();
+        let mut fact = serde_json::to_value(schema_for!(FactExtractionResponse)).unwrap();
+        sanitize_schema_for_ollama(&mut entity);
+        sanitize_schema_for_ollama(&mut fact);
+        let dump = json!({ "entity": entity, "fact": fact });
+        std::fs::write(&path, serde_json::to_string_pretty(&dump).unwrap()).unwrap();
+    }
 
     #[test]
     fn normalize_entity_name_strips_edge_punctuation_only() {

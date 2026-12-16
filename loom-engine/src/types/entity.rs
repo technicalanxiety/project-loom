@@ -122,12 +122,10 @@ pub struct EntityState {
     pub updated_at: Option<DateTime<Utc>>,
 }
 
+// Raw extraction output that feeds the 3-pass resolution algorithm. The
+// `JsonSchema` derive is the grammar Ollama constrains generation with
+// (ADR-011); doc comments here become schema descriptions the model reads.
 /// An entity extracted from an LLM response before resolution.
-///
-/// This is the raw extraction output that feeds into the 3-pass
-/// resolution algorithm. The `JsonSchema` derive emits the schema that
-/// Ollama's `response_format: json_schema` uses to constrain qwen2.5:14b
-/// output (see ADR-011).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ExtractedEntity {
     /// Entity name as extracted by the LLM.

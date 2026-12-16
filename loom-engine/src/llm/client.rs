@@ -64,10 +64,10 @@ const MAX_RETRIES: u32 = 3;
 /// Uses escalating backoff: 1s, 2s, 4s, 8s, 16s.
 const AZURE_RATE_LIMIT_MAX_RETRIES: u32 = 5;
 
-/// Per-request timeout. 300s accommodates large-model inference (e.g.
-/// gemma4:26b) on iGPU hardware where a complex extraction prompt can
-/// take several minutes. Embeddings always return in under a second so
-/// the long timeout has no practical cost on that path.
+/// Per-request timeout. 300s accommodates large-model inference on slow
+/// shared-memory hardware, where a complex extraction prompt can take
+/// minutes (on Apple Silicon gemma4:26b takes ~10s). Embeddings always
+/// return in under a second, so the long timeout costs nothing there.
 ///
 /// A timeout is not retried in-client: the same prompt on the same model
 /// will time out again, and retrying tripled the time each poison episode
@@ -176,8 +176,8 @@ impl LlmClient {
     /// On Ollama ≥ 0.5 and Azure OpenAI this forces the model to emit
     /// output conforming to `schema` via constrained generation
     /// (llama.cpp GBNF on the Ollama side). Eliminates the parse-failure
-    /// mode that free-form prompting produces on smaller models like
-    /// `qwen2.5:14b`. See ADR-011.
+    /// mode that free-form prompting produces on smaller models. See
+    /// ADR-011.
     ///
     /// Ollama reads only `json_schema.schema`; the `name` and `strict`
     /// fields are passed through for OpenAI/Azure compatibility but are

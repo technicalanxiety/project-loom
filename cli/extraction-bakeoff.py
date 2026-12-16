@@ -17,9 +17,10 @@ Usage:
     cli/extraction-bakeoff.py --schemas schemas.json \\
         --models gemma4:26b gemma4:12b qwen2.5:14b --per-bucket 3
 
-`--schemas` is the sanitized entity/fact schema pair the engine sends
-(dump it from `schema_for!` + `sanitize_schema_for_ollama`); keeping it as
-an input means the bake-off cannot drift from a hand-copied schema.
+`--schemas` is the sanitized entity/fact schema pair the engine sends;
+dump it with the ignored `dump_extraction_schemas` test (see
+ollama/README.md). Keeping it as an input means the bake-off cannot drift
+from a hand-copied schema.
 """
 
 from __future__ import annotations
@@ -206,12 +207,13 @@ def main() -> None:
     ap.add_argument("--schemas", type=Path, required=True)
     ap.add_argument("--namespace", default="weaving-memory-test")
     ap.add_argument("--per-bucket", type=int, default=3)
-    ap.add_argument("--resident", nargs="*", default=["gemma4:e4b", "nomic-embed-text"],
+    ap.add_argument("--resident", nargs="*", default=["gemma4-e4b-qat-8k", "nomic-embed-text"],
                     help="models kept loaded alongside each candidate, as in production")
     ap.add_argument("--ollama", default="http://localhost:11434")
     ap.add_argument("--out", type=Path, default=Path("bakeoff-results.jsonl"))
-    ap.add_argument("--no-think", action="store_true",
-                    help="send reasoning_effort=none to disable model thinking")
+    ap.add_argument("--think", action="store_true",
+                    help="let thinking models reason (the engine always sends "
+                         "reasoning_effort=none, so results then differ from production)")
     args = ap.parse_args()
 
     schemas = json.loads(args.schemas.read_text())
@@ -235,14 +237,14 @@ def main() -> None:
 
             for ep in episodes:
                 ent = chat(args.ollama, model, entity_prompt, ep["content"],
-                           "entity_extraction", schemas["entity"], args.no_think)
+                           "entity_extraction", schemas["entity"], not args.think)
                 ent_names = names(ent.get("parsed"), "entities", "name")
                 fact_prompt = (fact_template
                                .replace("{{PREDICATE_BLOCK}}", preds)
                                .replace("{{ENTITY_NAMES}}",
                                         "\n".join(f"- {n}" for n in sorted(ent_names)) or "(none)"))
                 fact = (chat(args.ollama, model, fact_prompt, ep["content"],
-                             "fact_extraction", schemas["fact"], args.no_think)
+                             "fact_extraction", schemas["fact"], not args.think)
                         if ent.get("ok") else {"ok": False, "error": "skipped"})
                 row = {
                     "model": model, "episode": ep["id"], "chars": len(ep["content"]),
