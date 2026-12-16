@@ -144,6 +144,46 @@ mod episode_idempotency {
             "Different source_event_ids should create separate episodes"
         );
     }
+
+    #[tokio::test]
+    async fn first_episode_creates_namespace_config_with_defaults() {
+        let pool = setup_test_pool().await;
+        let namespace = format!("test-ns-{}", Uuid::new_v4());
+
+        let ep = NewEpisode {
+            source: "test".to_string(),
+            source_id: None,
+            source_event_id: None,
+            content: "First episode in a fresh namespace".to_string(),
+            content_hash: format!("hash_{}", Uuid::new_v4()),
+            occurred_at: Utc::now(),
+            namespace: namespace.clone(),
+            metadata: None,
+            participants: None,
+            ingestion_mode: "live_mcp_capture".to_string(),
+            parser_version: None,
+            parser_source_schema: None,
+        };
+        insert_episode(&pool, &ep).await.expect("first insert");
+        // A second episode must not fail on the existing config row.
+        let ep2 = NewEpisode {
+            content_hash: format!("hash_{}", Uuid::new_v4()),
+            ..ep
+        };
+        insert_episode(&pool, &ep2).await.expect("second insert");
+
+        let (hot, min_cluster): (Option<i32>, Option<i32>) = sqlx::query_as(
+            "SELECT hot_tier_budget, consolidation_min_cluster \
+             FROM loom_namespace_config WHERE namespace = $1",
+        )
+        .bind(&namespace)
+        .fetch_one(&pool)
+        .await
+        .expect("namespace config row should exist");
+
+        assert_eq!(hot, Some(500));
+        assert_eq!(min_cluster, Some(5));
+    }
 }
 
 // ---------------------------------------------------------------------------
