@@ -38,7 +38,7 @@ retrieval (condition C) needs extraction to complete first.
 ## Verbatim content invariant
 
 These files are user-authored prose, not LLM summaries. See
-[ADR-005](../../docs/adr/005-verbatim-content-invariant.md). Edit
+[ADR-005](../../../docs/adr/005-verbatim-content-invariant.md). Edit
 them by hand if you want to add or rebalance ground-truth coverage.
 
 ## Coverage

@@ -161,9 +161,12 @@ Implementation:
   `schemars::schema_for!(ResponseType)` and pass the resulting schema
   to `call_llm_with_schema`. Generation is now schema-constrained at
   the provider boundary.
-- `LlmClient::call_llm` (used by `classification.rs`) is unchanged —
-  classification's fallback-to-Chat behavior on parse failure means
-  schema mode would buy nothing there.
+- Classification ([ADR-014](014-intent-classification-llm-first.md))
+  and consolidation synthesis ([ADR-012](012-consolidation-and-active-forgetting.md))
+  were later moved to `call_llm_with_schema` as well, under the same
+  rules: schema keys match the prompt example in order, and rationale
+  lives in `//` comments. No structured-output call uses plain
+  `call_llm` any more.
 
 The fence-stripping and `Value::String` fallback in
 `deserialize_response` remain. They are no longer the primary defense,

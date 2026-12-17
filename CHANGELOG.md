@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `templates/loom-capture.py` SessionEnd hook replaces the shell hook. It
+  keeps user prompts and Claude's reply text verbatim, drops tool traffic,
+  thinking and compaction summaries (ADR-005), cuts sessions into episodes
+  of at most 7,500 characters, maps working folders to namespaces, and
+  posts only new messages when a resumed session ends again.
+- `cli/loom-seed.py` sends a frontmatter `date:` as `occurred_at` and has a
+  `--dry-run`. `loom_recall` facts carry `subject` and `object` names.
+- `cli/extraction-bakeoff.py` compares extraction models on real episodes;
+  `ollama/` Modelfiles size `gemma4-26b-24k` and `gemma4-e4b-qat-8k` to stay
+  co-resident on a 32 GB Mac (ADR-009 amendment).
+- Consolidation failures are recorded on the run's `loom_consolidation_log`
+  row (`error_detail`, status `failed`) and shown on the Consolidation page.
 - `loom_forget` MCP tool (JSON-RPC + `POST /mcp/loom_forget`) and dashboard
   `DELETE /dashboard/api/episodes/{id}` / `DELETE /dashboard/api/facts/{id}`
   with Forget buttons on Entity Detail. Purges episode content and
@@ -29,6 +41,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Entity identity is the name within a namespace (ADR-015, migration 028).
+  Exact and alias resolution ignore `entity_type`; same-name entities were
+  merged through the new `loom_merge_entities` SQL function, which the
+  conflict Merge now uses too. Soft-deleted entities no longer block
+  re-creating their name.
+- Consolidation synthesis is schema-constrained and cites facts by short
+  labels (`F1`…`Fn`) mapped back to UUIDs (`consolidation_v2`). Selection
+  skips entities a current summary covers and orders by last attempt
+  (migration 027), so failures cannot hold the 20-per-run cap. Re-synthesis
+  invalidates the entity's previous summary. Synthesis uses the configured
+  `EXTRACTION_MODEL`.
+- Scheduled jobs run at clock times in the engine's `TZ` and catch up once
+  after downtime (`loom_scheduler_runs`, migration 026).
+- Ollama requests send `reasoning_effort: "none"` and cap output at 4,096
+  tokens (`LlmError::OutputTruncated`); timeouts are not retried in-client.
 - Intent classification is LLM-first with schema-constrained output;
   keyword matching is only the fallback, audited as `keyword_fallback`
   (ADR-014). Classification can no longer fail a `loom_think` call.
@@ -53,6 +80,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keys, per-parser flags.
 
 ### Fixed
+
+- Summaries were embedded with the synthesis model instead of
+  `nomic-embed-text`; they are now embedded before anything is written.
+- Consolidation never ran: `identify_clusters` joined on a column that does
+  not exist, summaries failed to decode `salience_score`, and namespaces had
+  no `loom_namespace_config` row (now created with the first episode;
+  migration 025 backfills).
+- Episodes claimed when the engine stopped stayed `processing` forever;
+  claims older than `STALE_CLAIM_SECS` are released (ADR-007 amendment).
+- Extraction schemas now match the prompt examples, which stopped
+  generation loops that ran into the 300 s timeout.
+- An unset Azure fallback no longer masks the Ollama error.
+- The test compose stack has its own project name, so
+  `--remove-orphans` from either file cannot remove the other's containers.
 
 #### Benchmark run lifecycle and verification cleanup
 

@@ -173,16 +173,14 @@ queries in `namespace=b`.
 
 ## Known gaps
 
-- Claude Code's per-project namespace is set by your discipline, not
-  derived automatically from the working directory. Set `LOOM_NAMESPACE`
-  per-project in your shell rc or a direnv file.
+- The hook derives the namespace from the session's working folder via
+  the `namespaces` map in `~/.claude/loom-capture.json`; sessions in
+  unmapped folders are not captured. In-session `loom_learn` /
+  `loom_think` calls use whatever namespace the model passes, so that
+  part is still discipline (the `templates/CLAUDE.md` block names it).
 - The hook fires after the session ends — in-session `loom_learn` calls
   during the conversation still need discipline to pass verbatim content.
   See [ADR-005](../adr/005-verbatim-content-invariant.md).
-- The hook posts a whole session as **one** episode, unchunked. Only the
-  first 8K characters are embedded ([ADR-011](../adr/011-bounded-inputs-constrained-outputs.md)),
-  and a multi-megabyte session can overflow the extraction model's
-  context window and end up `failed` after the retry budget
-  ([ADR-007](../adr/007-episode-processing-retry-backoff.md)). The
-  bootstrap parser chunks at 4 KiB for this reason; the hook does not
-  yet.
+- The hook keeps only user prompts and Claude's reply text. Facts that
+  appear only in tool output (a command's result, a file's contents) are
+  not captured unless the conversation states them.

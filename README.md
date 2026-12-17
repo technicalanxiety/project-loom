@@ -161,7 +161,7 @@ The online and offline pipelines share PostgreSQL but use **separate connection 
 
 - **Online pipeline** (loom_think): classify → retrieve → weight → rank → compile. Target < 500ms p95.
 - **Offline pipeline** (loom_learn): embed → extract entities → resolve → extract facts → supersede → tier management. Runs as tokio spawned tasks, returns immediately. Each episode moves through a `pending → processing → completed | failed` state machine with exponential backoff on failure (see [ADR-007](docs/adr/007-episode-processing-retry-backoff.md)); permanently-unprocessable episodes surface on the dashboard for operator triage rather than retrying forever. Database side effects before completion are idempotent, so requeueing after a partial failure does not duplicate facts or inflate provenance. Embedding inputs are bounded at 8K characters and extraction output is constrained to a JSON Schema via Ollama's `response_format` so neither stage produces routine poison pills (see [ADR-011](docs/adr/011-bounded-inputs-constrained-outputs.md)).
-- **Consolidation cycle** (nightly, per namespace): the scheduler's fourth background job synthesizes clusters of ≥5 stable facts into `loom_summaries` via an LLM call with a hallucination guard (every cited fact UUID must exist in the source cluster, and every cluster fact must be cited), then runs a pruning pass that soft-deletes stale procedures (90-day TTL), auto-resolves long-unresolved conflicts (60-day TTL), and cleans up invalidated summaries (30-day TTL). See [ADR-012](docs/adr/012-consolidation-and-active-forgetting.md).
+- **Consolidation cycle** (nightly, per namespace): the scheduler's fourth background job synthesizes clusters of ≥5 stable facts into `loom_summaries` via a schema-constrained LLM call with a hallucination guard (facts are cited by short labels mapped back to UUIDs; every citation must be in the cluster, and every cluster fact must be cited). Up to 20 entities per run: entities already covered by a current summary are skipped, and failed ones go to the back of the queue; failures are recorded on the run's log row and shown on the dashboard. It then runs a pruning pass that soft-deletes stale procedures (90-day TTL), auto-resolves long-unresolved conflicts (60-day TTL), and cleans up invalidated summaries (30-day TTL). See [ADR-012](docs/adr/012-consolidation-and-active-forgetting.md).
 - **Memory lifecycle** (daily tier management, per namespace): selection into a package bumps a fact's salience and stamps `last_accessed`; salience decays daily (`salience_daily_decay`, default 0.95); warm facts unused for `archival_ttl_days` (default 90) move to the `archived` tier, which similarity lookup skips but graph traversal still reaches. Fact recency is the later of `valid_from` and `last_accessed`. See [ADR-013](docs/adr/013-memory-lifecycle-salience-archival-recency.md).
 - **Embedding backfill**: a scheduler job at startup and every 15 minutes embeds any entities or facts still missing a serving embedding, across all namespaces.
 - **Telemetry sampler**: a 1 Hz background task samples host CPU/memory, Ollama state, pipeline-stage p50 latency, queue counters, and recent failures into an in-process ring buffer. The dashboard subscribes via SSE at `/dashboard/api/stream/telemetry` (see [ADR-010](docs/adr/010-streaming-telemetry.md)). No new tables, no time-series store.
@@ -197,7 +197,7 @@ guide index and the checklist for wiring a new client.
 |-------|-----------|---------|
 | **Engine** | Rust (tokio + axum 0.8 + sqlx 0.8) | Single binary serving all APIs. `ring` is the rustls crypto provider (keeps `aws-lc-sys` out of the build). |
 | **Database** | PostgreSQL 17 + pgvector (pgAudit optional) | Single system of record. Vector similarity, graph traversal, application-level audit logging via `loom_audit_log`. |
-| **LLM Inference** | Ollama (native by default) | Models chosen by bake-off ([ADR-009](docs/adr/009-extraction-model-for-igpu.md)): `gemma4:26b` for extraction and consolidation synthesis (thinking off), `gemma4:e4b-it-qat` for classification, `nomic-embed-text` for embeddings (768d), sized to stay loaded together ([ollama/](ollama/README.md)). `qwen2.5:14b` remains the recorded iGPU/APU tier. Extraction calls use `response_format: json_schema` for guaranteed-parseable output ([ADR-011](docs/adr/011-bounded-inputs-constrained-outputs.md)). |
+| **LLM Inference** | Ollama (native by default) | Models chosen by bake-off ([ADR-009](docs/adr/009-extraction-model-for-igpu.md)): `gemma4:26b` for extraction and consolidation synthesis (thinking off), `gemma4:e4b-it-qat` for classification, `nomic-embed-text` for embeddings (768d), sized to stay loaded together ([ollama/](ollama/README.md)). `qwen2.5:14b` remains the recorded iGPU/APU tier. Extraction, classification and consolidation synthesis use `response_format: json_schema` for guaranteed-parseable output ([ADR-011](docs/adr/011-bounded-inputs-constrained-outputs.md)). |
 | **Dashboard** | React 19 + Vite 8 + TypeScript 6 + vitest 4 + biome 2 | 14 pages: Runtime (SSE-driven live status), Pipeline Health, Compilations + detail, Entities + detail, Predicates + Pack detail, Metrics, Benchmarks, Conflicts, Parser Health, Ingestion Distribution, Consolidation health. |
 | **Reverse Proxy** | Caddy | Automatic TLS, static file serving, API routing, bearer-token injection on `/dashboard/api/*`. |
 | **Auth** | Bearer token (tower middleware) | Constant-time comparison, applied at router level. External clients (MCP / REST) carry their own token; Caddy injects on behalf of the in-browser SPA. |
@@ -207,7 +207,7 @@ guide index and the checklist for wiring a new client.
 - **Two-pipeline architecture**: Online pipeline for low-latency query serving, offline pipeline for async episode processing
 - **Memory consolidation and active forgetting**: Nightly consolidation synthesizes fact clusters into higher-order summaries; pruning removes stale procedures, old unresolved conflicts, and invalidated summaries
 - **Three memory types**: Episodic (raw interactions), semantic (extracted facts), procedural (behavioral patterns)
-- **Three-pass entity resolution**: Exact match → alias match → semantic similarity (prefers fragmentation over collision)
+- **Three-pass entity resolution**: Exact match → alias match → semantic similarity. An entity is identified by its name within a namespace, whatever type extraction gives it; only the fuzzy semantic pass stays within one type and prefers fragmentation over collision ([ADR-015](docs/adr/015-entity-identity-by-name.md))
 - **Pack-aware predicate system**: Canonical predicate registry with domain-specific packs (core, GRC, etc.)
 - **Four-dimension ranking**: Relevance (0.40), recency (0.25), stability (0.20), provenance (0.15)
 - **Intent classification**: Five task classes (debug, architecture, compliance, writing, chat) drive retrieval strategy. The classification model decides via schema-constrained output; keyword matching is only a fallback when the LLM call fails ([ADR-014](docs/adr/014-intent-classification-llm-first.md))
@@ -930,7 +930,9 @@ npx biome check src/
 ```
 project-loom/
 ├── README.md                           # This file
+├── PROJECT-STANCE.md                   # Personal infrastructure, not a product
 ├── CLAUDE.md                           # Project context auto-loaded by Claude Code sessions
+├── AGENTS.md                           # Same context for Codex sessions (keep in sync)
 ├── CONTRIBUTING.md                     # Contribution guidelines
 ├── SECURITY.md                         # Security policy
 ├── CHANGELOG.md                        # Release history
@@ -941,19 +943,23 @@ project-loom/
 │
 ├── loom-engine/                        # Rust binary
 │   ├── Cargo.toml
-│   ├── Dockerfile                      # Multi-stage: builder + distroless
+│   ├── Dockerfile                      # Multi-stage: rust builder + debian:bookworm-slim
 │   ├── src/
 │   │   ├── main.rs                     # tokio::main, axum router setup
 │   │   ├── config.rs                   # AppConfig from env vars
+│   │   ├── crypto.rs                   # Installs the ring rustls crypto provider
 │   │   ├── db/                         # Database layer (sqlx)
 │   │   │   ├── pool.rs                 # Online + offline connection pools
 │   │   │   ├── episodes.rs             # Episode CRUD
 │   │   │   ├── entities.rs             # Entity CRUD + resolution + summaries
+│   │   │   ├── entity_merge.rs         # Conflict Merge via loom_merge_entities (ADR-015)
+│   │   │   ├── forget.rs               # loom_forget purges and cascades
 │   │   │   ├── facts.rs                # Fact CRUD + supersession
 │   │   │   ├── predicates.rs           # Predicate registry + packs
 │   │   │   ├── procedures.rs           # Procedure queries + stale-prune
 │   │   │   ├── consolidation.rs        # Consolidation log CRUD
 │   │   │   ├── audit.rs                # Audit log writes
+│   │   │   ├── scheduler_runs.rs       # Last start of each scheduled job
 │   │   │   ├── snapshots.rs            # Hot-tier snapshots
 │   │   │   ├── traverse.rs             # Graph traversal (loom_traverse)
 │   │   │   └── dashboard.rs            # Dashboard data queries
@@ -991,9 +997,11 @@ project-loom/
 │   │   │   ├── state.rs                # In-process state, sparkline ring buffers, error tail
 │   │   │   └── sampler.rs              # 1 Hz / 5 s background sampler
 │   │   └── types/                      # Shared data types (serde)
+│   │       ├── benchmark.rs
 │   │       ├── episode.rs
 │   │       ├── entity.rs
 │   │       ├── fact.rs
+│   │       ├── ingestion.rs
 │   │       ├── predicate.rs
 │   │       ├── classification.rs
 │   │       ├── compilation.rs
@@ -1001,7 +1009,7 @@ project-loom/
 │   │       ├── summary.rs              # KnowledgeSummary, SynthesisResponse types
 │   │       ├── audit.rs
 │   │       └── mcp.rs
-│   ├── migrations/                     # PostgreSQL migrations (001-024)
+│   ├── migrations/                     # PostgreSQL migrations (001-028)
 │   └── prompts/                        # LLM prompt templates
 │       ├── entity_extraction.txt
 │       ├── fact_extraction.txt
@@ -1039,7 +1047,8 @@ project-loom/
 │   │   ├── 011-bounded-inputs-constrained-outputs.md # 8K embed cap + json_schema extraction
 │   │   ├── 012-consolidation-and-active-forgetting.md # Nightly consolidation + pruning pipeline
 │   │   ├── 013-memory-lifecycle-salience-archival-recency.md # Salience, archival tier, fact recency
-│   │   └── 014-intent-classification-llm-first.md    # LLM-first classification, keyword fallback
+│   │   ├── 014-intent-classification-llm-first.md    # LLM-first classification, keyword fallback
+│   │   └── 015-entity-identity-by-name.md            # Name is identity within a namespace
 │   └── clients/                        # Per-client integration guides
 │       ├── README.md                   # Index + new-client checklist
 │       ├── claude-code.md
@@ -1050,6 +1059,7 @@ project-loom/
 │
 ├── bootstrap/                          # Vendor-export parsers (Mode 2)
 │   ├── README.md
+│   ├── loom_http.py                    # Shared HTTP client for posting episodes
 │   ├── schema_assertions.py            # Shared strict-schema helper
 │   ├── claude_code_parser.py           # Reference implementation
 │   ├── claude_ai_parser.py             # Claude.ai / Claude Desktop export

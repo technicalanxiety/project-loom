@@ -40,7 +40,7 @@ Loom's authority hierarchy — Episodes > Facts > Procedures — assumes episode
 - API access is protected by bearer token authentication. Tokens are compared
   in constant time to prevent timing attacks (see `loom-engine/src/api/auth.rs`).
 - External clients calling `/mcp/*` and `/api/*` must supply their own
-  `Authorization: Bearer <token>` header. Bootstrap parsers, the PostSession
+  `Authorization: Bearer <token>` header. Bootstrap parsers, the SessionEnd
   capture hook, the CLI seed tool, Claude Code, and Claude Desktop all do.
 - The in-browser React SPA cannot carry a token of its own, so **Caddy
   injects** `Authorization: Bearer $LOOM_BEARER_TOKEN` on `/dashboard/api/*`

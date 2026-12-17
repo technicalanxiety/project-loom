@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted
+Accepted. Amended 2026-12 (scheduling, synthesis model, cluster rotation,
+labelled citations, schema-constrained synthesis).
 
 ## Context
 
@@ -346,8 +347,9 @@ model also keeps a single model resident (ADR-009 amendment).
 - Three new migrations (018–020) and three new tables (`loom_summaries`,
   `loom_summary_state`, `loom_consolidation_log`). Existing migrations and
   tables are not altered except for the additive columns in migration 020.
-- The consolidation prompt version is pinned to `"consolidation_v1"` in the
-  `synthesis_prompt_ver` column. Prompt changes should bump this string so
-  historical summaries can be distinguished from re-synthesized ones.
+- The consolidation prompt version is recorded in the
+  `synthesis_prompt_ver` column (`CONSOLIDATION_PROMPT_VERSION`, now
+  `"consolidation_v2"` for labelled citations). Prompt changes should bump
+  it so historical summaries can be distinguished from re-synthesized ones.
 - Consolidation only targets facts older than 48 hours to avoid synthesizing a
   cluster that is still actively receiving new facts from ongoing extraction.

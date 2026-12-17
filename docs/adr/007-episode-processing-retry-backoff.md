@@ -102,10 +102,10 @@ second pass over the same episode:
 
 - Episode idempotency keys are namespace-scoped:
   `(namespace, source, source_event_id)`.
-- Exact fact rows are unique by
-  `(namespace, subject_id, predicate, object_id, source_episodes)` for
-  non-deleted rows. Retrying an episode reuses the existing fact instead
-  of inserting another current copy.
+- Current facts are unique by `(namespace, subject_id, predicate,
+  object_id)` (migration 022). A retried or restated episode adds its
+  episode to the existing fact's `source_episodes` instead of inserting
+  another current copy.
 - Supersession resolution skips retry-returned facts that are no longer
   current, so a requeue cannot reverse or corrupt an already-resolved
   temporal chain.

@@ -55,6 +55,12 @@ Memory in `namespace=a` is invisible to queries in `namespace=b`. No
 cross-namespace retrieval. Every episode, entity, fact, procedure, and
 summary belongs to exactly one namespace.
 
+Idempotency keys are namespace-scoped too. `source_event_id` dedup is
+`(namespace, source, source_event_id)`, not global. Re-ingesting the
+same vendor export, seed file, or hook event into a second namespace must
+create/use the row in that namespace, never return a row from another
+namespace.
+
 ### Entity identity is the name within a namespace
 
 An entity is unique on `(namespace, lower(name))` among live entities;
@@ -100,6 +106,13 @@ episodes — a poison pill (e.g. content too large for nomic-embed-text's
 context window) must eventually stop consuming cycles. See
 [ADR-007](docs/adr/007-episode-processing-retry-backoff.md).
 
+Processing retries must also be idempotent. Any database side effect that
+can happen before `mark_episode_processed` must tolerate re-entry after a
+later failure. In particular, exact fact/triple/provenance rows must not
+duplicate, retry-returned non-current facts must not re-run supersession,
+and episode links on entities/procedures must not inflate provenance or
+observation counts.
+
 ## Coding conventions for this repo
 
 - **Rust**: stable, tokio + axum 0.8 + sqlx 0.8. The `ring` crypto
@@ -143,7 +156,7 @@ burned once by mocked tests passing while a prod migration was broken.
 | Thing | Location |
 |-------|----------|
 | Engine source | `loom-engine/src/` |
-| DB migrations | `loom-engine/migrations/` (001–024+) |
+| DB migrations | `loom-engine/migrations/` (001–028+) |
 | Consolidation worker | `loom-engine/src/worker/consolidator.rs` |
 | Consolidation prompt | `loom-engine/prompts/consolidation.txt` |
 | Dashboard SPA | `loom-dashboard/src/` |

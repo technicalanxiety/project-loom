@@ -61,6 +61,14 @@ same vendor export, seed file, or hook event into a second namespace must
 create/use the row in that namespace, never return a row from another
 namespace.
 
+### Entity identity is the name within a namespace
+
+An entity is unique on `(namespace, lower(name))` among live entities;
+`entity_type` is an attribute, not part of identity. Exact and alias
+resolution ignore type; only the semantic pass compares within one type.
+Merge entities through the SQL function `loom_merge_entities`, never with
+ad-hoc UPDATEs. See [ADR-015](docs/adr/015-entity-identity-by-name.md).
+
 ### MCP server hardcodes `live_mcp_capture`
 
 The MCP handler ignores whatever `ingestion_mode` a client sends and
@@ -85,6 +93,11 @@ The worker:
 4. On failure: if `processing_attempts >= EPISODE_MAX_ATTEMPTS` (default
    5), status → `failed` and retries stop. Otherwise status → `pending`
    and the backoff predicate excludes the row until its window elapses.
+5. Each claimed run is capped at `CLAIM_DEADLINE` (45 min). Once a minute
+   the loop releases `processing` rows whose claim is older than
+   `STALE_CLAIM_SECS` (60 min) through the same rule as step 4, so a
+   crash or restart mid-flight cannot strand a row. Keep the stale bound
+   above the deadline.
 
 Do not add states, short-circuit the backoff, or retry `failed` rows
 without going through `requeue_episode` (which resets the counter). The
@@ -143,7 +156,7 @@ burned once by mocked tests passing while a prod migration was broken.
 | Thing | Location |
 |-------|----------|
 | Engine source | `loom-engine/src/` |
-| DB migrations | `loom-engine/migrations/` (001–024+) |
+| DB migrations | `loom-engine/migrations/` (001–028+) |
 | Consolidation worker | `loom-engine/src/worker/consolidator.rs` |
 | Consolidation prompt | `loom-engine/prompts/consolidation.txt` |
 | Dashboard SPA | `loom-dashboard/src/` |
@@ -196,12 +209,17 @@ burned once by mocked tests passing while a prod migration was broken.
 - **Touching the consolidation pipeline or summaries?** Re-read
   [ADR-012](docs/adr/012-consolidation-and-active-forgetting.md). Key
   invariants: summaries are derived artifacts (not episode content — ADR-005
-  still applies); every claim in a synthesis must cite a source fact UUID from
-  the cluster (hallucination guard rejects uncited UUIDs); invalidated summaries
+  still applies); every claim in a synthesis must cite a fact from the
+  cluster by its prompt label (`F1`…`Fn`, mapped back to UUIDs in code; the
+  hallucination guard rejects unknown labels); invalidated summaries
   are soft-deleted after `summary_invalidation_ttl_days` (default 30), not
   immediately. The guard also rejects a summary that leaves any cluster
   fact uncited, because recall suppresses all of a summary's source facts
-  once it is admitted. Synthesis uses the configured `EXTRACTION_MODEL` —
+  once it is admitted. Synthesis is schema-constrained like extraction, summaries
+  are embedded with the embedding model, and an entity's previous summary is
+  invalidated when a new one is stored. Selection skips covered entities and
+  puts the least recently attempted first, so failures don't hold the
+  20-per-run cap. Synthesis uses the configured `EXTRACTION_MODEL` —
   don't hardcode model names. Per-namespace schedule, TTL and lifecycle
   knobs live in `loom_namespace_config` (migrations 018–020 and 024 added
   the columns); every namespace has a row, created by `insert_episode`
