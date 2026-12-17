@@ -3,6 +3,11 @@
 ## Spins up an isolated Postgres instance for integration tests.
 ## Does NOT affect the main development database.
 
+# Own project name: sharing "project-loom" with the main stack makes each
+# file see the other's containers as orphans, and --remove-orphans would
+# then delete them.
+name: project-loom-test
+
 services:
   postgres-test:
     image: pgvector/pgvector:pg17
