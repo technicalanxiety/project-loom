@@ -37,8 +37,12 @@ configurable schedule (default: nightly at 02:00 per namespace).
 
 1. **Cluster identification.** For each namespace, query entities with
    ≥ `consolidation_min_cluster` stable, non-superseded facts older than 48
-   hours. Cap at 20 entities per run to bound LLM load. Default minimum
-   cluster size is 5 facts.
+   hours. An entity whose eligible facts are all cited by one active summary
+   is skipped; it returns when it gains a fact or that summary is invalidated.
+   Cap at 20 entities per run, largest first, to bound LLM load; because
+   summarized entities drop out, the cap rotates through the backlog instead
+   of re-synthesizing the same 20 each night. Default minimum cluster size is
+   5 facts.
 
 2. **Synthesis.** For each cluster, call the offline LLM with a structured
    prompt (`prompts/consolidation.txt`) that produces a single coherent
@@ -59,7 +63,9 @@ configurable schedule (default: nightly at 02:00 per namespace).
    writes both, so a summary that cites only real facts can still misstate
    them.
 
-4. **Storage.** Accepted summaries are upserted into `loom_summaries`
+4. **Storage.** Accepted summaries are inserted into `loom_summaries`
+   after the entity's previous active summary, if any, is invalidated, so an
+   entity has at most one active summary. They are stored
    (migration 018) with full provenance: `source_facts` UUID array,
    `synthesis_model`, `synthesis_prompt_ver`, `contains_sole_source` flag, and
    `invalidated_at` (null until a source fact is superseded). A companion

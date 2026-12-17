@@ -607,6 +607,30 @@ pub async fn invalidate_summaries_by_fact(
     Ok(result.rows_affected())
 }
 
+/// Invalidate every active summary of an entity.
+///
+/// Called before a re-synthesis stores the entity's new summary, so one
+/// entity never has two active summaries. Returns how many were invalidated.
+pub async fn invalidate_entity_summaries(
+    pool: &PgPool,
+    entity_id: Uuid,
+) -> Result<u64, EntityError> {
+    let result = sqlx::query(
+        r#"
+        UPDATE loom_summaries
+        SET invalidated_at = now()
+        WHERE subject_entity_id = $1
+          AND deleted_at IS NULL
+          AND invalidated_at IS NULL
+        "#,
+    )
+    .bind(entity_id)
+    .execute(pool)
+    .await?;
+
+    Ok(result.rows_affected())
+}
+
 /// Upsert knowledge summary serving state into `loom_summary_state`.
 ///
 /// Inserts a new row or updates the existing row on conflict with `summary_id`.

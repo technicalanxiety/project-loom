@@ -37,12 +37,12 @@ pub enum ConsolidationError {
 }
 
 /// A cluster of facts about a single entity ready for consolidation.
-struct FactCluster {
-    entity_id: Uuid,
+pub struct FactCluster {
+    pub entity_id: Uuid,
     entity_name: String,
     entity_type: String,
     namespace: String,
-    fact_ids: Vec<Uuid>,
+    pub fact_ids: Vec<Uuid>,
     facts: Vec<FactWithText>,
 }
 
@@ -120,9 +120,12 @@ pub async fn run_consolidation_phase(
 
 /// Identify entities with fact clusters eligible for consolidation.
 ///
-/// Returns entities with >= min_cluster_size facts that haven't been
-/// consolidated in the last 48 hours, ordered by fact count descending.
-async fn identify_clusters(
+/// Returns entities with >= min_cluster_size facts older than 48 hours whose
+/// eligible facts are not all covered by one active summary, largest first,
+/// at most 20 per run. A summarized entity drops out until it gains a fact or
+/// its summary is invalidated, so the cap rotates through every entity instead
+/// of re-synthesizing the same 20 each night.
+pub async fn identify_clusters(
     pool: &PgPool,
     namespace: &str,
     min_cluster_size: usize,
@@ -139,6 +142,13 @@ async fn identify_clusters(
         WHERE e.namespace = $1 AND e.deleted_at IS NULL
         GROUP BY e.id, e.name, e.entity_type
         HAVING COUNT(f.id) >= $2
+           AND NOT EXISTS (
+               SELECT 1 FROM loom_summaries s
+               WHERE s.subject_entity_id = e.id
+                 AND s.deleted_at IS NULL
+                 AND s.invalidated_at IS NULL
+                 AND s.source_facts @> array_agg(f.id)
+           )
         ORDER BY COUNT(f.id) DESC
         LIMIT 20
         "#,
@@ -251,7 +261,13 @@ async fn synthesize_cluster(
     // Clone summary text before moving into NewSummary
     let summary_text = synthesis.summary_text.clone();
 
-    // Upsert summary
+    // Retire the entity's previous summary before storing its replacement.
+    // In this order, a failed insert leaves the entity with no active summary,
+    // so the next run picks it up again rather than seeing it as covered.
+    let replaced = entities::invalidate_entity_summaries(pool, cluster.entity_id)
+        .await
+        .map_err(|e| ConsolidationError::Database(e.to_string()))?;
+
     let summary = entities::insert_summary(
         pool,
         &entities::NewSummary {
@@ -281,7 +297,11 @@ async fn synthesize_cluster(
         .await
         .map_err(|e| ConsolidationError::Database(e.to_string()))?;
 
-    Ok(ConsolidationResult::Created(summary.id))
+    if replaced > 0 {
+        Ok(ConsolidationResult::Refreshed(summary.id))
+    } else {
+        Ok(ConsolidationResult::Created(summary.id))
+    }
 }
 
 // ---------------------------------------------------------------------------

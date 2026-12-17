@@ -1709,3 +1709,132 @@ mod lifecycle_state {
         assert!(r_used > 0.97, "used {r_used}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Consolidation cluster selection
+// ---------------------------------------------------------------------------
+
+mod cluster_selection {
+    use super::*;
+    use loom_engine::db::entities::invalidate_entity_summaries;
+    use loom_engine::worker::consolidator::identify_clusters;
+
+    /// Insert `n` facts about `subject`, aged past the 48 h eligibility window.
+    async fn old_facts(pool: &PgPool, ns: &str, subject: Uuid, n: usize) -> Vec<Uuid> {
+        let mut ids = Vec::new();
+        for _ in 0..n {
+            let object = entity(pool, ns, "Object").await;
+            let f = fact(pool, ns, subject, "uses", object).await;
+            sqlx::query(
+                "UPDATE loom_facts SET created_at = now() - INTERVAL '3 days' WHERE id = $1",
+            )
+            .bind(f.id)
+            .execute(pool)
+            .await
+            .expect("age fact");
+            ids.push(f.id);
+        }
+        ids
+    }
+
+    async fn summary(pool: &PgPool, ns: &str, subject: Uuid, source_facts: &[Uuid]) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO loom_summaries
+               (namespace, subject_entity_id, summary_text, source_facts, fact_count,
+                synthesis_model, synthesis_prompt_ver)
+             VALUES ($1, $2, 'summary', $3, $4, 'test', 'test')
+             RETURNING id",
+        )
+        .bind(ns)
+        .bind(subject)
+        .bind(source_facts)
+        .bind(source_facts.len() as i32)
+        .fetch_one(pool)
+        .await
+        .expect("insert summary")
+    }
+
+    async fn selected(pool: &PgPool, ns: &str) -> Vec<Uuid> {
+        identify_clusters(pool, ns, 5)
+            .await
+            .expect("identify clusters")
+            .into_iter()
+            .map(|c| c.entity_id)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn recent_facts_do_not_count_toward_a_cluster() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let subject = entity(&pool, &ns, "Loom").await;
+        old_facts(&pool, &ns, subject, 4).await;
+        let object = entity(&pool, &ns, "Fresh").await;
+        fact(&pool, &ns, subject, "uses", object).await;
+
+        assert!(selected(&pool, &ns).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn summarized_entity_drops_out_until_its_facts_change() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let subject = entity(&pool, &ns, "Loom").await;
+        let facts = old_facts(&pool, &ns, subject, 5).await;
+        assert_eq!(selected(&pool, &ns).await, vec![subject]);
+
+        summary(&pool, &ns, subject, &facts).await;
+        assert!(
+            selected(&pool, &ns).await.is_empty(),
+            "covered entity re-selected"
+        );
+
+        old_facts(&pool, &ns, subject, 1).await;
+        assert_eq!(
+            selected(&pool, &ns).await,
+            vec![subject],
+            "new fact not noticed"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalidated_summary_no_longer_covers_its_entity() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let subject = entity(&pool, &ns, "Loom").await;
+        let facts = old_facts(&pool, &ns, subject, 5).await;
+        summary(&pool, &ns, subject, &facts).await;
+        assert!(selected(&pool, &ns).await.is_empty());
+
+        assert_eq!(
+            invalidate_entity_summaries(&pool, subject)
+                .await
+                .expect("invalidate"),
+            1
+        );
+        assert_eq!(selected(&pool, &ns).await, vec![subject]);
+    }
+
+    #[tokio::test]
+    async fn cap_rotates_past_summarized_entities() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        // 21 entities: the 20 largest fill the first run's cap.
+        let mut subjects = Vec::new();
+        for i in 0..21 {
+            let subject = entity(&pool, &ns, "Topic").await;
+            let facts = old_facts(&pool, &ns, subject, 5 + (20 - i)).await;
+            subjects.push((subject, facts));
+        }
+        let smallest = subjects[20].0;
+
+        let first = selected(&pool, &ns).await;
+        assert_eq!(first.len(), 20);
+        assert!(!first.contains(&smallest));
+
+        for (subject, facts) in &subjects[..20] {
+            summary(&pool, &ns, *subject, facts).await;
+        }
+        assert_eq!(selected(&pool, &ns).await, vec![smallest]);
+    }
+}
