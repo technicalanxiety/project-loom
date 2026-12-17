@@ -55,6 +55,14 @@ Memory in `namespace=a` is invisible to queries in `namespace=b`. No
 cross-namespace retrieval. Every episode, entity, fact, procedure, and
 summary belongs to exactly one namespace.
 
+### Entity identity is the name within a namespace
+
+An entity is unique on `(namespace, lower(name))` among live entities;
+`entity_type` is an attribute, not part of identity. Exact and alias
+resolution ignore type; only the semantic pass compares within one type.
+Merge entities through the SQL function `loom_merge_entities`, never with
+ad-hoc UPDATEs. See [ADR-015](docs/adr/015-entity-identity-by-name.md).
+
 ### MCP server hardcodes `live_mcp_capture`
 
 The MCP handler ignores whatever `ingestion_mode` a client sends and

@@ -67,29 +67,23 @@ pub struct EntityWithScore {
 // Insert
 // ---------------------------------------------------------------------------
 
-/// Insert a new entity with unique constraint handling.
+/// Insert a new entity, or return the live entity that already has its name.
 ///
-/// If an entity with the same `(name, entity_type, namespace)` already exists,
-/// the existing row is returned instead of failing. This mirrors the
-/// idempotent insert pattern used for episodes.
+/// An entity is identified by its name (case-insensitive) within a namespace;
+/// `entity_type` is an attribute, so a second mention typed differently
+/// returns the existing entity with its original type.
 pub async fn insert_entity(pool: &PgPool, entity: &NewEntity) -> Result<Entity, EntityError> {
-    // Check for existing entity by unique constraint columns.
-    let existing = get_entity_by_name_type_namespace(
-        pool,
-        &entity.name,
-        &entity.entity_type,
-        &entity.namespace,
-    )
-    .await?;
-
-    if let Some(row) = existing {
+    if let Some(row) = get_entity_by_name_namespace(pool, &entity.name, &entity.namespace).await? {
         return Ok(row);
     }
 
-    let row = sqlx::query_as::<_, Entity>(
+    // A concurrent insert of the same name can win between the lookup and
+    // here; the unique index turns that into no row, and the lookup finds it.
+    let inserted = sqlx::query_as::<_, Entity>(
         r#"
         INSERT INTO loom_entities (name, entity_type, namespace, properties, source_episodes)
         VALUES ($1, $2, $3, $4, $5)
+        ON CONFLICT (namespace, lower(name)) WHERE deleted_at IS NULL DO NOTHING
         RETURNING *
         "#,
     )
@@ -98,10 +92,15 @@ pub async fn insert_entity(pool: &PgPool, entity: &NewEntity) -> Result<Entity, 
     .bind(&entity.namespace)
     .bind(&entity.properties)
     .bind(&entity.source_episodes)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await?;
 
-    Ok(row)
+    match inserted {
+        Some(row) => Ok(row),
+        None => get_entity_by_name_namespace(pool, &entity.name, &entity.namespace)
+            .await?
+            .ok_or(sqlx::Error::RowNotFound.into()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -120,14 +119,13 @@ pub async fn get_entity_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Entity>,
     Ok(row)
 }
 
-/// Exact match on LOWER(name), entity_type, and namespace.
+/// The live entity with this name (case-insensitive) in the namespace.
 ///
-/// Filters out soft-deleted entities. Used as Pass 1 of the three-pass
-/// entity resolution algorithm.
-pub async fn get_entity_by_name_type_namespace(
+/// Name is an entity's identity within a namespace, whatever its type. Used
+/// as Pass 1 of the three-pass entity resolution algorithm.
+pub async fn get_entity_by_name_namespace(
     pool: &PgPool,
     name: &str,
-    entity_type: &str,
     namespace: &str,
 ) -> Result<Option<Entity>, EntityError> {
     let row = sqlx::query_as::<_, Entity>(
@@ -135,13 +133,11 @@ pub async fn get_entity_by_name_type_namespace(
         SELECT *
         FROM loom_entities
         WHERE LOWER(name) = LOWER($1)
-          AND entity_type = $2
-          AND namespace = $3
+          AND namespace = $2
           AND deleted_at IS NULL
         "#,
     )
     .bind(name)
-    .bind(entity_type)
     .bind(namespace)
     .fetch_optional(pool)
     .await?;
@@ -152,12 +148,12 @@ pub async fn get_entity_by_name_type_namespace(
 /// Query entities where a given alias appears in the properties->'aliases' JSONB array.
 ///
 /// Uses the GIN index on `(properties->'aliases')` via the `@>` containment
-/// operator. Filters by entity_type and namespace, and excludes soft-deleted
-/// entities. Used as Pass 2 of the three-pass entity resolution algorithm.
+/// operator. Filters by namespace, whatever the type, and excludes
+/// soft-deleted entities. Used as Pass 2 of the three-pass entity resolution
+/// algorithm.
 pub async fn query_entities_by_alias(
     pool: &PgPool,
     alias: &str,
-    entity_type: &str,
     namespace: &str,
 ) -> Result<Vec<Entity>, EntityError> {
     // Build a JSON array containing the alias for the @> containment check.
@@ -168,13 +164,11 @@ pub async fn query_entities_by_alias(
         SELECT *
         FROM loom_entities
         WHERE properties->'aliases' @> $1::jsonb
-          AND entity_type = $2
-          AND namespace = $3
+          AND namespace = $2
           AND deleted_at IS NULL
         "#,
     )
     .bind(&alias_json)
-    .bind(entity_type)
     .bind(namespace)
     .fetch_all(pool)
     .await?;

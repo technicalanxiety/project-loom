@@ -14,7 +14,9 @@
 //! - summaries citing removed facts, or about the merged entity, are
 //!   invalidated.
 //!
-//! Everything runs in one transaction scoped to the conflict's namespace.
+//! The merge itself is the SQL function `loom_merge_entities` (migration
+//! 028), shared with the migration that merged same-name entities. Everything
+//! runs in one transaction scoped to the conflict's namespace.
 
 use serde::Serialize;
 use sqlx::PgPool;
@@ -87,17 +89,15 @@ pub async fn merge_conflict(
         return Err(MergeError::InvalidTarget(target_id, namespace));
     }
 
+    // Names are unique among live entities in a namespace (migration 028).
     let source_id: Uuid = sqlx::query_scalar(
         "SELECT id FROM loom_entities
-         WHERE namespace = $1 AND name = $2 AND entity_type = $3
-           AND deleted_at IS NULL AND id <> $4
-         ORDER BY created_at DESC
-         LIMIT 1
+         WHERE namespace = $1 AND lower(name) = lower($2)
+           AND deleted_at IS NULL AND id <> $3
          FOR UPDATE",
     )
     .bind(&namespace)
     .bind(&name)
-    .bind(&entity_type)
     .bind(target_id)
     .fetch_optional(&mut *tx)
     .await?
@@ -105,147 +105,24 @@ pub async fn merge_conflict(
         MergeError::SourceNotFound(name.clone(), entity_type.clone(), namespace.clone())
     })?;
 
-    let mut report = MergeReport {
+    let (facts_repointed, facts_folded, facts_deleted, summaries_invalidated): (
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = sqlx::query_as("SELECT * FROM loom_merge_entities($1, $2)")
+        .bind(source_id)
+        .bind(target_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let report = MergeReport {
         merged_entity_id: source_id,
         target_entity_id: target_id,
-        ..Default::default()
+        facts_repointed: facts_repointed as u64,
+        facts_folded: facts_folded as u64,
+        facts_deleted: facts_deleted as u64,
+        summaries_invalidated: summaries_invalidated as u64,
     };
-
-    // Current facts between the two entities would become self-loops.
-    let mut removed: Vec<Uuid> = sqlx::query_scalar(
-        "UPDATE loom_facts SET deleted_at = now()
-         WHERE namespace = $1 AND deleted_at IS NULL AND valid_until IS NULL
-           AND ((subject_id = $2 AND object_id = $3) OR (subject_id = $3 AND object_id = $2))
-         RETURNING id",
-    )
-    .bind(&namespace)
-    .bind(source_id)
-    .bind(target_id)
-    .fetch_all(&mut *tx)
-    .await?;
-    report.facts_deleted = removed.len() as u64;
-
-    // Remaining current facts: fold into an identical target fact if one
-    // exists (the one-current-row-per-triple index forbids a duplicate),
-    // otherwise repoint.
-    let current: Vec<(Uuid, Uuid, String, Uuid, Vec<Uuid>)> = sqlx::query_as(
-        "SELECT id, subject_id, predicate, object_id, source_episodes
-         FROM loom_facts
-         WHERE namespace = $1 AND deleted_at IS NULL AND valid_until IS NULL
-           AND (subject_id = $2 OR object_id = $2)",
-    )
-    .bind(&namespace)
-    .bind(source_id)
-    .fetch_all(&mut *tx)
-    .await?;
-
-    for (fact_id, subject, predicate, object, sources) in current {
-        let swap = |id: Uuid| if id == source_id { target_id } else { id };
-        let (subject, object) = (swap(subject), swap(object));
-
-        let existing: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM loom_facts
-             WHERE namespace = $1 AND subject_id = $2 AND predicate = $3 AND object_id = $4
-               AND deleted_at IS NULL AND valid_until IS NULL",
-        )
-        .bind(&namespace)
-        .bind(subject)
-        .bind(&predicate)
-        .bind(object)
-        .fetch_optional(&mut *tx)
-        .await?;
-
-        if let Some(existing) = existing {
-            sqlx::query(
-                "UPDATE loom_facts
-                 SET source_episodes = source_episodes || ARRAY(
-                       SELECT ep FROM unnest($2::uuid[]) ep WHERE ep <> ALL(source_episodes))
-                 WHERE id = $1",
-            )
-            .bind(existing)
-            .bind(&sources)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query("UPDATE loom_facts SET deleted_at = now() WHERE id = $1")
-                .bind(fact_id)
-                .execute(&mut *tx)
-                .await?;
-            removed.push(fact_id);
-            report.facts_folded += 1;
-        } else {
-            sqlx::query("UPDATE loom_facts SET subject_id = $2, object_id = $3 WHERE id = $1")
-                .bind(fact_id)
-                .bind(subject)
-                .bind(object)
-                .execute(&mut *tx)
-                .await?;
-            report.facts_repointed += 1;
-        }
-    }
-
-    // Historical and deleted facts are outside the uniqueness index; repoint
-    // them so the entity's history moves with it.
-    for column in [
-        "UPDATE loom_facts SET subject_id = $2 WHERE namespace = $3 AND subject_id = $1",
-        "UPDATE loom_facts SET object_id = $2 WHERE namespace = $3 AND object_id = $1",
-    ] {
-        sqlx::query(column)
-            .bind(source_id)
-            .bind(target_id)
-            .bind(&namespace)
-            .execute(&mut *tx)
-            .await?;
-    }
-
-    report.summaries_invalidated = sqlx::query(
-        "UPDATE loom_summaries SET invalidated_at = now()
-         WHERE namespace = $1 AND invalidated_at IS NULL AND deleted_at IS NULL
-           AND (source_facts && $2 OR subject_entity_id = $3)",
-    )
-    .bind(&namespace)
-    .bind(&removed)
-    .bind(source_id)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-
-    // The target inherits provenance and learns the merged names as aliases.
-    sqlx::query(
-        "UPDATE loom_entities t
-         SET source_episodes = COALESCE(t.source_episodes, '{}') || ARRAY(
-               SELECT ep FROM unnest(COALESCE(s.source_episodes, '{}')) ep
-               WHERE ep <> ALL(COALESCE(t.source_episodes, '{}'))),
-             properties = jsonb_set(
-               COALESCE(t.properties, '{}'), '{aliases}',
-               COALESCE((
-                 SELECT jsonb_agg(DISTINCT a)
-                 FROM (
-                   SELECT jsonb_array_elements_text(
-                            COALESCE(t.properties->'aliases', '[]'::jsonb)) AS a
-                   UNION SELECT s.name
-                   UNION SELECT jsonb_array_elements_text(
-                            COALESCE(s.properties->'aliases', '[]'::jsonb))
-                 ) names
-                 WHERE a <> t.name
-               ), '[]'::jsonb))
-         FROM loom_entities s
-         WHERE t.id = $1 AND s.id = $2",
-    )
-    .bind(target_id)
-    .bind(source_id)
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query(
-        "UPDATE loom_entities
-         SET deleted_at = now(),
-             properties = jsonb_set(COALESCE(properties, '{}'), '{merged_into}', to_jsonb($2::text))
-         WHERE id = $1",
-    )
-    .bind(source_id)
-    .bind(target_id.to_string())
-    .execute(&mut *tx)
-    .await?;
 
     sqlx::query(
         "UPDATE loom_resolution_conflicts

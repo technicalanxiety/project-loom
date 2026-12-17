@@ -172,12 +172,13 @@ mod episode_uniqueness {
 ///
 /// **Validates: Requirements 20.7**
 ///
-/// Test that duplicate (name, entity_type, namespace) insertions into loom_entities
-/// fail with a unique violation error from PostgreSQL.
+/// Test that a second live entity with the same name in the same namespace
+/// fails with a unique violation, whatever its entity_type: name is an
+/// entity's identity within a namespace (migration 028).
 ///
-/// Each iteration generates random name, entity_type (from the 10 valid types),
-/// and namespace values, inserts a row, then attempts a duplicate insertion and
-/// verifies it is rejected. All work is done inside a transaction that is rolled
+/// Each iteration generates a random name, two entity types (from the 10 valid
+/// types) and a namespace, inserts a row, then attempts a second insertion
+/// under the other type and verifies it is rejected. All work is done inside a transaction that is rolled
 /// back to keep the database clean.
 mod entity_uniqueness {
     use super::*;
@@ -186,9 +187,10 @@ mod entity_uniqueness {
         #![proptest_config(ProptestConfig { cases: 20, .. ProptestConfig::default() })]
 
         #[test]
-        fn duplicate_name_type_namespace_fails(
+        fn duplicate_name_namespace_fails_across_types(
             name in non_empty_text(),
             entity_type in valid_entity_type(),
+            other_type in valid_entity_type(),
             namespace in non_empty_text(),
         ) {
             let rt = tokio::runtime::Runtime::new().unwrap();
@@ -216,7 +218,7 @@ mod entity_uniqueness {
                     first_result.err()
                 );
 
-                // Duplicate insertion with same (name, entity_type, namespace) should fail
+                // Same name and namespace under any type should fail
                 let duplicate_result = sqlx::query(
                     r#"
                     INSERT INTO loom_entities (name, entity_type, namespace)
@@ -225,14 +227,14 @@ mod entity_uniqueness {
                     "#,
                 )
                 .bind(&name)
-                .bind(&entity_type)
+                .bind(&other_type)
                 .bind(&namespace)
                 .fetch_one(&mut *tx)
                 .await;
 
                 prop_assert!(
                     duplicate_result.is_err(),
-                    "Duplicate (name, entity_type, namespace) insertion should fail"
+                    "Duplicate (name, namespace) insertion should fail"
                 );
 
                 let err = duplicate_result.unwrap_err();

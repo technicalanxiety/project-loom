@@ -1860,3 +1860,95 @@ mod cluster_selection {
         assert!(picked.contains(&smallest));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Entity identity: name within a namespace, whatever the type
+// ---------------------------------------------------------------------------
+
+mod entity_identity {
+    use super::*;
+    use loom_engine::pipeline::offline::resolve::{pass1_exact_match, pass2_alias_match};
+
+    async fn insert(pool: &PgPool, ns: &str, name: &str, entity_type: &str) -> Uuid {
+        insert_entity(
+            pool,
+            &NewEntity {
+                name: name.to_string(),
+                entity_type: entity_type.to_string(),
+                namespace: ns.to_string(),
+                properties: None,
+                source_episodes: None,
+            },
+        )
+        .await
+        .expect("insert entity")
+        .id
+    }
+
+    #[tokio::test]
+    async fn same_name_with_another_type_is_the_same_entity() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let service = insert(&pool, &ns, "Claude", "service").await;
+        let again = insert(&pool, &ns, "claude", "technology").await;
+        assert_eq!(again, service);
+
+        let entity_type: String =
+            sqlx::query_scalar("SELECT entity_type FROM loom_entities WHERE id = $1")
+                .bind(service)
+                .fetch_one(&pool)
+                .await
+                .expect("entity");
+        assert_eq!(entity_type, "service", "first type is kept");
+    }
+
+    #[tokio::test]
+    async fn exact_and_alias_passes_ignore_type() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let claude = insert(&pool, &ns, "Claude", "person").await;
+        sqlx::query(
+            "UPDATE loom_entities SET properties = '{\"aliases\": [\"Claude.ai\"]}' WHERE id = $1",
+        )
+        .bind(claude)
+        .execute(&pool)
+        .await
+        .expect("aliases");
+
+        let exact = pass1_exact_match(&pool, "CLAUDE", &ns)
+            .await
+            .expect("pass 1")
+            .expect("exact match");
+        assert_eq!(exact.entity_id, claude);
+
+        let alias = pass2_alias_match(&pool, "Claude.ai", &[], &ns)
+            .await
+            .expect("pass 2")
+            .expect("alias match");
+        assert_eq!(alias.entity_id, claude);
+    }
+
+    #[tokio::test]
+    async fn names_stay_separate_across_namespaces() {
+        let pool = setup_test_pool().await;
+        let (a, b) = (unique_ns(), unique_ns());
+        let in_a = insert(&pool, &a, "Claude", "service").await;
+        let in_b = insert(&pool, &b, "Claude", "service").await;
+        assert_ne!(in_a, in_b);
+    }
+
+    #[tokio::test]
+    async fn a_soft_deleted_name_can_be_created_again() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let old = insert(&pool, &ns, "Claude", "service").await;
+        sqlx::query("UPDATE loom_entities SET deleted_at = now() WHERE id = $1")
+            .bind(old)
+            .execute(&pool)
+            .await
+            .expect("forget");
+
+        let new = insert(&pool, &ns, "Claude", "service").await;
+        assert_ne!(new, old);
+    }
+}

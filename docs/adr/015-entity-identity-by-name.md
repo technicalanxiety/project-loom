@@ -1,0 +1,74 @@
+# ADR-015: Entity identity is the name within a namespace
+
+## Status
+
+Accepted
+
+## Context
+
+Entities were unique on `(name, entity_type, namespace)`, and every
+resolution pass (exact, alias, semantic) filtered by type. The extractor
+does not type entities consistently: the same thing is a `service` in one
+episode and a `technology` in the next. Each new type created a new
+entity, so facts about one thing were split across several entities. On
+2026-12-17, 116 names were split across 245 entities. "Claude" in
+`technical-anxiety` alone was a `person` (25 facts), a `service` (18) and a
+`technology` (9). The most common split was service vs technology (34
+names).
+
+The split hurt every downstream consumer. Recall and graph traversal saw
+only one share of an entity's facts. Consolidation needs five facts on one
+entity, so it summarized a fragment or nothing. The resolver's "prefer
+fragmentation over collision" rule was doing harm here: these were not
+ambiguous matches, they were exact names.
+
+## Decision
+
+An entity is identified by its name, case-insensitively, within a
+namespace. `entity_type` is an attribute: the type the entity was created
+with is kept, and later mentions typed differently resolve to it.
+
+- **Schema** (migration 028): `UNIQUE(name, entity_type, namespace)` is
+  replaced by a unique index on `(namespace, lower(name))` among live
+  entities. The old constraint also counted soft-deleted rows, so a
+  forgotten entity could never be re-created under its own name.
+- **Resolution:** pass 1 (exact) and pass 2 (alias) match on name and
+  namespace, whatever the type. Pass 3 (semantic) still compares within one
+  type. Names that are only similar are where type tells things apart
+  ("Claude Desktop" the service vs "Claude Desktop template" the document),
+  and there the resolver still prefers fragmentation.
+- **Insert:** `insert_entity` returns the live entity with the name if one
+  exists. Its `ON CONFLICT DO NOTHING` on the new index covers a concurrent
+  insert of the same name.
+- **Merging:** the SQL function `loom_merge_entities(source, target)` is the
+  only implementation of an entity merge. Migration 028 used it to merge
+  every existing same-name group into the member with the most current facts
+  (oldest on a tie). The dashboard's conflict Merge calls it as well.
+
+## Consequences
+
+### Positive
+
+- A name resolves to one entity, so its facts, recall and consolidation
+  cluster are whole.
+- Merge behaviour exists in one place, used by both the migration and the
+  dashboard.
+- Forgotten entities can be re-learned under their own name.
+
+### Negative
+
+- True homonyms within a namespace (two different things with one name)
+  now collide into one entity. None were found in the data merged by
+  migration 028. If one appears, the fix is a more specific name, not a
+  type.
+- The surviving entity keeps its first type, which may be the less apt
+  one. Type is no longer part of identity, so a wrong type only affects
+  display and type-scoped semantic matching.
+- Migration 028's merge is not reversible by migration. Merged entities are
+  soft-deleted with `properties.merged_into`, and folded facts are
+  soft-deleted, so the data remains in the database.
+
+### Neutral
+
+- `loom_resolution_conflicts` still records `entity_type`; conflict merge
+  finds the separately created entity by name alone.

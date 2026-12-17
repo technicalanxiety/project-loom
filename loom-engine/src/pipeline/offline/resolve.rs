@@ -1,6 +1,12 @@
 //! Three-pass entity resolution: exact → alias → semantic.
 //!
-//! Prefers fragmentation over collision (recoverable vs. corrupting).
+//! An entity is identified by its name within a namespace; its type is an
+//! attribute. Exact and alias matches ignore type, so extraction typing the
+//! same thing differently ("Claude" as a service, then a technology) cannot
+//! split it. The semantic pass stays within one type: names that are only
+//! similar are where type tells things apart ("Claude Desktop" the service
+//! vs "Claude Desktop template" the document), and there it prefers
+//! fragmentation over collision (recoverable vs. corrupting).
 //! Each pass is implemented as a separate function that returns
 //! `Option<ResolutionResult>` on match or `None` to fall through.
 //!
@@ -97,10 +103,10 @@ pub enum SemanticResult {
 // Pass 1 — Exact match
 // ---------------------------------------------------------------------------
 
-/// Attempt exact match resolution on `(LOWER(name), entity_type, namespace)`.
+/// Attempt exact match resolution on `(LOWER(name), namespace)`.
 ///
 /// Queries the `loom_entities` table for a non-deleted entity whose
-/// lowercased name, entity type, and namespace match the extracted values.
+/// lowercased name and namespace match, whatever its type.
 /// Returns a [`ResolutionResult`] with method `"exact"` and confidence
 /// `1.0` when a match is found, or `None` to signal that the caller
 /// should fall through to the next resolution pass.
@@ -111,11 +117,9 @@ pub enum SemanticResult {
 pub async fn pass1_exact_match(
     pool: &PgPool,
     name: &str,
-    entity_type: &str,
     namespace: &str,
 ) -> Result<Option<ResolutionResult>, ResolveError> {
-    let existing =
-        entities::get_entity_by_name_type_namespace(pool, name, entity_type, namespace).await?;
+    let existing = entities::get_entity_by_name_namespace(pool, name, namespace).await?;
 
     match existing {
         Some(entity) => {
@@ -138,7 +142,6 @@ pub async fn pass1_exact_match(
         None => {
             tracing::debug!(
                 name = %name,
-                entity_type = %entity_type,
                 namespace = %namespace,
                 "pass 1: no exact match found"
             );
@@ -176,7 +179,6 @@ pub async fn pass2_alias_match(
     pool: &PgPool,
     name: &str,
     aliases: &[String],
-    entity_type: &str,
     namespace: &str,
 ) -> Result<Option<ResolutionResult>, ResolveError> {
     use std::collections::HashMap;
@@ -185,8 +187,7 @@ pub async fn pass2_alias_match(
     let mut candidates: HashMap<uuid::Uuid, crate::types::entity::Entity> = HashMap::new();
 
     // Direction 1: extracted name appears in an existing entity's aliases.
-    let forward_matches =
-        entities::query_entities_by_alias(pool, name, entity_type, namespace).await?;
+    let forward_matches = entities::query_entities_by_alias(pool, name, namespace).await?;
 
     for entity in forward_matches {
         tracing::debug!(
@@ -200,8 +201,7 @@ pub async fn pass2_alias_match(
 
     // Direction 2: extracted aliases match an existing entity's canonical name.
     for alias in aliases {
-        if let Some(entity) =
-            entities::get_entity_by_name_type_namespace(pool, alias, entity_type, namespace).await?
+        if let Some(entity) = entities::get_entity_by_name_namespace(pool, alias, namespace).await?
         {
             tracing::debug!(
                 entity_id = %entity.id,
@@ -218,7 +218,6 @@ pub async fn pass2_alias_match(
             tracing::debug!(
                 name = %name,
                 alias_count = aliases.len(),
-                entity_type = %entity_type,
                 namespace = %namespace,
                 "pass 2: no alias match found"
             );
@@ -528,7 +527,7 @@ pub async fn resolve_entity(
     let entity_type = &extracted.entity_type;
 
     // -- Pass 1: Exact match ------------------------------------------------
-    if let Some(result) = pass1_exact_match(pool, name, entity_type, namespace).await? {
+    if let Some(result) = pass1_exact_match(pool, name, namespace).await? {
         tracing::info!(
             entity_id = %result.entity_id,
             method = %result.method,
@@ -541,9 +540,7 @@ pub async fn resolve_entity(
     }
 
     // -- Pass 2: Alias match ------------------------------------------------
-    if let Some(result) =
-        pass2_alias_match(pool, name, &extracted.aliases, entity_type, namespace).await?
-    {
+    if let Some(result) = pass2_alias_match(pool, name, &extracted.aliases, namespace).await? {
         tracing::info!(
             entity_id = %result.entity_id,
             method = %result.method,

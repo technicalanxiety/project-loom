@@ -195,10 +195,10 @@ mod episode_idempotency {
 /// **Validates: Requirement 3.1**
 mod entity_exact_match {
     use super::*;
-    use loom_engine::db::entities::{get_entity_by_name_type_namespace, insert_entity, NewEntity};
+    use loom_engine::db::entities::{get_entity_by_name_namespace, insert_entity, NewEntity};
 
     #[tokio::test]
-    async fn exact_match_finds_entity_by_name_type_namespace() {
+    async fn exact_match_finds_entity_by_name_namespace() {
         let pool = setup_test_pool().await;
 
         let ns = format!("test-ns-{}", Uuid::new_v4());
@@ -212,7 +212,7 @@ mod entity_exact_match {
 
         let inserted = insert_entity(&pool, &entity).await.expect("insert entity");
 
-        let found = get_entity_by_name_type_namespace(&pool, "MyProject", "project", &ns)
+        let found = get_entity_by_name_namespace(&pool, "MyProject", &ns)
             .await
             .expect("query");
 
@@ -236,7 +236,7 @@ mod entity_exact_match {
         let inserted = insert_entity(&pool, &entity).await.expect("insert entity");
 
         // Query with different casing
-        let found = get_entity_by_name_type_namespace(&pool, "myproject", "project", &ns)
+        let found = get_entity_by_name_namespace(&pool, "myproject", &ns)
             .await
             .expect("query");
 
@@ -298,7 +298,7 @@ mod entity_alias_match {
 
         let inserted = insert_entity(&pool, &entity).await.expect("insert entity");
 
-        let results = query_entities_by_alias(&pool, "k8s", "technology", &ns)
+        let results = query_entities_by_alias(&pool, "k8s", &ns)
             .await
             .expect("alias query");
 
@@ -323,7 +323,7 @@ mod entity_alias_match {
 
         insert_entity(&pool, &entity).await.expect("insert entity");
 
-        let results = query_entities_by_alias(&pool, "mysql", "technology", &ns)
+        let results = query_entities_by_alias(&pool, "mysql", &ns)
             .await
             .expect("alias query");
 
@@ -635,7 +635,7 @@ mod fact_supersession {
 /// **Validates: Requirement 27.3**
 mod soft_deletion_filtering {
     use super::*;
-    use loom_engine::db::entities::{get_entity_by_name_type_namespace, insert_entity, NewEntity};
+    use loom_engine::db::entities::{get_entity_by_name_namespace, insert_entity, NewEntity};
     use loom_engine::db::episodes::{
         insert_episode, query_episodes_by_namespace, soft_delete_episode, NewEpisode,
     };
@@ -714,7 +714,7 @@ mod soft_deletion_filtering {
             .expect("soft delete entity");
 
         // Exact match should not find it
-        let found = get_entity_by_name_type_namespace(&pool, &name, "technology", &ns)
+        let found = get_entity_by_name_namespace(&pool, &name, &ns)
             .await
             .expect("query");
 
