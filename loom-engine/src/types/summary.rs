@@ -5,6 +5,7 @@
 //! participate in ranking and retrieval like all memory artifacts.
 
 use chrono::{DateTime, Utc};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -70,44 +71,43 @@ pub struct SummaryState {
     pub updated_at: DateTime<Utc>,
 }
 
-/// The synthesis response from the consolidation pipeline's LLM call.
-///
-/// This is the structured output Ollama returns when asked to consolidate
-/// a cluster of facts. The coverage map validates that all claims trace
-/// to source facts, preventing hallucination.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+// The synthesis response from the consolidation LLM call, sent to the model
+// as a JSON Schema (ADR-011). Doc comments on these types become schema
+// descriptions the model reads; keep rationale in `//` comments. Field order
+// must match the example in prompts/consolidation.txt.
+//
+// Facts are cited by the short labels the prompt assigns (F1, F2, ...), not
+// UUIDs: copying 36-character UUIDs is error-prone, and one mistyped
+// character fails the coverage guard twice. The consolidator maps labels
+// back to fact UUIDs.
+
+/// A consolidated summary of the listed facts, with the facts each claim cites.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SynthesisResponse {
-    /// The consolidated summary paragraph.
+    /// One coherent paragraph summarizing every listed fact.
     pub summary_text: String,
-    /// Mapping of claims to source fact IDs for traceability.
+    /// Each claim in the summary with the labels of the facts it rests on.
     pub coverage: Vec<CoverageItem>,
-    /// Conflicts detected among source facts during synthesis.
+    /// Contradictions among the listed facts; empty if there are none.
     pub conflicts_detected: Vec<ConflictItem>,
 }
 
-/// A single claim in a summary with its source facts.
-///
-/// Used in SynthesisResponse to prove that every claim in the summary
-/// is traceable to at least one source fact.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One claim in the summary.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct CoverageItem {
-    /// Short description of the claim being made.
+    /// Short description of the claim.
     pub claim: String,
-    /// UUIDs of facts that support this claim.
-    pub source_fact_ids: Vec<Uuid>,
+    /// Labels of the facts supporting the claim, such as "F1".
+    pub source_fact_ids: Vec<String>,
 }
 
-/// A conflict detected during fact consolidation.
-///
-/// When the consolidation model identifies contradictions or temporal
-/// inconsistencies in source facts, it records them here for manual
-/// review rather than resolving them automatically.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A contradiction between listed facts.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ConflictItem {
-    /// Description of the conflict (e.g., "Fact A says X, Fact B says Y").
+    /// What conflicts, such as "F2 says X, F5 says Y".
     pub description: String,
-    /// UUIDs of the conflicting facts.
-    pub fact_ids: Vec<Uuid>,
+    /// Labels of the conflicting facts.
+    pub fact_ids: Vec<String>,
 }
 
 /// Result of a consolidation operation on a single cluster.

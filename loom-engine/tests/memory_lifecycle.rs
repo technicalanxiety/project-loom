@@ -1716,7 +1716,7 @@ mod lifecycle_state {
 
 mod cluster_selection {
     use super::*;
-    use loom_engine::db::entities::invalidate_entity_summaries;
+    use loom_engine::db::entities::{invalidate_entity_summaries, mark_consolidation_attempt};
     use loom_engine::worker::consolidator::identify_clusters;
 
     /// Insert `n` facts about `subject`, aged past the 48 h eligibility window.
@@ -1836,5 +1836,27 @@ mod cluster_selection {
             summary(&pool, &ns, *subject, facts).await;
         }
         assert_eq!(selected(&pool, &ns).await, vec![smallest]);
+    }
+
+    #[tokio::test]
+    async fn attempted_entity_goes_behind_the_rest_of_the_queue() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        // 21 entities, largest first; the largest one has been attempted.
+        let mut subjects = Vec::new();
+        for i in 0..21 {
+            let subject = entity(&pool, &ns, "Topic").await;
+            old_facts(&pool, &ns, subject, 5 + (20 - i)).await;
+            subjects.push(subject);
+        }
+        let (largest, smallest) = (subjects[0], subjects[20]);
+        mark_consolidation_attempt(&pool, largest)
+            .await
+            .expect("mark attempt");
+
+        let picked = selected(&pool, &ns).await;
+        assert_eq!(picked.len(), 20);
+        assert!(!picked.contains(&largest), "attempted entity kept its slot");
+        assert!(picked.contains(&smallest));
     }
 }

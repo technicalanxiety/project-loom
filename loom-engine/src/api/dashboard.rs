@@ -2724,7 +2724,7 @@ pub async fn handle_run_consolidation(
 ) -> Result<Json<serde_json::Value>, DashboardError> {
     let pools = state.pools.clone();
     let llm_client = state.llm_client.clone();
-    let synthesis_model = state.config.llm.extraction_model.clone();
+    let llm_config = state.config.llm.clone();
     let ns = namespace.clone();
 
     tokio::spawn(async move {
@@ -2733,9 +2733,9 @@ pub async fn handle_run_consolidation(
         match crate::worker::consolidator::run_consolidation_phase(
             pool,
             &llm_client,
+            &llm_config,
             &ns,
             5,
-            &synthesis_model,
         )
         .await
         {

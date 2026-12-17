@@ -39,27 +39,36 @@ configurable schedule (default: nightly at 02:00 per namespace).
    ≥ `consolidation_min_cluster` stable, non-superseded facts older than 48
    hours. An entity whose eligible facts are all cited by one active summary
    is skipped; it returns when it gains a fact or that summary is invalidated.
-   Cap at 20 entities per run, largest first, to bound LLM load; because
-   summarized entities drop out, the cap rotates through the backlog instead
-   of re-synthesizing the same 20 each night. Default minimum cluster size is
+   Cap at 20 entities per run to bound LLM load; because summarized entities
+   drop out, the cap rotates through the backlog instead of re-synthesizing
+   the same 20 each night. Entities never attempted come first, then the
+   least recently attempted (`loom_entities.consolidation_attempted_at`,
+   migration 027, stamped before every attempt), then the largest. An entity
+   whose synthesis keeps failing therefore goes to the back of the queue
+   rather than taking a slot every night. Default minimum cluster size is
    5 facts.
 
-2. **Synthesis.** For each cluster, call the offline LLM with a structured
-   prompt (`prompts/consolidation.txt`) that produces a single coherent
-   paragraph plus a coverage map — every claim in the summary must cite at
-   least one source fact ID. The prompt also requests a `conflicts_detected`
-   array; detected conflicts are recorded on the summary rather than silently
-   resolved.
+2. **Synthesis.** For each cluster, call the extraction model with the
+   system prompt `prompts/consolidation.txt` and a user message listing the
+   entity's facts. Output is schema-constrained (`SynthesisResponse`, as in
+   ADR-011): a single coherent paragraph plus a coverage map in which every
+   claim cites at least one fact. Facts are labelled `F1`…`Fn` in the prompt
+   and cited by label; the consolidator maps labels back to UUIDs. Copying
+   36-character UUIDs was error-prone, and one mistyped character failed the
+   guard twice (a stray citation and an uncited fact). The prompt also
+   requests a `conflicts_detected` array.
 
-3. **Hallucination guard.** After synthesis, every fact UUID cited in the
-   coverage map is cross-checked against the cluster's source fact IDs. Any
-   UUID not in the cluster causes the summary to be rejected with
+3. **Hallucination guard.** After synthesis, every fact label cited in the
+   coverage map is checked against the cluster's labels. Any label not in the
+   cluster causes the summary to be rejected with
    `ConsolidationError::HallucinatedFactReference`. The map must also cite
    every fact in the cluster; any left out cause rejection with
    `ConsolidationError::UncitedClusterFacts`, because the stored summary's
    `source_facts` is the whole cluster and recall suppresses all of them when
-   the summary is admitted. Either way the run logs the failure and moves to
-   the next cluster. The guard checks citations, not the paragraph: the model
+   the summary is admitted. Either way the run moves to the next cluster, and
+   its `loom_consolidation_log` row records the number of failed clusters and
+   the first failure's reason in `error_detail` (status `failed`), shown on
+   the dashboard's Consolidation page. The guard checks citations, not the paragraph: the model
    writes both, so a summary that cites only real facts can still misstate
    them.
 
@@ -69,8 +78,9 @@ configurable schedule (default: nightly at 02:00 per namespace).
    (migration 018) with full provenance: `source_facts` UUID array,
    `synthesis_model`, `synthesis_prompt_ver`, `contains_sole_source` flag, and
    `invalidated_at` (null until a source fact is superseded). A companion
-   `loom_summary_state` table carries the 768-dimensional embedding and access
-   tracking for warm-tier retrieval.
+   `loom_summary_state` table carries the 768-dimensional embedding (from the
+   configured embedding model, computed before anything is written) and
+   access tracking for warm-tier retrieval.
 
 5. **Invalidation.** When a source fact is superseded during online
    extraction (only facts on single-valued predicates are ever superseded;

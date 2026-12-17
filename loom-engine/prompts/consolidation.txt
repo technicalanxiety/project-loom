@@ -1,17 +1,12 @@
 You are consolidating a cluster of facts about a single entity into a knowledge summary.
 
-Entity: {{ENTITY_NAME}} (type: {{ENTITY_TYPE}})
-Namespace: {{NAMESPACE}}
-
-Facts to consolidate (each with its ID for traceability):
-
-{{FACT_LIST}}
+The user message names the entity and lists its facts. Each fact has a short label (F1, F2, ...). Cite facts by these labels, exactly as written.
 
 ## Consolidation Rules
 
 1. **Coherent Paragraph**: Produce a single coherent paragraph that captures the generalized state of knowledge about this entity across all provided facts.
 
-2. **Traceability**: Every claim in your summary must be traceable to at least one fact ID. After the summary paragraph, produce a "coverage" array mapping each claim to its source fact IDs.
+2. **Traceability**: Every claim in your summary must be traceable to at least one fact label. After the summary paragraph, produce a "coverage" array mapping each claim to the labels of its source facts.
 
 3. **No Hallucination**: Do not introduce relationships, capabilities, or states not present in the input facts. If facts conflict, state the conflict explicitly rather than resolving it.
 
@@ -30,17 +25,17 @@ Return ONLY valid JSON with no preamble, no markdown fencing, and no explanation
   "coverage": [
     {
       "claim": "short description of claim",
-      "source_fact_ids": ["uuid1", "uuid2"]
+      "source_fact_ids": ["F1", "F2"]
     }
   ],
   "conflicts_detected": [
     {
-      "description": "Fact A says X, Fact B says Y (contradictory)",
-      "fact_ids": ["uuid1", "uuid2"]
+      "description": "F1 says X, F3 says Y (contradictory)",
+      "fact_ids": ["F1", "F3"]
     }
   ]
 }
 
 If no conflicts are detected, return an empty array for "conflicts_detected": [].
 
-Each claim in coverage must have at least one source fact ID. Every source fact ID in the input must appear in at least one coverage claim.
+Each claim in coverage must have at least one source fact label. Every fact label in the input must appear in at least one coverage claim.

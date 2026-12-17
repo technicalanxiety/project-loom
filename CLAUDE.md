@@ -188,12 +188,17 @@ burned once by mocked tests passing while a prod migration was broken.
 - **Touching the consolidation pipeline or summaries?** Re-read
   [ADR-012](docs/adr/012-consolidation-and-active-forgetting.md). Key
   invariants: summaries are derived artifacts (not episode content — ADR-005
-  still applies); every claim in a synthesis must cite a source fact UUID from
-  the cluster (hallucination guard rejects uncited UUIDs); invalidated summaries
+  still applies); every claim in a synthesis must cite a fact from the
+  cluster by its prompt label (`F1`…`Fn`, mapped back to UUIDs in code; the
+  hallucination guard rejects unknown labels); invalidated summaries
   are soft-deleted after `summary_invalidation_ttl_days` (default 30), not
   immediately. The guard also rejects a summary that leaves any cluster
   fact uncited, because recall suppresses all of a summary's source facts
-  once it is admitted. Synthesis uses the configured `EXTRACTION_MODEL` —
+  once it is admitted. Synthesis is schema-constrained like extraction, summaries
+  are embedded with the embedding model, and an entity's previous summary is
+  invalidated when a new one is stored. Selection skips covered entities and
+  puts the least recently attempted first, so failures don't hold the
+  20-per-run cap. Synthesis uses the configured `EXTRACTION_MODEL` —
   don't hardcode model names. Per-namespace schedule, TTL and lifecycle
   knobs live in `loom_namespace_config` (migrations 018–020 and 024 added
   the columns); every namespace has a row, created by `insert_episode`

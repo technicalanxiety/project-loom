@@ -607,6 +607,15 @@ pub async fn invalidate_summaries_by_fact(
     Ok(result.rows_affected())
 }
 
+/// Record that consolidation is about to attempt a summary for an entity.
+pub async fn mark_consolidation_attempt(pool: &PgPool, entity_id: Uuid) -> Result<(), EntityError> {
+    sqlx::query("UPDATE loom_entities SET consolidation_attempted_at = now() WHERE id = $1")
+        .bind(entity_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Invalidate every active summary of an entity.
 ///
 /// Called before a re-synthesis stores the entity's new summary, so one

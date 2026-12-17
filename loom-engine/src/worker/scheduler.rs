@@ -278,14 +278,14 @@ pub fn start_scheduler(
 
     let consolidation_pool = pool.clone();
     let consolidation_llm = llm.clone();
-    let consolidation_model = llm_config.extraction_model.clone();
+    let consolidation_config = llm_config.clone();
     let consolidation_token = cancel_token.clone();
     let consolidation_handle = tokio::spawn(async move {
         run_every_tick("daily_consolidation", consolidation_token, move || {
             let p = consolidation_pool.clone();
             let l = consolidation_llm.clone();
-            let m = consolidation_model.clone();
-            async move { run_due_consolidations(&p, &l, &m).await }
+            let c = consolidation_config.clone();
+            async move { run_due_consolidations(&p, &l, &c).await }
         })
         .await;
     });
@@ -986,7 +986,7 @@ async fn query_duplicate_entity_pairs(
 async fn run_due_consolidations(
     pool: &PgPool,
     llm: &LlmClient,
-    synthesis_model: &str,
+    llm_config: &LlmConfig,
 ) -> Result<(), SchedulerError> {
     let namespaces = sqlx::query_as::<_, (String, Option<String>)>(
         "SELECT namespace, consolidation_schedule FROM loom_namespace_config ORDER BY namespace",
@@ -1007,7 +1007,7 @@ async fn run_due_consolidations(
                 DEFAULT_CONSOLIDATION_AT
             });
         let task = format!("consolidation:{namespace}");
-        let job = consolidate_namespace(pool, llm, synthesis_model, &namespace);
+        let job = consolidate_namespace(pool, llm, llm_config, &namespace);
         if let Err(e) = run_if_due(pool, &task, Schedule::Daily(time), job).await {
             tracing::warn!(namespace = %namespace, error = %e, "consolidation run failed");
         }
@@ -1021,7 +1021,7 @@ async fn run_due_consolidations(
 async fn consolidate_namespace(
     pool: &PgPool,
     llm: &LlmClient,
-    synthesis_model: &str,
+    llm_config: &LlmConfig,
     namespace: &str,
 ) -> Result<(), SchedulerError> {
     let (min_cluster_opt, procedure_ttl_opt, conflict_ttl_opt, summary_ttl) =
@@ -1044,8 +1044,7 @@ async fn consolidate_namespace(
     let conflict_ttl = conflict_ttl_opt.unwrap_or(60);
 
     // Run consolidation phase
-    match consolidator::run_consolidation_phase(pool, llm, namespace, min_cluster, synthesis_model)
-        .await
+    match consolidator::run_consolidation_phase(pool, llm, llm_config, namespace, min_cluster).await
     {
         Ok(log) => {
             if let Err(e) = crate::db::consolidation::insert_consolidation_log(pool, &log).await {

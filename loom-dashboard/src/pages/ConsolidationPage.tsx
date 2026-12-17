@@ -197,6 +197,7 @@ function ConsolidationRunRow({ run }: { run: ConsolidationRun }) {
       <td className="cell-num">{run.duration_ms ? `${run.duration_ms}ms` : '—'}</td>
       <td className="cell-muted" style={{ fontSize: '0.9em' }}>
         {details}
+        {run.error_detail && <div className="error">{run.error_detail}</div>}
       </td>
     </tr>
   );

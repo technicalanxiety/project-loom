@@ -5,14 +5,23 @@
 //! Runs on a scheduled basis (configurable per namespace) during off-peak hours.
 
 use pgvector::Vector;
+use schemars::schema_for;
 use sqlx::PgPool;
 use std::collections::HashSet;
 use std::time::Instant;
 use uuid::Uuid;
 
+use crate::config::LlmConfig;
 use crate::db::{consolidation, entities, procedures};
 use crate::llm::client::LlmClient;
+use crate::llm::embeddings::generate_embedding;
+use crate::llm::extraction::sanitize_schema_for_ollama;
 use crate::types::summary::{ConsolidationResult, CoverageItem, SynthesisResponse};
+
+const CONSOLIDATION_PROMPT: &str = include_str!("../../prompts/consolidation.txt");
+
+/// Recorded on each summary; bump when the prompt or its output contract changes.
+const CONSOLIDATION_PROMPT_VERSION: &str = "consolidation_v2";
 
 /// Errors that can occur during consolidation.
 #[derive(Debug, thiserror::Error)]
@@ -26,14 +35,14 @@ pub enum ConsolidationError {
     /// JSON parsing error.
     #[error("JSON parse error: {0}")]
     JsonParse(#[from] serde_json::Error),
-    /// Hallucination detected in synthesis.
-    #[error("summary references non-existent fact: {0}")]
-    HallucinatedFactReference(Uuid),
+    /// Synthesis cited a fact label that is not in the cluster.
+    #[error("summary cites unknown fact label: {0}")]
+    HallucinatedFactReference(String),
     /// Synthesis left cluster facts uncited. The summary would still suppress
     /// them at recall (it stores the whole cluster as `source_facts`), so they
     /// would vanish from packages without the summary saying anything about them.
     #[error("summary leaves {count} cluster fact(s) uncited, first: {first}")]
-    UncitedClusterFacts { count: usize, first: Uuid },
+    UncitedClusterFacts { count: usize, first: String },
 }
 
 /// A cluster of facts about a single entity ready for consolidation.
@@ -46,9 +55,9 @@ pub struct FactCluster {
     facts: Vec<FactWithText>,
 }
 
-/// A fact record with its full text (subject, predicate, object).
+/// A fact record with its full text (subject, predicate, object). Its UUID is
+/// the entry at the same index in [`FactCluster::fact_ids`].
 struct FactWithText {
-    id: Uuid,
     subject_name: String,
     predicate: String,
     object_name: String,
@@ -63,14 +72,18 @@ struct FactWithText {
 ///
 /// Called at the start of a consolidation cycle. Identifies entities with
 /// 5+ stable facts, synthesizes summaries via LLM, and stores results.
-/// `synthesis_model` is the configured extraction model: one model, one set
-/// of prompts to tune, and it is the one validated on this host.
+/// Synthesis uses the configured extraction model: one model, one set of
+/// prompts to tune, and it is the one validated on this host. Summaries are
+/// embedded with the configured embedding model, like every other artifact.
+///
+/// Clusters that fail synthesis are counted in `error_detail` with the first
+/// failure's reason, which marks the run `'failed'` in the log.
 pub async fn run_consolidation_phase(
     pool: &PgPool,
     llm: &LlmClient,
+    config: &LlmConfig,
     namespace: &str,
     min_cluster_size: i32,
-    synthesis_model: &str,
 ) -> Result<consolidation::NewConsolidationLog, ConsolidationError> {
     let start = Instant::now();
 
@@ -82,10 +95,17 @@ pub async fn run_consolidation_phase(
     let clusters_found = clusters.len() as i32;
     let mut summaries_created = 0;
     let mut summaries_refreshed = 0;
+    let mut failures = 0;
+    let mut first_failure: Option<String> = None;
 
-    // Synthesize summaries for each cluster
     for cluster in clusters {
-        match synthesize_cluster(pool, llm, &cluster, synthesis_model).await {
+        // Stamped before the attempt, so an entity that keeps failing moves
+        // behind the rest of the queue instead of taking a slot every night.
+        entities::mark_consolidation_attempt(pool, cluster.entity_id)
+            .await
+            .map_err(|e| ConsolidationError::Database(e.to_string()))?;
+
+        match synthesize_cluster(pool, llm, config, &cluster).await {
             Ok(ConsolidationResult::Created(_)) => {
                 summaries_created += 1;
             }
@@ -98,11 +118,17 @@ pub async fn run_consolidation_phase(
                     error = %e,
                     "failed to synthesize cluster"
                 );
+                failures += 1;
+                first_failure.get_or_insert_with(|| {
+                    format!("{} ({}): {e}", cluster.entity_name, cluster.entity_id)
+                });
             }
         }
     }
 
     let duration_ms = start.elapsed().as_millis() as i32;
+    let error_detail = first_failure
+        .map(|first| format!("{failures} of {clusters_found} clusters failed; first: {first}"));
 
     Ok(consolidation::NewConsolidationLog {
         namespace: namespace.to_string(),
@@ -113,7 +139,7 @@ pub async fn run_consolidation_phase(
         procedures_pruned: None,
         conflicts_resolved: None,
         summaries_invalidated: None,
-        error_detail: None,
+        error_detail,
         duration_ms: Some(duration_ms),
     })
 }
@@ -124,7 +150,8 @@ pub async fn run_consolidation_phase(
 /// eligible facts are not all covered by one active summary, largest first,
 /// at most 20 per run. A summarized entity drops out until it gains a fact or
 /// its summary is invalidated, so the cap rotates through every entity instead
-/// of re-synthesizing the same 20 each night.
+/// of re-synthesizing the same 20 each night. Never-attempted entities come
+/// first, then the least recently attempted, so failures go to the back.
 pub async fn identify_clusters(
     pool: &PgPool,
     namespace: &str,
@@ -140,7 +167,7 @@ pub async fn identify_clusters(
             AND f.superseded_by IS NULL
             AND f.created_at < now() - INTERVAL '48 hours'
         WHERE e.namespace = $1 AND e.deleted_at IS NULL
-        GROUP BY e.id, e.name, e.entity_type
+        GROUP BY e.id, e.name, e.entity_type, e.consolidation_attempted_at
         HAVING COUNT(f.id) >= $2
            AND NOT EXISTS (
                SELECT 1 FROM loom_summaries s
@@ -149,7 +176,7 @@ pub async fn identify_clusters(
                  AND s.invalidated_at IS NULL
                  AND s.source_facts @> array_agg(f.id)
            )
-        ORDER BY COUNT(f.id) DESC
+        ORDER BY e.consolidation_attempted_at ASC NULLS FIRST, COUNT(f.id) DESC
         LIMIT 20
         "#,
     )
@@ -185,8 +212,7 @@ pub async fn identify_clusters(
         let fact_ids: Vec<Uuid> = facts.iter().map(|(id, _, _, _, _)| *id).collect();
         let facts_with_text: Vec<FactWithText> = facts
             .into_iter()
-            .map(|(id, subj, pred, obj, status)| FactWithText {
-                id,
+            .map(|(_, subj, pred, obj, status)| FactWithText {
                 subject_name: subj,
                 predicate: pred,
                 object_name: obj,
@@ -209,57 +235,46 @@ pub async fn identify_clusters(
 
 /// Synthesize or refresh a knowledge summary for a fact cluster.
 ///
-/// Calls Ollama to consolidate facts, validates coverage, and upserts
-/// the summary record. Returns whether a new summary was created or an
-/// existing one was refreshed.
+/// Asks the extraction model for a schema-constrained summary, checks its
+/// coverage, embeds it, then replaces the entity's active summary. Every LLM
+/// call happens before any write, so a failed synthesis or embedding leaves
+/// the entity's stored state untouched and eligible for the next run.
 async fn synthesize_cluster(
     pool: &PgPool,
     llm: &LlmClient,
+    config: &LlmConfig,
     cluster: &FactCluster,
-    model: &str,
 ) -> Result<ConsolidationResult, ConsolidationError> {
-    // Format facts for prompt
-    let fact_list = cluster
-        .facts
-        .iter()
-        .map(|f| {
-            format!(
-                "- [{}] {} {} {} (evidence: {})",
-                f.id, f.subject_name, f.predicate, f.object_name, f.evidence_status
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let model = &config.extraction_model;
+    let user_prompt = format_cluster_prompt(cluster);
 
-    // Load and format consolidation prompt
-    let system_prompt = include_str!("../../prompts/consolidation.txt");
-    let user_prompt = format_consolidation_prompt(
-        &cluster.entity_name,
-        &cluster.entity_type,
-        &cluster.namespace,
-        &fact_list,
-    );
+    let mut schema = serde_json::to_value(schema_for!(SynthesisResponse))?;
+    sanitize_schema_for_ollama(&mut schema);
 
-    // Call LLM
     let response = llm
-        .call_llm(model, system_prompt, &user_prompt)
+        .call_llm_with_schema(
+            model,
+            CONSOLIDATION_PROMPT,
+            &user_prompt,
+            "consolidation",
+            &schema,
+        )
         .await
         .map_err(|e| ConsolidationError::Llm(e.to_string()))?;
 
     let synthesis: SynthesisResponse = serde_json::from_value(response)?;
 
-    validate_coverage(&synthesis.coverage, &cluster.fact_ids)?;
+    validate_coverage(&synthesis.coverage, cluster.fact_ids.len())?;
 
-    // All summaries start as "extracted" regardless of sole-source flagging.
-    let evidence_status = "extracted";
+    let embedding = generate_embedding(llm, config, &synthesis.summary_text)
+        .await
+        .map_err(|e| ConsolidationError::Llm(e.to_string()))?;
 
     let contains_sole_source = cluster
         .facts
         .iter()
         .any(|f| f.evidence_status == "sole_source_flagged");
-
-    // Clone summary text before moving into NewSummary
-    let summary_text = synthesis.summary_text.clone();
+    let token_count = estimate_tokens(&synthesis.summary_text);
 
     // Retire the entity's previous summary before storing its replacement.
     // In this order, a failed insert leaves the entity with no active summary,
@@ -275,27 +290,26 @@ async fn synthesize_cluster(
             subject_entity_id: cluster.entity_id,
             summary_text: synthesis.summary_text,
             source_facts: cluster.fact_ids.clone(),
-            evidence_status: evidence_status.to_string(),
+            // All summaries start as "extracted" regardless of sole-source flagging.
+            evidence_status: "extracted".to_string(),
             contains_sole_source,
-            synthesis_model: model.to_string(),
-            synthesis_prompt_ver: "consolidation_v1".to_string(),
+            synthesis_model: model.clone(),
+            synthesis_prompt_ver: CONSOLIDATION_PROMPT_VERSION.to_string(),
         },
     )
     .await
     .map_err(|e| ConsolidationError::Database(e.to_string()))?;
 
-    // Embed and store state
-    let embedding_vec = llm
-        .call_embeddings(model, &summary_text)
-        .await
-        .map_err(|e| ConsolidationError::Llm(e.to_string()))?;
-    let embedding = Vector::from(embedding_vec);
-
-    let token_count = estimate_tokens(&summary_text);
-
-    entities::update_summary_state(pool, summary.id, Some(&embedding), token_count, 0, None)
-        .await
-        .map_err(|e| ConsolidationError::Database(e.to_string()))?;
+    entities::update_summary_state(
+        pool,
+        summary.id,
+        Some(&Vector::from(embedding)),
+        token_count,
+        0,
+        None,
+    )
+    .await
+    .map_err(|e| ConsolidationError::Database(e.to_string()))?;
 
     if replaced > 0 {
         Ok(ConsolidationResult::Refreshed(summary.id))
@@ -420,20 +434,44 @@ async fn delete_long_invalidated_summaries(
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Format the consolidation prompt with cluster details.
-fn format_consolidation_prompt(
-    entity_name: &str,
-    entity_type: &str,
-    namespace: &str,
-    fact_list: &str,
-) -> String {
-    let template = include_str!("../../prompts/consolidation.txt");
+/// The label the prompt gives the fact at `index` in the cluster: F1, F2, ...
+fn fact_label(index: usize) -> String {
+    format!("F{}", index + 1)
+}
 
-    template
-        .replace("{{ENTITY_NAME}}", entity_name)
-        .replace("{{ENTITY_TYPE}}", entity_type)
-        .replace("{{NAMESPACE}}", namespace)
-        .replace("{{FACT_LIST}}", fact_list)
+/// Index into the cluster's facts for a label the model cited.
+///
+/// Tolerates surrounding whitespace and a lowercase "f"; anything else is
+/// treated as a citation of a fact outside the cluster.
+fn label_index(label: &str, fact_count: usize) -> Option<usize> {
+    let n: usize = label.trim().strip_prefix(['F', 'f'])?.parse().ok()?;
+    (1..=fact_count).contains(&n).then(|| n - 1)
+}
+
+/// The user message for synthesizing one cluster: the entity and its facts,
+/// each under the short label the model cites it by.
+fn format_cluster_prompt(cluster: &FactCluster) -> String {
+    let facts = cluster
+        .facts
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            format!(
+                "{}: {} {} {} (evidence: {})",
+                fact_label(i),
+                f.subject_name,
+                f.predicate,
+                f.object_name,
+                f.evidence_status
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    format!(
+        "Entity: {} (type: {})\nNamespace: {}\n\nFacts:\n{facts}",
+        cluster.entity_name, cluster.entity_type, cluster.namespace
+    )
 }
 
 /// Check that the coverage map cites only cluster facts, and cites all of them.
@@ -442,26 +480,20 @@ fn format_consolidation_prompt(
 /// passing map does not prove the paragraph is faithful to its facts.
 fn validate_coverage(
     coverage: &[CoverageItem],
-    cluster_fact_ids: &[Uuid],
+    fact_count: usize,
 ) -> Result<(), ConsolidationError> {
-    let cited: HashSet<Uuid> = coverage
-        .iter()
-        .flat_map(|item| item.source_fact_ids.iter().copied())
-        .collect();
-
-    if let Some(stray) = cited.iter().find(|id| !cluster_fact_ids.contains(id)) {
-        return Err(ConsolidationError::HallucinatedFactReference(*stray));
+    let mut cited = HashSet::new();
+    for label in coverage.iter().flat_map(|item| &item.source_fact_ids) {
+        let index = label_index(label, fact_count)
+            .ok_or_else(|| ConsolidationError::HallucinatedFactReference(label.clone()))?;
+        cited.insert(index);
     }
 
-    let uncited: Vec<Uuid> = cluster_fact_ids
-        .iter()
-        .copied()
-        .filter(|id| !cited.contains(id))
-        .collect();
+    let uncited: Vec<usize> = (0..fact_count).filter(|i| !cited.contains(i)).collect();
     if let Some(&first) = uncited.first() {
         return Err(ConsolidationError::UncitedClusterFacts {
             count: uncited.len(),
-            first,
+            first: fact_label(first),
         });
     }
 
@@ -477,44 +509,126 @@ fn estimate_tokens(text: &str) -> i32 {
 mod tests {
     use super::*;
 
-    fn item(ids: &[Uuid]) -> CoverageItem {
+    fn item(labels: &[&str]) -> CoverageItem {
         CoverageItem {
             claim: "claim".to_string(),
-            source_fact_ids: ids.to_vec(),
+            source_fact_ids: labels.iter().map(|l| l.to_string()).collect(),
         }
     }
 
     #[test]
     fn full_coverage_passes() {
-        let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        let coverage = [item(&[a, b]), item(&[b, c])];
-        assert!(validate_coverage(&coverage, &[a, b, c]).is_ok());
+        let coverage = [item(&["F1", "F2"]), item(&["F2", "F3"])];
+        assert!(validate_coverage(&coverage, 3).is_ok());
     }
 
     #[test]
-    fn stray_citation_is_rejected() {
-        let (a, stray) = (Uuid::new_v4(), Uuid::new_v4());
-        let err = validate_coverage(&[item(&[a, stray])], &[a]).unwrap_err();
-        assert!(matches!(err, ConsolidationError::HallucinatedFactReference(id) if id == stray));
+    fn label_whitespace_and_case_are_tolerated() {
+        assert!(validate_coverage(&[item(&[" f1", "F2 "])], 2).is_ok());
+    }
+
+    #[test]
+    fn label_outside_the_cluster_is_rejected() {
+        for stray in [
+            "F3",
+            "F0",
+            "3",
+            "Fx",
+            "550e8400-e29b-41d4-a716-446655440000",
+        ] {
+            let err = validate_coverage(&[item(&["F1", "F2", stray])], 2).unwrap_err();
+            assert!(
+                matches!(&err, ConsolidationError::HallucinatedFactReference(l) if l == stray),
+                "{stray}: {err}"
+            );
+        }
     }
 
     #[test]
     fn uncited_cluster_fact_is_rejected() {
-        let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        let err = validate_coverage(&[item(&[a])], &[a, b, c]).unwrap_err();
+        let err = validate_coverage(&[item(&["F1"])], 3).unwrap_err();
         assert!(matches!(
             err,
-            ConsolidationError::UncitedClusterFacts { count: 2, first } if first == b
+            ConsolidationError::UncitedClusterFacts { count: 2, first } if first == "F2"
         ));
     }
 
     #[test]
     fn empty_coverage_is_rejected() {
-        let a = Uuid::new_v4();
-        let err = validate_coverage(&[], &[a]).unwrap_err();
+        let err = validate_coverage(&[], 1).unwrap_err();
         assert!(matches!(
             err,
             ConsolidationError::UncitedClusterFacts { count: 1, .. }
         ));
+    }
+
+    #[test]
+    fn prompt_labels_facts_in_cluster_order() {
+        let fact = |predicate: &str| FactWithText {
+            subject_name: "Loom".to_string(),
+            predicate: predicate.to_string(),
+            object_name: "Postgres".to_string(),
+            evidence_status: "extracted".to_string(),
+        };
+        let facts = vec![fact("uses"), fact("stores_in")];
+        let cluster = FactCluster {
+            entity_id: Uuid::new_v4(),
+            entity_name: "Loom".to_string(),
+            entity_type: "project".to_string(),
+            namespace: "ns".to_string(),
+            fact_ids: vec![Uuid::new_v4(), Uuid::new_v4()],
+            facts,
+        };
+        let prompt = format_cluster_prompt(&cluster);
+        assert!(prompt.contains("F1: Loom uses Postgres (evidence: extracted)"));
+        assert!(prompt.contains("F2: Loom stores_in Postgres"));
+        assert!(!prompt.contains(&cluster.fact_ids[0].to_string()));
+    }
+
+    // The grammar forbids omitted keys, so the schema must list every key the
+    // prompt example shows, in the same order (ADR-011).
+    #[test]
+    fn schema_keys_match_the_prompt_example_in_order() {
+        let mut schema = serde_json::to_value(schema_for!(SynthesisResponse)).unwrap();
+        sanitize_schema_for_ollama(&mut schema);
+        let keys = |v: &serde_json::Value| -> Vec<String> {
+            v["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect()
+        };
+        assert_eq!(
+            keys(&schema),
+            ["summary_text", "coverage", "conflicts_detected"]
+        );
+        assert_eq!(
+            keys(&schema["definitions"]["CoverageItem"]),
+            ["claim", "source_fact_ids"]
+        );
+        assert_eq!(
+            keys(&schema["definitions"]["ConflictItem"]),
+            ["description", "fact_ids"]
+        );
+
+        // The rules above the example also mention "coverage" and
+        // "conflicts_detected", so search the example only.
+        let example = &CONSOLIDATION_PROMPT[CONSOLIDATION_PROMPT.find("{\n").unwrap()..];
+        let order = |keys: &[&str]| -> Vec<usize> {
+            keys.iter()
+                .map(|k| example.find(&format!("\"{k}\"")).unwrap())
+                .collect()
+        };
+        let positions = order(&[
+            "summary_text",
+            "coverage",
+            "claim",
+            "source_fact_ids",
+            "conflicts_detected",
+            "description",
+            "fact_ids",
+        ]);
+        assert!(positions.windows(2).all(|w| w[0] < w[1]), "{positions:?}");
     }
 }

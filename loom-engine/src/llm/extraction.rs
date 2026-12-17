@@ -343,7 +343,7 @@ fn deserialize_response<T: serde::de::DeserializeOwned>(
 ///   option.
 ///
 /// Recursively walks the schema and rewrites in place.
-fn sanitize_schema_for_ollama(value: &mut serde_json::Value) {
+pub(crate) fn sanitize_schema_for_ollama(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(map) => {
             map.remove("$schema");
