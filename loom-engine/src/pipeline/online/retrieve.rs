@@ -21,12 +21,14 @@
 //! | Profile              | Description                                      |
 //! |----------------------|--------------------------------------------------|
 //! | `FactLookup`         | Semantic facts matching query                    |
-//! | `EpisodeRecall`      | Recent episodes by relevance + recency           |
+//! | `PassageSearch`      | Verbatim episode passages, vector + full text    |
 //! | `GraphNeighborhood`  | Related entities via graph traversal              |
 //! | `ProcedureAssist`    | High-confidence behavioral patterns              |
 //!
-//! `ProcedureAssist` is not mapped to any task class. Like summary lookup it
-//! runs for every query outside the profile cap; see [`execute_profiles`].
+//! `PassageSearch` and `ProcedureAssist` are not mapped to any task class.
+//! Like summary lookup they run for every query outside the profile cap;
+//! see [`execute_profiles`]. Passages run always so classification can never
+//! keep the source text out of a package (ADR-017).
 
 use std::collections::HashSet;
 
@@ -57,8 +59,9 @@ const MAX_PROFILES: usize = 3;
 pub enum RetrievalProfile {
     /// Semantic fact lookup — filters current facts by vector similarity.
     FactLookup,
-    /// Episode recall — recent episodes ranked by relevance + recency.
-    EpisodeRecall,
+    /// Passage search — verbatim episode passages by vector similarity and
+    /// full-text match (ADR-017).
+    PassageSearch,
     /// Graph neighborhood — entity traversal via `loom_traverse`.
     GraphNeighborhood,
     /// Procedure assist — high-confidence behavioral patterns.
@@ -69,7 +72,7 @@ impl std::fmt::Display for RetrievalProfile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {
             Self::FactLookup => "fact_lookup",
-            Self::EpisodeRecall => "episode_recall",
+            Self::PassageSearch => "passage_search",
             Self::GraphNeighborhood => "graph_neighborhood",
             Self::ProcedureAssist => "procedure_assist",
         };
@@ -87,25 +90,22 @@ impl std::fmt::Display for RetrievalProfile {
 ///
 /// | Task Class     | Profiles                              |
 /// |----------------|---------------------------------------|
-/// | Debug          | GraphNeighborhood, EpisodeRecall      |
+/// | Debug          | GraphNeighborhood, FactLookup         |
 /// | Architecture   | FactLookup, GraphNeighborhood         |
-/// | Compliance     | EpisodeRecall, FactLookup             |
+/// | Compliance     | FactLookup                            |
 /// | Writing        | FactLookup                            |
 /// | Chat           | FactLookup                            |
 pub fn profiles_for_class(class: &TaskClass) -> Vec<RetrievalProfile> {
     match class {
         TaskClass::Debug => vec![
             RetrievalProfile::GraphNeighborhood,
-            RetrievalProfile::EpisodeRecall,
+            RetrievalProfile::FactLookup,
         ],
         TaskClass::Architecture => vec![
             RetrievalProfile::FactLookup,
             RetrievalProfile::GraphNeighborhood,
         ],
-        TaskClass::Compliance => vec![
-            RetrievalProfile::EpisodeRecall,
-            RetrievalProfile::FactLookup,
-        ],
+        TaskClass::Compliance => vec![RetrievalProfile::FactLookup],
         TaskClass::Writing => vec![RetrievalProfile::FactLookup],
         TaskClass::Chat => vec![RetrievalProfile::FactLookup],
     }
@@ -131,7 +131,6 @@ pub fn profiles_for_class(class: &TaskClass) -> Vec<RetrievalProfile> {
 /// let profiles = merge_profiles(&TaskClass::Debug, Some(&TaskClass::Architecture));
 /// assert_eq!(profiles, vec![
 ///     RetrievalProfile::GraphNeighborhood,
-///     RetrievalProfile::EpisodeRecall,
 ///     RetrievalProfile::FactLookup,
 /// ]);
 /// assert!(profiles.len() <= 3);
@@ -196,7 +195,7 @@ pub enum RetrievalError {
 pub enum MemoryType {
     /// A semantic fact (subject-predicate-object triple).
     Semantic,
-    /// An episodic memory (raw episode record).
+    /// A verbatim passage of an episode.
     Episodic,
     /// A graph traversal result (entity + connecting fact).
     Graph,
@@ -237,7 +236,7 @@ pub struct RetrievalCandidate {
     pub payload: CandidatePayload,
     /// Effective ingestion mode for ranking's provenance coefficient.
     ///
-    /// For episode candidates this is the episode's own mode. For fact
+    /// For passage candidates this is the episode's own mode. For fact
     /// candidates it is the highest-authority mode across the fact's
     /// `source_episodes` (live_mcp_capture > user_authored_seed >
     /// vendor_import). `None` is treated as neutral (no coefficient
@@ -253,8 +252,8 @@ pub struct RetrievalCandidate {
 pub enum CandidatePayload {
     /// A fact from the `fact_lookup` profile.
     Fact(FactCandidate),
-    /// An episode from the `episode_recall` profile.
-    Episode(EpisodeCandidate),
+    /// A verbatim episode passage from the `passage_search` profile.
+    Passage(PassageCandidate),
     /// A graph traversal result from the `graph_neighborhood` profile.
     Graph(GraphCandidate),
     /// A procedure from the `procedure_assist` profile.
@@ -282,9 +281,12 @@ pub struct FactCandidate {
     pub salience: f64,
 }
 
-/// Payload for an episode candidate.
+/// Payload for a passage candidate. The candidate's id is the passage id.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EpisodeCandidate {
+pub struct PassageCandidate {
+    pub episode_id: Uuid,
+    /// Position of the passage within its episode.
+    pub seq: i32,
     pub source: String,
     pub content: String,
     pub occurred_at: chrono::DateTime<Utc>,
@@ -589,93 +591,106 @@ struct FactWithScore {
 }
 
 // ---------------------------------------------------------------------------
-// 10.4 — episode_recall retrieval profile
+// 10.4 — passage_search retrieval profile (ADR-017)
 // ---------------------------------------------------------------------------
 
-/// Maximum number of episode candidates returned by the `episode_recall` profile.
-const EPISODE_RECALL_LIMIT: i64 = 10;
+/// Passages taken from each of the vector and full-text arms before fusion.
+const PASSAGE_ARM_LIMIT: i64 = 30;
 
-/// Recency half-life in days for the episode recall weighting.
-///
-/// Episodes older than this many days receive half the recency bonus.
-const RECENCY_HALF_LIFE_DAYS: f64 = 30.0;
+/// Passage candidates returned after fusion.
+const PASSAGE_LIMIT: i64 = 12;
 
-/// Execute the `episode_recall` retrieval profile.
+/// Reciprocal rank fusion constant: a passage at rank `r` in an arm
+/// contributes `1 / (RRF_K + r)`.
+const RRF_K: i64 = 60;
+
+/// Execute the `passage_search` retrieval profile.
 ///
-/// Filters to non-deleted episodes in the given namespace. Ranks by cosine
-/// similarity to the query embedding with a recency weighting that favors
-/// recent `occurred_at` timestamps.
-///
-/// Returns up to 10 episode candidates.
-pub async fn execute_episode_recall(
+/// Two arms over the namespace's passages: nearest by cosine distance to the
+/// query embedding, and best full-text matches for any of the query's terms
+/// (an OR query, since a question rarely repeats every word of its answer).
+/// Reciprocal rank fusion picks the passages; each candidate's score is its
+/// cosine similarity, the same scale fact lookup uses, so the ranker compares
+/// passages and facts like for like. Passages of soft-deleted episodes are
+/// skipped.
+pub async fn execute_passage_search(
     pool: &PgPool,
     query_embedding: &Vector,
+    query: &str,
     namespace: &str,
 ) -> Result<Vec<RetrievalCandidate>, RetrievalError> {
-    let rows = sqlx::query_as::<_, EpisodeWithScore>(
+    let rows = sqlx::query_as::<_, PassageRow>(
         r#"
-        SELECT id, source, content, occurred_at, namespace, ingestion_mode,
-               1.0 - (embedding <=> $1::vector) AS similarity
-        FROM loom_episodes
-        WHERE namespace = $2
-          AND deleted_at IS NULL
-          AND embedding IS NOT NULL
-        ORDER BY embedding <=> $1::vector ASC
-        LIMIT $3
+        WITH q AS (
+            SELECT NULLIF(replace(plainto_tsquery('english', $3)::text, '&', '|'), '')::tsquery AS tsq
+        ),
+        vec AS (
+            SELECT p.id, row_number() OVER (ORDER BY p.embedding <=> $1::vector) AS r
+            FROM loom_episode_passages p
+            WHERE p.namespace = $2
+            ORDER BY p.embedding <=> $1::vector
+            LIMIT $4
+        ),
+        fts AS (
+            SELECT p.id, row_number() OVER (ORDER BY ts_rank_cd(p.tsv, q.tsq) DESC) AS r
+            FROM loom_episode_passages p, q
+            WHERE p.namespace = $2 AND p.tsv @@ q.tsq
+            ORDER BY ts_rank_cd(p.tsv, q.tsq) DESC
+            LIMIT $4
+        ),
+        fused AS (
+            SELECT id, SUM(1.0 / ($6 + r)) AS rrf
+            FROM (SELECT id, r FROM vec UNION ALL SELECT id, r FROM fts) arms
+            GROUP BY id
+        )
+        SELECT p.id, p.episode_id, p.seq, p.content,
+               e.source, e.occurred_at, e.namespace, e.ingestion_mode,
+               1.0 - (p.embedding <=> $1::vector) AS similarity
+        FROM fused f
+        JOIN loom_episode_passages p ON p.id = f.id
+        JOIN loom_episodes e ON e.id = p.episode_id
+        WHERE e.deleted_at IS NULL
+        ORDER BY f.rrf DESC
+        LIMIT $5
         "#,
     )
     .bind(query_embedding)
     .bind(namespace)
-    .bind(EPISODE_RECALL_LIMIT)
+    .bind(query)
+    .bind(PASSAGE_ARM_LIMIT)
+    .bind(PASSAGE_LIMIT)
+    .bind(RRF_K)
     .fetch_all(pool)
     .await?;
 
-    let now = Utc::now();
-    let candidates = rows
+    Ok(rows
         .into_iter()
-        .map(|row| {
-            let similarity = row.similarity;
-            let recency = compute_recency_weight(row.occurred_at, now);
-            // Blend: 70% similarity + 30% recency.
-            let score = (similarity * 0.7 + recency * 0.3).min(1.0);
-
-            let provenance_mode = row.ingestion_mode.parse::<IngestionMode>().ok();
-
-            RetrievalCandidate {
-                id: row.id,
-                score,
-                source_profile: RetrievalProfile::EpisodeRecall,
-                memory_type: MemoryType::Episodic,
-                payload: CandidatePayload::Episode(EpisodeCandidate {
-                    source: row.source,
-                    content: row.content,
-                    occurred_at: row.occurred_at,
-                    namespace: row.namespace,
-                }),
-                provenance_mode,
-            }
+        .map(|row| RetrievalCandidate {
+            id: row.id,
+            score: row.similarity.clamp(0.0, 1.0),
+            source_profile: RetrievalProfile::PassageSearch,
+            memory_type: MemoryType::Episodic,
+            provenance_mode: row.ingestion_mode.parse::<IngestionMode>().ok(),
+            payload: CandidatePayload::Passage(PassageCandidate {
+                episode_id: row.episode_id,
+                seq: row.seq,
+                source: row.source,
+                content: row.content,
+                occurred_at: row.occurred_at,
+                namespace: row.namespace,
+            }),
         })
-        .collect();
-
-    Ok(candidates)
+        .collect())
 }
 
-/// Compute a recency weight in `[0.0, 1.0]` using exponential decay.
-///
-/// Recent episodes score close to 1.0; episodes older than
-/// [`RECENCY_HALF_LIFE_DAYS`] score below 0.5.
-fn compute_recency_weight(occurred_at: chrono::DateTime<Utc>, now: chrono::DateTime<Utc>) -> f64 {
-    let age_days = (now - occurred_at).num_hours().max(0) as f64 / 24.0;
-    let decay = (-age_days * (2.0_f64.ln()) / RECENCY_HALF_LIFE_DAYS).exp();
-    decay.clamp(0.0, 1.0)
-}
-
-/// Internal row type for the episode_recall query.
+/// Internal row type for the passage_search query.
 #[derive(Debug, sqlx::FromRow)]
-struct EpisodeWithScore {
+struct PassageRow {
     id: Uuid,
-    source: String,
+    episode_id: Uuid,
+    seq: i32,
     content: String,
+    source: String,
     occurred_at: chrono::DateTime<Utc>,
     namespace: String,
     ingestion_mode: String,
@@ -979,6 +994,7 @@ pub async fn execute_profiles(
     pool: &PgPool,
     profiles: &[RetrievalProfile],
     query_embedding: &Vector,
+    query: &str,
     namespace: &str,
     query_terms: &[String],
     task_class: &TaskClass,
@@ -988,14 +1004,15 @@ pub async fn execute_profiles(
     // Prepare futures for each active profile. We use Option to handle
     // profiles that may not be in the active set.
     let run_fact_lookup = profiles.contains(&RetrievalProfile::FactLookup);
-    let run_episode_recall = profiles.contains(&RetrievalProfile::EpisodeRecall);
     let run_graph_neighborhood = profiles.contains(&RetrievalProfile::GraphNeighborhood);
 
     // Execute all active profiles in parallel with per-profile timeouts.
-    // Summaries and procedures are looked up for every task class, alongside
-    // whichever profiles run, so each class's summary and procedural weights
-    // actually apply; they do not take a profile slot (ADR-012).
-    let (fact_result, episode_result, graph_result, procedure_result, summary_result) = tokio::join!(
+    // Passages, summaries and procedures are looked up for every task class,
+    // alongside whichever profiles run; they do not take a profile slot.
+    // Passages always run so the source text can reach every package
+    // (ADR-017); summaries and procedures so each class's weights for them
+    // actually apply (ADR-012).
+    let (fact_result, passage_result, graph_result, procedure_result, summary_result) = tokio::join!(
         async {
             if run_fact_lookup {
                 let t = std::time::Instant::now();
@@ -1021,28 +1038,24 @@ pub async fn execute_profiles(
             }
         },
         async {
-            if run_episode_recall {
-                let t = std::time::Instant::now();
-                let res = tokio::time::timeout(
-                    PROFILE_TIMEOUT,
-                    execute_episode_recall(pool, query_embedding, namespace),
-                )
-                .await;
-                let res = match res {
-                    Ok(inner) => inner,
-                    Err(_) => {
-                        tracing::warn!(
-                            profile = "episode_recall",
-                            timeout_secs = PROFILE_TIMEOUT.as_secs(),
-                            "profile execution timed out, continuing with other profiles"
-                        );
-                        Err(RetrievalError::Timeout("episode_recall timed out".into()))
-                    }
-                };
-                Some((res, t.elapsed()))
-            } else {
-                None
-            }
+            let t = std::time::Instant::now();
+            let res = tokio::time::timeout(
+                PROFILE_TIMEOUT,
+                execute_passage_search(pool, query_embedding, query, namespace),
+            )
+            .await;
+            let res = match res {
+                Ok(inner) => inner,
+                Err(_) => {
+                    tracing::warn!(
+                        profile = "passage_search",
+                        timeout_secs = PROFILE_TIMEOUT.as_secs(),
+                        "profile execution timed out, continuing with other profiles"
+                    );
+                    Err(RetrievalError::Timeout("passage_search timed out".into()))
+                }
+            };
+            Some((res, t.elapsed()))
         },
         async {
             if run_graph_neighborhood {
@@ -1138,7 +1151,7 @@ pub async fn execute_profiles(
     }
 
     collect_profile!(fact_result, RetrievalProfile::FactLookup);
-    collect_profile!(episode_result, RetrievalProfile::EpisodeRecall);
+    collect_profile!(passage_result, RetrievalProfile::PassageSearch);
     collect_profile!(graph_result, RetrievalProfile::GraphNeighborhood);
     collect_profile!(procedure_result, RetrievalProfile::ProcedureAssist);
 
@@ -1202,7 +1215,7 @@ mod tests {
             profiles,
             vec![
                 RetrievalProfile::GraphNeighborhood,
-                RetrievalProfile::EpisodeRecall,
+                RetrievalProfile::FactLookup,
             ]
         );
     }
@@ -1222,13 +1235,7 @@ mod tests {
     #[test]
     fn compliance_profiles() {
         let profiles = profiles_for_class(&TaskClass::Compliance);
-        assert_eq!(
-            profiles,
-            vec![
-                RetrievalProfile::EpisodeRecall,
-                RetrievalProfile::FactLookup,
-            ]
-        );
+        assert_eq!(profiles, vec![RetrievalProfile::FactLookup]);
     }
 
     #[test]
@@ -1252,22 +1259,20 @@ mod tests {
             profiles,
             vec![
                 RetrievalProfile::GraphNeighborhood,
-                RetrievalProfile::EpisodeRecall,
+                RetrievalProfile::FactLookup,
             ]
         );
     }
 
     #[test]
     fn merge_debug_and_architecture() {
-        // Debug: [GraphNeighborhood, EpisodeRecall]
+        // Debug: [GraphNeighborhood, FactLookup]
         // Architecture: [FactLookup, GraphNeighborhood]
-        // Merged: [GraphNeighborhood, EpisodeRecall, FactLookup] (3 — at cap)
         let profiles = merge_profiles(&TaskClass::Debug, Some(&TaskClass::Architecture));
         assert_eq!(
             profiles,
             vec![
                 RetrievalProfile::GraphNeighborhood,
-                RetrievalProfile::EpisodeRecall,
                 RetrievalProfile::FactLookup,
             ]
         );
@@ -1276,29 +1281,25 @@ mod tests {
     #[test]
     fn merge_architecture_and_debug() {
         // Architecture: [FactLookup, GraphNeighborhood]
-        // Debug: [GraphNeighborhood, EpisodeRecall]
-        // Merged: [FactLookup, GraphNeighborhood, EpisodeRecall] (3 — at cap)
+        // Debug: [GraphNeighborhood, FactLookup]
         let profiles = merge_profiles(&TaskClass::Architecture, Some(&TaskClass::Debug));
         assert_eq!(
             profiles,
             vec![
                 RetrievalProfile::FactLookup,
                 RetrievalProfile::GraphNeighborhood,
-                RetrievalProfile::EpisodeRecall,
             ]
         );
     }
 
     #[test]
     fn merge_compliance_and_debug() {
-        // Compliance: [EpisodeRecall, FactLookup]
-        // Debug: [GraphNeighborhood, EpisodeRecall]
-        // Merged: [EpisodeRecall, FactLookup, GraphNeighborhood] (3 — at cap)
+        // Compliance: [FactLookup]
+        // Debug: [GraphNeighborhood, FactLookup]
         let profiles = merge_profiles(&TaskClass::Compliance, Some(&TaskClass::Debug));
         assert_eq!(
             profiles,
             vec![
-                RetrievalProfile::EpisodeRecall,
                 RetrievalProfile::FactLookup,
                 RetrievalProfile::GraphNeighborhood,
             ]
@@ -1308,16 +1309,9 @@ mod tests {
     #[test]
     fn merge_writing_and_compliance() {
         // Writing: [FactLookup]
-        // Compliance: [EpisodeRecall, FactLookup]
-        // Merged: [FactLookup, EpisodeRecall] (2 — under cap)
+        // Compliance: [FactLookup]
         let profiles = merge_profiles(&TaskClass::Writing, Some(&TaskClass::Compliance));
-        assert_eq!(
-            profiles,
-            vec![
-                RetrievalProfile::FactLookup,
-                RetrievalProfile::EpisodeRecall,
-            ]
-        );
+        assert_eq!(profiles, vec![RetrievalProfile::FactLookup]);
     }
 
     #[test]
@@ -1336,7 +1330,7 @@ mod tests {
             profiles,
             vec![
                 RetrievalProfile::GraphNeighborhood,
-                RetrievalProfile::EpisodeRecall,
+                RetrievalProfile::FactLookup,
             ]
         );
     }
@@ -1422,8 +1416,8 @@ mod tests {
     fn retrieval_profile_display() {
         assert_eq!(RetrievalProfile::FactLookup.to_string(), "fact_lookup");
         assert_eq!(
-            RetrievalProfile::EpisodeRecall.to_string(),
-            "episode_recall"
+            RetrievalProfile::PassageSearch.to_string(),
+            "passage_search"
         );
         assert_eq!(
             RetrievalProfile::GraphNeighborhood.to_string(),
@@ -1451,7 +1445,7 @@ mod tests {
     fn all_profiles_serde_roundtrip() {
         let profiles = [
             RetrievalProfile::FactLookup,
-            RetrievalProfile::EpisodeRecall,
+            RetrievalProfile::PassageSearch,
             RetrievalProfile::GraphNeighborhood,
             RetrievalProfile::ProcedureAssist,
         ];
@@ -1496,32 +1490,6 @@ mod tests {
         ];
         let boost = compute_entity_name_boost("Rust SQL", "PostgreSQL", &terms);
         assert!(boost <= 0.1 + f64::EPSILON);
-    }
-
-    // -- recency weight -----------------------------------------------------
-
-    #[test]
-    fn recency_weight_now_is_one() {
-        let now = Utc::now();
-        let weight = compute_recency_weight(now, now);
-        assert!((weight - 1.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn recency_weight_half_life() {
-        let now = Utc::now();
-        let half_life_ago = now - chrono::Duration::days(RECENCY_HALF_LIFE_DAYS as i64);
-        let weight = compute_recency_weight(half_life_ago, now);
-        // Should be approximately 0.5.
-        assert!((weight - 0.5).abs() < 0.05, "expected ~0.5, got {weight}");
-    }
-
-    #[test]
-    fn recency_weight_very_old_is_near_zero() {
-        let now = Utc::now();
-        let old = now - chrono::Duration::days(365);
-        let weight = compute_recency_weight(old, now);
-        assert!(weight < 0.01, "expected near 0, got {weight}");
     }
 
     // -- memory type display ------------------------------------------------
@@ -1572,9 +1540,11 @@ mod tests {
         let candidate = RetrievalCandidate {
             id: Uuid::new_v4(),
             score: 0.72,
-            source_profile: RetrievalProfile::EpisodeRecall,
+            source_profile: RetrievalProfile::PassageSearch,
             memory_type: MemoryType::Episodic,
-            payload: CandidatePayload::Episode(EpisodeCandidate {
+            payload: CandidatePayload::Passage(PassageCandidate {
+                episode_id: Uuid::new_v4(),
+                seq: 0,
                 source: "claude-code".to_string(),
                 content: "Discussed APIM auth flow".to_string(),
                 occurred_at: Utc::now(),
@@ -1585,7 +1555,7 @@ mod tests {
 
         let json = serde_json::to_string(&candidate).expect("serialize");
         let back: RetrievalCandidate = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(back.source_profile, RetrievalProfile::EpisodeRecall);
+        assert_eq!(back.source_profile, RetrievalProfile::PassageSearch);
         assert_eq!(back.memory_type, MemoryType::Episodic);
     }
 
@@ -1705,20 +1675,10 @@ mod tests {
         );
     }
 
-    /// Test that Compliance includes EpisodeRecall (Requirement 11.1).
+    /// PassageSearch and ProcedureAssist never take a profile slot:
+    /// execute_profiles runs them for every class instead (ADR-012, ADR-017).
     #[test]
-    fn compliance_includes_episode_recall() {
-        let profiles = profiles_for_class(&TaskClass::Compliance);
-        assert!(
-            profiles.contains(&RetrievalProfile::EpisodeRecall),
-            "Compliance should include EpisodeRecall for audit trail"
-        );
-    }
-
-    /// ProcedureAssist never takes a profile slot: execute_profiles runs it
-    /// for every class instead (ADR-012).
-    #[test]
-    fn procedure_assist_never_in_class_profiles() {
+    fn always_on_profiles_never_in_class_profiles() {
         let classes = [
             TaskClass::Debug,
             TaskClass::Architecture,
@@ -1734,6 +1694,11 @@ mod tests {
                 "profiles_for_class({}) should not contain ProcedureAssist",
                 primary
             );
+            assert!(
+                !profiles.contains(&RetrievalProfile::PassageSearch),
+                "profiles_for_class({}) should not contain PassageSearch",
+                primary
+            );
         }
     }
 
@@ -1742,7 +1707,7 @@ mod tests {
     #[test]
     fn merge_overlapping_profiles_deduplicates() {
         // Architecture: [FactLookup, GraphNeighborhood]
-        // Compliance: [EpisodeRecall, FactLookup]
+        // Compliance: [FactLookup]
         // FactLookup appears in both — should appear only once.
         let profiles = merge_profiles(&TaskClass::Architecture, Some(&TaskClass::Compliance));
 
@@ -1764,49 +1729,5 @@ mod tests {
         let terms = vec!["RUST".to_string()];
         let boost = compute_entity_name_boost("rust", "PostgreSQL", &terms);
         assert!(boost > 0.0, "Case-insensitive match should produce boost");
-    }
-
-    /// Test that recency weight is monotonically decreasing with age.
-    #[test]
-    fn recency_weight_monotonically_decreasing() {
-        let now = Utc::now();
-        let recent = now - chrono::Duration::days(1);
-        let older = now - chrono::Duration::days(30);
-        let oldest = now - chrono::Duration::days(90);
-
-        let w_recent = compute_recency_weight(recent, now);
-        let w_older = compute_recency_weight(older, now);
-        let w_oldest = compute_recency_weight(oldest, now);
-
-        assert!(
-            w_recent > w_older,
-            "Recent ({}) should score higher than older ({})",
-            w_recent,
-            w_older
-        );
-        assert!(
-            w_older > w_oldest,
-            "Older ({}) should score higher than oldest ({})",
-            w_older,
-            w_oldest
-        );
-    }
-
-    /// Test that recency weight is always in [0.0, 1.0].
-    #[test]
-    fn recency_weight_bounded() {
-        let now = Utc::now();
-        let test_ages = [0, 1, 7, 30, 90, 365, 1000];
-
-        for days in test_ages {
-            let occurred = now - chrono::Duration::days(days);
-            let weight = compute_recency_weight(occurred, now);
-            assert!(
-                (0.0..=1.0).contains(&weight),
-                "Recency weight {} for {} days should be in [0.0, 1.0]",
-                weight,
-                days
-            );
-        }
     }
 }

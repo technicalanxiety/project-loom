@@ -44,7 +44,7 @@ use loom_engine::{
         namespace::{validate_namespace, NamespaceConfig, DEFAULT_NAMESPACE},
         rank,
         retrieve::{
-            self, CandidatePayload, EpisodeCandidate, FactCandidate, MemoryType,
+            self, CandidatePayload, FactCandidate, MemoryType, PassageCandidate,
             ProcedureCandidate, RetrievalCandidate, RetrievalProfile,
         },
         weight,
@@ -300,9 +300,11 @@ fn build_episode_candidate(score: f64, namespace: &str) -> RetrievalCandidate {
     RetrievalCandidate {
         id: Uuid::new_v4(),
         score,
-        source_profile: RetrievalProfile::EpisodeRecall,
+        source_profile: RetrievalProfile::PassageSearch,
         memory_type: MemoryType::Episodic,
-        payload: CandidatePayload::Episode(EpisodeCandidate {
+        payload: CandidatePayload::Passage(PassageCandidate {
+            episode_id: uuid::Uuid::new_v4(),
+            seq: 0,
             source: "test".to_string(),
             content: "integration test episode content".to_string(),
             occurred_at: Utc::now(),
@@ -503,14 +505,13 @@ mod online_pipeline {
     fn retrieval_profiles_map_correctly_for_all_classes() {
         let debug_profiles = retrieve::profiles_for_class(&TaskClass::Debug);
         assert!(debug_profiles.contains(&RetrievalProfile::GraphNeighborhood));
-        assert!(debug_profiles.contains(&RetrievalProfile::EpisodeRecall));
+        assert!(debug_profiles.contains(&RetrievalProfile::FactLookup));
 
         let arch_profiles = retrieve::profiles_for_class(&TaskClass::Architecture);
         assert!(arch_profiles.contains(&RetrievalProfile::FactLookup));
         assert!(arch_profiles.contains(&RetrievalProfile::GraphNeighborhood));
 
         let compliance_profiles = retrieve::profiles_for_class(&TaskClass::Compliance);
-        assert!(compliance_profiles.contains(&RetrievalProfile::EpisodeRecall));
         assert!(compliance_profiles.contains(&RetrievalProfile::FactLookup));
 
         let writing_profiles = retrieve::profiles_for_class(&TaskClass::Writing);

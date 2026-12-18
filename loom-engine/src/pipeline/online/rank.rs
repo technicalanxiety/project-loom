@@ -129,7 +129,7 @@ pub fn score_recency(candidate: &RetrievalCandidate) -> f64 {
     let now = Utc::now();
 
     match &candidate.payload {
-        CandidatePayload::Episode(ep) => {
+        CandidatePayload::Passage(ep) => {
             let age_days = (now - ep.occurred_at).num_hours().max(0) as f64 / 24.0;
             compute_recency_decay(age_days)
         }
@@ -185,7 +185,7 @@ pub fn score_stability(candidate: &RetrievalCandidate) -> f64 {
             let salience = f.salience.clamp(0.0, 1.0) * 0.2;
             (base + authority + salience).clamp(0.0, 1.0)
         }
-        CandidatePayload::Episode(_) => {
+        CandidatePayload::Passage(_) => {
             // Episodes are immutable evidence — high stability.
             0.8
         }
@@ -252,7 +252,7 @@ fn score_provenance_base(candidate: &RetrievalCandidate) -> f64 {
             let authority = evidence_authority(&f.evidence_status) * 0.5;
             (episode_score + authority).clamp(0.0, 1.0)
         }
-        CandidatePayload::Episode(_) => {
+        CandidatePayload::Passage(_) => {
             // Episodes are primary evidence — high provenance.
             0.8
         }
@@ -382,7 +382,7 @@ pub fn trim_to_budget(ranked: Vec<RankedCandidate>, token_budget: usize) -> Vec<
 fn estimate_tokens(candidate: &RetrievalCandidate) -> usize {
     match &candidate.payload {
         CandidatePayload::Fact(_) => 50,
-        CandidatePayload::Episode(ep) => {
+        CandidatePayload::Passage(ep) => {
             // Rough estimate: 1 token per 4 characters.
             (ep.content.len() / 4).clamp(20, 200)
         }
@@ -403,7 +403,7 @@ fn estimate_tokens(candidate: &RetrievalCandidate) -> usize {
 mod tests {
     use super::*;
     use crate::pipeline::online::retrieve::{
-        CandidatePayload, EpisodeCandidate, FactCandidate, MemoryType, ProcedureCandidate,
+        CandidatePayload, FactCandidate, MemoryType, PassageCandidate, ProcedureCandidate,
         RetrievalCandidate, RetrievalProfile,
     };
     use crate::pipeline::online::weight::WeightedCandidate;
@@ -453,9 +453,11 @@ mod tests {
         let candidate = RetrievalCandidate {
             id: Uuid::new_v4(),
             score,
-            source_profile: RetrievalProfile::EpisodeRecall,
+            source_profile: RetrievalProfile::PassageSearch,
             memory_type: MemoryType::Episodic,
-            payload: CandidatePayload::Episode(EpisodeCandidate {
+            payload: CandidatePayload::Passage(PassageCandidate {
+                episode_id: Uuid::new_v4(),
+                seq: 0,
                 source: "test".to_string(),
                 content: "test content for episode".to_string(),
                 occurred_at,

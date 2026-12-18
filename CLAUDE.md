@@ -180,7 +180,12 @@ burned once by mocked tests passing while a prod migration was broken.
 - **Touching retrieval?** The four-dimension ranker (relevance 0.40,
   recency 0.25, stability 0.20, provenance 0.15) and the provenance
   coefficient (live 1.0, seed 0.8, vendor 0.6) are tuned. Don't
-  retune without benchmark evidence.
+  retune without benchmark evidence. Verbatim episode passages
+  ([ADR-017](docs/adr/017-passage-retrieval.md)) are searched on every
+  query, outside the three-profile cap; a passage is an exact slice of
+  its episode, built by a one-minute scheduler task, and forgetting an
+  episode deletes its passages. Measure recall changes with
+  `cli/recall-eval.py` (question sets stay outside the repo).
 - **Touching the LLM client or extraction prompts?** Re-read
   [ADR-009](docs/adr/009-extraction-model-for-igpu.md) and its 2026-12
   amendment (models chosen by bake-off: `gemma4:26b` at 24K context for

@@ -8,6 +8,7 @@ pub mod entity_merge;
 pub mod episodes;
 pub mod facts;
 pub mod forget;
+pub mod passages;
 pub mod pool;
 pub mod predicates;
 pub mod procedures;

@@ -23,6 +23,10 @@
 //!   namespace. Extraction only backfills the namespace it just processed,
 //!   so a quiet namespace would otherwise stay partly invisible to
 //!   similarity matching and fact lookup.
+//! - **Passage building** — at startup and every minute, cuts live episodes
+//!   that have no passages into verbatim passages and embeds them (ADR-017).
+//!   It runs apart from episode processing, so a new episode is searchable
+//!   within a minute whether or not extraction has finished.
 
 use std::time::Duration;
 
@@ -36,7 +40,7 @@ use crate::config::LlmConfig;
 use crate::db::scheduler_runs;
 use crate::db::snapshots::{self, NewSnapshot};
 use crate::llm::client::LlmClient;
-use crate::pipeline::offline::{extract, state};
+use crate::pipeline::offline::{extract, passages, state};
 use crate::worker::consolidator;
 
 // ---------------------------------------------------------------------------
@@ -69,6 +73,9 @@ pub enum SchedulerError {
 
 /// Interval for the embedding backfill job.
 const EMBEDDING_BACKFILL_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
+/// Interval for the passage-building job.
+const PASSAGE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// How often clock-scheduled jobs check whether they are due.
 const SCHEDULE_TICK: Duration = Duration::from_secs(5 * 60);
@@ -203,12 +210,13 @@ pub struct DuplicateEntityPair {
 
 /// Start all scheduled background jobs.
 ///
-/// Spawns five tokio tasks:
+/// Spawns six tokio tasks:
 /// 1. Daily hot tier snapshot (every 24 hours).
 /// 2. Daily tier promotion/demotion check (every 24 hours).
 /// 3. Weekly entity health check (every 7 days).
 /// 4. Daily consolidation cycle (every 24 hours, checks per-namespace schedules).
 /// 5. Embedding backfill (once at startup, then every 15 minutes).
+/// 6. Passage building (once at startup, then every minute).
 ///
 /// All tasks are cancellable via the provided [`CancellationToken`].
 /// Returns a `Vec` of [`tokio::task::JoinHandle`] for each spawned task.
@@ -290,6 +298,29 @@ pub fn start_scheduler(
         .await;
     });
 
+    let passage_pool = pool.clone();
+    let passage_llm = llm.clone();
+    let passage_config = llm_config.clone();
+    let passage_token = cancel_token.clone();
+    let passage_handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = passage_token.cancelled() => break,
+                result = passages::build_pending_passages(&passage_pool, &passage_llm, &passage_config) => {
+                    match result {
+                        Ok(0) => {}
+                        Ok(n) => tracing::info!(task = "passage_build", episodes = n, "passages built"),
+                        Err(e) => tracing::error!(task = "passage_build", error = %e, "passage build failed"),
+                    }
+                }
+            }
+            tokio::select! {
+                _ = passage_token.cancelled() => break,
+                _ = tokio::time::sleep(PASSAGE_INTERVAL) => {}
+            }
+        }
+    });
+
     let backfill_pool = pool.clone();
     let backfill_llm = llm.clone();
     let backfill_token = cancel_token.clone();
@@ -322,6 +353,7 @@ pub fn start_scheduler(
         health_handle,
         consolidation_handle,
         backfill_handle,
+        passage_handle,
     ]
 }
 
@@ -1230,7 +1262,7 @@ mod tests {
             dummy_llm_config(),
             cancel_token.clone(),
         );
-        assert_eq!(handles.len(), 5, "should spawn 5 scheduled tasks");
+        assert_eq!(handles.len(), 6, "should spawn 6 scheduled tasks");
 
         // Cancel immediately.
         cancel_token.cancel();
@@ -1447,7 +1479,7 @@ mod tests {
             dummy_llm_config(),
             cancel_token.clone(),
         );
-        assert_eq!(handles.len(), 5, "scheduler should spawn exactly 5 tasks");
+        assert_eq!(handles.len(), 6, "scheduler should spawn exactly 6 tasks");
 
         cancel_token.cancel();
         for handle in handles {

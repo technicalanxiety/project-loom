@@ -342,6 +342,7 @@ pub async fn handle_loom_think(
         &state.pools.online,
         &profiles,
         &query_embedding,
+        &req.query,
         &req.namespace,
         &query_terms,
         task_class,

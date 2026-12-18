@@ -9,8 +9,8 @@
 //!   training alone. This is the lower bound: how well does the LLM do without
 //!   Loom? See ADR docs for context — until this rewrite, A was a hardcoded
 //!   zero stub which made the comparison meaningless.
-//! - **Condition B** — episode-only retrieval. Embed the query, run
-//!   `episode_recall`, weight, rank, compile (no hot tier), pass the compiled
+//! - **Condition B** — passage-only retrieval. Embed the query, run
+//!   `passage_search`, weight, rank, compile (no hot tier), pass the compiled
 //!   context to the LLM, then measure what the LLM produced.
 //! - **Condition C** — full Loom pipeline. Same as B but runs every retrieval
 //!   profile for the inferred task class, includes hot tier, and the warmer
@@ -324,7 +324,7 @@ async fn compute_retrieval_score(
                 }
                 predicates.insert(f.predicate.clone());
             }
-            CandidatePayload::Episode(ep) => {
+            CandidatePayload::Passage(ep) => {
                 entity_corpus.push_str(&ep.content);
                 entity_corpus.push(' ');
             }
@@ -558,8 +558,8 @@ async fn run_condition_a(
     )
 }
 
-/// Condition B: episode-only retrieval + LLM. Embeds the query, runs
-/// `episode_recall`, compiles a context with no hot tier, then asks the LLM
+/// Condition B: passage-only retrieval + LLM. Embeds the query, runs
+/// `passage_search`, compiles a context with no hot tier, then asks the LLM
 /// using that context.
 async fn run_condition_b(
     task: &BenchmarkTask,
@@ -583,19 +583,25 @@ async fn run_condition_b(
     };
     let query_embedding = Vector::from(emb_vec);
 
-    let candidates =
-        match retrieve::execute_episode_recall(pool, &query_embedding, &task.namespace).await {
-            Ok(c) => c,
-            Err(e) => {
-                return (
-                    0.0,
-                    0,
-                    false,
-                    start.elapsed().as_millis() as i32,
-                    json!({ "error": format!("episode recall: {e}"), "query": task.query }),
-                );
-            }
-        };
+    let candidates = match retrieve::execute_passage_search(
+        pool,
+        &query_embedding,
+        &task.query,
+        &task.namespace,
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                0.0,
+                0,
+                false,
+                start.elapsed().as_millis() as i32,
+                json!({ "error": format!("passage search: {e}"), "query": task.query }),
+            );
+        }
+    };
 
     let task_class = task_class_from_name(&task.name);
     let candidates_found = candidates.len();
@@ -723,6 +729,7 @@ async fn run_condition_c(
         pool,
         &profiles,
         &query_embedding,
+        &task.query,
         &task.namespace,
         &query_terms,
         &task_class,

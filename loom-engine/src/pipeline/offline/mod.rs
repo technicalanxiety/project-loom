@@ -2,6 +2,7 @@
 
 pub mod extract;
 pub mod ingest;
+pub mod passages;
 pub mod procedures;
 pub mod resolve;
 pub mod state;
