@@ -115,12 +115,14 @@ async fn main() {
     let bearer_token = config.loom_bearer_token.clone();
 
     let telemetry_state = telemetry::new_shared();
+    let active_episodes = telemetry::ActiveEpisodes::new();
 
     let state = AppState {
         pools,
         llm_client,
         config,
         telemetry: telemetry_state.clone(),
+        active_episodes: active_episodes.clone(),
     };
 
     // MCP routes — all protected by bearer token middleware.
@@ -355,6 +357,7 @@ async fn main() {
         state.llm_client.clone(),
         state.config.llm.clone(),
         retry_policy,
+        active_episodes,
         cancel_token.clone(),
         None, // default poll interval (5s)
         Some(state.config.worker_concurrency),

@@ -38,6 +38,7 @@ use crate::llm::client::LlmClient;
 use crate::llm::embeddings;
 use crate::llm::embeddings::EmbeddingError;
 use crate::pipeline::offline::extract::{self as extract_pipeline, PipelineError};
+use crate::telemetry::active::{ActiveEpisodes, EpisodeProgress};
 use crate::types::episode::Episode;
 
 // ---------------------------------------------------------------------------
@@ -137,6 +138,7 @@ impl RetryPolicy {
 /// * `client` — The LLM client for embedding generation.
 /// * `config` — LLM configuration (embedding model name, etc.).
 /// * `retry_policy` — Max attempts and backoff base.
+/// * `active` — Registry of in-flight episodes streamed to the dashboard.
 /// * `cancel_token` — Token to signal graceful shutdown.
 /// * `poll_interval` — Optional polling interval override (default: 5s).
 /// * `max_concurrency` — Optional concurrency limit override (default: 4).
@@ -145,6 +147,7 @@ pub fn start_processing_loop(
     client: LlmClient,
     config: LlmConfig,
     retry_policy: RetryPolicy,
+    active: ActiveEpisodes,
     cancel_token: CancellationToken,
     poll_interval: Option<Duration>,
     max_concurrency: Option<usize>,
@@ -167,6 +170,7 @@ pub fn start_processing_loop(
             client,
             config,
             retry_policy,
+            active,
             cancel_token,
             interval,
             semaphore,
@@ -185,6 +189,7 @@ async fn processing_loop(
     client: LlmClient,
     config: LlmConfig,
     retry_policy: RetryPolicy,
+    active: ActiveEpisodes,
     cancel_token: CancellationToken,
     interval: Duration,
     semaphore: Arc<Semaphore>,
@@ -208,6 +213,7 @@ async fn processing_loop(
                     &client,
                     &config,
                     retry_policy,
+                    &active,
                     &semaphore,
                     &cancel_token,
                 )
@@ -243,6 +249,7 @@ async fn poll_and_process(
     client: &LlmClient,
     config: &LlmConfig,
     retry_policy: RetryPolicy,
+    active: &ActiveEpisodes,
     semaphore: &Arc<Semaphore>,
     cancel_token: &CancellationToken,
 ) {
@@ -274,6 +281,7 @@ async fn poll_and_process(
         let pool = pool.clone();
         let client = client.clone();
         let config = config.clone();
+        let active = active.clone();
         let semaphore = Arc::clone(semaphore);
 
         tokio::spawn(async move {
@@ -289,7 +297,15 @@ async fn poll_and_process(
                 }
             };
 
-            process_with_retry_bookkeeping(&pool, &client, &config, retry_policy, episode.id).await;
+            process_with_retry_bookkeeping(
+                &pool,
+                &client,
+                &config,
+                retry_policy,
+                &active,
+                episode.id,
+            )
+            .await;
         });
     }
 }
@@ -307,6 +323,7 @@ async fn process_with_retry_bookkeeping(
     client: &LlmClient,
     config: &LlmConfig,
     retry_policy: RetryPolicy,
+    active: &ActiveEpisodes,
     episode_id: Uuid,
 ) {
     let claimed = match episodes::claim_episode_for_processing(pool, episode_id).await {
@@ -334,9 +351,16 @@ async fn process_with_retry_bookkeeping(
         "processing episode"
     );
 
+    let progress = active.begin(
+        episode_id,
+        &claimed.namespace,
+        &claimed.source,
+        claimed.processing_attempts,
+    );
+
     let outcome = tokio::time::timeout(
         CLAIM_DEADLINE,
-        process_single_episode(pool, client, config, &claimed),
+        process_single_episode(pool, client, config, &claimed, &progress),
     )
     .await
     .unwrap_or_else(|_| Err(ProcessorError::ClaimDeadline(CLAIM_DEADLINE)));
@@ -418,7 +442,7 @@ async fn process_with_retry_bookkeeping(
 /// Returns [`ProcessorError`] if any pipeline step fails. Errors are logged
 /// by the caller — the processing loop continues with other episodes.
 #[tracing::instrument(
-    skip(pool, client, config, episode),
+    skip(pool, client, config, episode, progress),
     fields(
         episode_id = %episode.id,
         namespace = %episode.namespace,
@@ -430,12 +454,15 @@ pub async fn process_single_episode(
     client: &LlmClient,
     config: &LlmConfig,
     episode: &Episode,
+    progress: &EpisodeProgress,
 ) -> Result<(), ProcessorError> {
     let episode_id = episode.id;
 
     tracing::info!(episode_id = %episode_id, "starting full extraction pipeline");
 
-    match extract_pipeline::run_full_extraction_pipeline(pool, client, config, episode).await {
+    match extract_pipeline::run_full_extraction_pipeline(pool, client, config, episode, progress)
+        .await
+    {
         Ok(result) => {
             tracing::info!(
                 episode_id = %episode_id,
@@ -688,6 +715,7 @@ mod tests {
                 client,
                 config,
                 RetryPolicy::new(5, 30),
+                ActiveEpisodes::new(),
                 cancel_token,
                 Duration::from_secs(60), // Long interval so sleep wins
                 semaphore,
@@ -730,6 +758,7 @@ mod tests {
             client,
             config,
             RetryPolicy::new(5, 30),
+            ActiveEpisodes::new(),
             cancel_token.clone(),
             Some(Duration::from_secs(60)),
             Some(2),
@@ -933,6 +962,7 @@ mod tests {
             client,
             config,
             RetryPolicy::new(5, 30),
+            ActiveEpisodes::new(),
             cancel_token.clone(),
             Some(Duration::from_secs(60)),
             Some(1),
@@ -959,6 +989,7 @@ mod tests {
             client,
             config,
             RetryPolicy::new(5, 30),
+            ActiveEpisodes::new(),
             cancel_token.clone(),
             None,
             None,

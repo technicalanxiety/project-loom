@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Runtime page "In-flight episodes" table: each episode the worker has
+  claimed, its pipeline stage, time in stage, total time, attempt, and
+  entity/fact counts, streamed in the telemetry SSE frame as
+  `active_episodes` (ADR-010 amendment). LLM prompt/response inspection is
+  proposed in ADR-016, not built.
 - `templates/loom-capture.py` SessionEnd hook replaces the shell hook. It
   keeps user prompts and Claude's reply text verbatim, drops tool traffic,
   thinking and compaction summaries (ADR-005), cuts sessions into episodes

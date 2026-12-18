@@ -94,6 +94,15 @@ export function freshness(lastIngestedAt: string | null): Freshness | null {
   return 'stale';
 }
 
+/** Render a millisecond span as a compact clock ("42s", "3m 07s", "1h 02m"). */
+export function formatElapsed(ms: number): string {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ${String(sec % 60).padStart(2, '0')}s`;
+  return `${Math.floor(min / 60)}h ${String(min % 60).padStart(2, '0')}m`;
+}
+
 /**
  * Render an absolute timestamp as a relative label
  * ("3m ago", "2h ago", "4d ago", "3 weeks ago").

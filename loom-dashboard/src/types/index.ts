@@ -593,6 +593,32 @@ export interface ConsolidationHealthResponse {
   recent_runs: ConsolidationRun[];
 }
 
+/** Worker pipeline stage, in execution order. */
+export type EpisodeStage =
+  | 'embed_episode'
+  | 'extract_entities'
+  | 'resolve_entities'
+  | 'extract_facts'
+  | 'write_facts'
+  | 'serving_state'
+  | 'procedures'
+  | 'finalize';
+
+/** An episode the worker is processing right now. */
+export interface ActiveEpisode {
+  episode_id: string;
+  namespace: string;
+  source: string;
+  attempt: number;
+  /** Unix milliseconds. */
+  started_at: number;
+  stage: EpisodeStage;
+  /** Unix milliseconds. */
+  stage_started_at: number;
+  entities_extracted: number | null;
+  facts_extracted: number | null;
+}
+
 /** Snapshot pushed over SSE once per second. */
 export interface TelemetrySnapshot {
   ts: number;
@@ -620,4 +646,6 @@ export interface TelemetrySnapshot {
   sparkline_compilation_rate: DataPoint[];
   // Error tail
   recent_errors: ExtractionError[];
+  // In-flight episodes, oldest first
+  active_episodes: ActiveEpisode[];
 }

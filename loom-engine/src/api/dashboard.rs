@@ -2561,7 +2561,8 @@ pub async fn handle_requeue_all_failed(
 /// Snapshot serialized as the SSE `data:` payload every second.
 ///
 /// Mirrors the fields of `telemetry::state::TelemetryState` but with
-/// `VecDeque`s converted to `Vec`s and timestamped at serialization time.
+/// `VecDeque`s converted to `Vec`s and timestamped at serialization time,
+/// plus the processor's in-flight episodes.
 #[derive(Debug, Clone, Serialize)]
 pub struct TelemetrySnapshot {
     pub ts: i64,
@@ -2583,6 +2584,7 @@ pub struct TelemetrySnapshot {
     pub sparkline_ingestion_rate: Vec<crate::telemetry::state::DataPoint>,
     pub sparkline_compilation_rate: Vec<crate::telemetry::state::DataPoint>,
     pub recent_errors: Vec<crate::telemetry::state::ExtractionError>,
+    pub active_episodes: Vec<crate::telemetry::active::ActiveEpisode>,
 }
 
 /// SSE stream delivering a `TelemetrySnapshot` every second.
@@ -2598,6 +2600,7 @@ pub async fn handle_telemetry_stream(
     State(state): State<AppState>,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
     let telemetry = state.telemetry.clone();
+    let active_episodes = state.active_episodes.clone();
     let interval = tokio::time::interval(std::time::Duration::from_secs(1));
 
     let stream = IntervalStream::new(interval).map(move |_| {
@@ -2627,6 +2630,7 @@ pub async fn handle_telemetry_stream(
                         .cloned()
                         .collect(),
                     recent_errors: s.recent_errors.iter().cloned().collect(),
+                    active_episodes: active_episodes.snapshot(),
                 };
                 match serde_json::to_string(&snapshot) {
                     Ok(data) => Event::default().data(data),

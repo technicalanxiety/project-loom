@@ -206,6 +206,10 @@ burned once by mocked tests passing while a prod migration was broken.
   [ADR-010](docs/adr/010-streaming-telemetry.md). The SSE stream at
   `/dashboard/api/stream/telemetry` pushes a `TelemetrySnapshot` every
   second from an in-process ring buffer — no time-series store.
+  In-flight episodes come from the `ActiveEpisodes` registry, written by
+  the processor through an `EpisodeProgress` guard that unregisters on drop;
+  report new pipeline stages through that guard. Prompt/response capture is
+  proposed in [ADR-016](docs/adr/016-llm-call-inspection.md), not built.
 - **Touching the consolidation pipeline or summaries?** Re-read
   [ADR-012](docs/adr/012-consolidation-and-active-forgetting.md). Key
   invariants: summaries are derived artifacts (not episode content — ADR-005

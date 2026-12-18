@@ -28,6 +28,7 @@ use crate::llm::extraction::{self, EntityExtractionResult, ExtractionError, Fact
 use crate::pipeline::offline::resolve::{self, ResolveError};
 use crate::pipeline::offline::state;
 use crate::pipeline::offline::supersede::{self, NewFactDetails};
+use crate::telemetry::active::{EpisodeProgress, Stage};
 use crate::types::entity::{EntityType, ExtractedEntity, ResolutionResult};
 use crate::types::episode::{Episode, ExtractionMetrics};
 use crate::types::fact::ExtractedFact;
@@ -261,7 +262,7 @@ pub struct FullPipelineResult {
 /// Returns [`PipelineError`] if any step fails. The episode will not be
 /// marked as processed on failure, allowing retry on the next poll cycle.
 #[tracing::instrument(
-    skip(pool, client, config, episode),
+    skip(pool, client, config, episode, progress),
     fields(
         episode_id = %episode.id,
         namespace = %episode.namespace,
@@ -272,6 +273,7 @@ pub async fn run_full_extraction_pipeline(
     client: &LlmClient,
     config: &LlmConfig,
     episode: &Episode,
+    progress: &EpisodeProgress,
 ) -> Result<FullPipelineResult, PipelineError> {
     let start = Instant::now();
     let episode_id = episode.id;
@@ -297,11 +299,13 @@ pub async fn run_full_extraction_pipeline(
 
     // -- Step 2: Extract entities via LLM -----------------------------------
     tracing::debug!(episode_id = %episode_id, "step 2: extracting entities");
+    progress.stage(Stage::ExtractEntities);
 
     let entity_result = extract_entities_from_episode(client, config, &episode.content).await?;
 
     let extraction_model = entity_result.model.clone();
     let extracted_entities = entity_result.entities;
+    progress.entities_extracted(extracted_entities.len());
 
     tracing::info!(
         episode_id = %episode_id,
@@ -313,6 +317,7 @@ pub async fn run_full_extraction_pipeline(
 
     // -- Step 3: Resolve each entity through 3-pass algorithm ---------------
     tracing::debug!(episode_id = %episode_id, "step 3: resolving entities");
+    progress.stage(Stage::ResolveEntities);
 
     // Pass 3 can only match entities that have an embedding.
     embed_pending_entities(pool, client, config, namespace).await?;
@@ -354,6 +359,7 @@ pub async fn run_full_extraction_pipeline(
 
     // -- Steps 4-7: Fact extraction, validation, and supersession -----------
     tracing::debug!(episode_id = %episode_id, "steps 4-7: extracting and processing facts");
+    progress.stage(Stage::ExtractFacts);
 
     let fact_result = orchestrate_fact_extraction(
         client,
@@ -363,6 +369,7 @@ pub async fn run_full_extraction_pipeline(
         &episode.content,
         episode_id,
         &entity_map,
+        progress,
     )
     .await?;
 
@@ -376,6 +383,7 @@ pub async fn run_full_extraction_pipeline(
 
     // -- Step 8: Initialize fact serving state ------------------------------
     tracing::debug!(episode_id = %episode_id, "step 8: initializing fact serving state");
+    progress.stage(Stage::ServingState);
 
     state::initialize_fact_serving_state(pool, &fact_result.created_fact_ids).await?;
     let restated: Vec<Uuid> = fact_result
@@ -389,6 +397,7 @@ pub async fn run_full_extraction_pipeline(
 
     // -- Step 9: Flag candidate procedures ----------------------------------
     tracing::debug!(episode_id = %episode_id, "step 9: flagging candidate procedures");
+    progress.stage(Stage::Procedures);
 
     let procedure_result = crate::pipeline::offline::procedures::flag_candidate_procedures(
         pool,
@@ -423,6 +432,7 @@ pub async fn run_full_extraction_pipeline(
 
     // -- Step 10: Compute and store extraction metrics ----------------------
     tracing::debug!(episode_id = %episode_id, "step 10: computing extraction metrics");
+    progress.stage(Stage::Finalize);
 
     // Collect evidence strength values for the inserted facts.
     // We query the inserted facts from the DB to get their evidence_strength.
@@ -757,7 +767,7 @@ pub struct FactOrchestrationResult {
 /// Returns [`FactExtractionPipelineError`] if the LLM call, database
 /// inserts, predicate validation, or supersession resolution fails.
 #[tracing::instrument(
-    skip(client, config, pool, episode_content, entity_map),
+    skip(client, config, pool, episode_content, entity_map, progress),
     fields(
         namespace,
         episode_id = %episode_id,
@@ -772,6 +782,7 @@ pub async fn orchestrate_fact_extraction(
     episode_content: &str,
     episode_id: Uuid,
     entity_map: &HashMap<String, Uuid>,
+    progress: &EpisodeProgress,
 ) -> Result<FactOrchestrationResult, FactExtractionPipelineError> {
     // Step 1: Extract raw facts from the LLM.
     let entity_names: Vec<String> = entity_map.keys().cloned().collect();
@@ -789,6 +800,8 @@ pub async fn orchestrate_fact_extraction(
     let model = extraction_result.model.clone();
     let facts = extraction_result.facts;
     let total_extracted = facts.len();
+    progress.facts_extracted(total_extracted);
+    progress.stage(Stage::WriteFacts);
 
     tracing::info!(
         total_extracted,
