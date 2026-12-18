@@ -7,6 +7,7 @@
  *   - System resources panel-grid (CPU + memory) with `.gauge` + sparkline
  *   - Pipeline panel-grid (stage latency + ingestion queue) with `.stage-row`
  *     and `.queue-grid`
+ *   - In-flight episodes `.tbl` with a per-episode `.stage-steps` tracker
  *   - Recent failures `.tbl` with mode-pilled source column
  *
  * All visual chrome comes from App.css utilities and the shared design tokens.
@@ -19,6 +20,7 @@ import { useTelemetryStream } from '../hooks/useTelemetryStream';
 import {
   cpuTone,
   failedTone,
+  formatElapsed,
   latencyTone,
   memTone,
   queueTone,
@@ -26,7 +28,7 @@ import {
   TONE_CLASS,
   type Tone,
 } from '../lib/thresholds';
-import type { DataPoint, ExtractionError } from '../types';
+import type { ActiveEpisode, DataPoint, EpisodeStage, ExtractionError } from '../types';
 
 // ── Inline SVG sparkline ─────────────────────────────────────────────────────
 
@@ -213,6 +215,63 @@ function FailureRow({ err }: { err: ExtractionError }) {
       </td>
       <td style={{ color: 'var(--signal-error)' }}>{err.error}</td>
       <td className="cell-id cell-num">{err.episode_id.slice(0, 8)}…</td>
+    </tr>
+  );
+}
+
+// ── In-flight episode row ────────────────────────────────────────────────────
+
+const STAGES: { key: EpisodeStage; label: string }[] = [
+  { key: 'embed_episode', label: 'embed episode' },
+  { key: 'extract_entities', label: 'extract entities' },
+  { key: 'resolve_entities', label: 'resolve entities' },
+  { key: 'extract_facts', label: 'extract facts' },
+  { key: 'write_facts', label: 'write facts' },
+  { key: 'serving_state', label: 'serving state' },
+  { key: 'procedures', label: 'procedures' },
+  { key: 'finalize', label: 'finalize' },
+];
+
+function StageSteps({ stage }: { stage: EpisodeStage }) {
+  const current = STAGES.findIndex((s) => s.key === stage);
+  return (
+    <div className="stage-steps">
+      <ol aria-label={`stage ${current + 1} of ${STAGES.length}`}>
+        {STAGES.map((s, i) => (
+          <li
+            key={s.key}
+            title={s.label}
+            className={i < current ? 'done' : i === current ? 'current' : undefined}
+          />
+        ))}
+      </ol>
+      <span className="stage-steps-label">{STAGES[current]?.label ?? stage}</span>
+    </div>
+  );
+}
+
+// Elapsed times use the snapshot's server timestamp, not the browser clock,
+// so they tick with the stream and ignore client clock skew.
+function ActiveRow({ ep, now }: { ep: ActiveEpisode; now: number }) {
+  const counts = [
+    ep.entities_extracted !== null ? `${ep.entities_extracted} entities` : null,
+    ep.facts_extracted !== null ? `${ep.facts_extracted} facts` : null,
+  ].filter(Boolean);
+  return (
+    <tr>
+      <td className="cell-id" title={ep.episode_id}>
+        {ep.episode_id.slice(0, 8)}…<div className="cell-muted">{ep.namespace}</div>
+      </td>
+      <td>
+        <SourcePill source={ep.source} />
+      </td>
+      <td>
+        <StageSteps stage={ep.stage} />
+      </td>
+      <td className="cell-num">{formatElapsed(now - ep.stage_started_at)}</td>
+      <td className="cell-num">{formatElapsed(now - ep.started_at)}</td>
+      <td className="cell-num">{ep.attempt}</td>
+      <td className="cell-muted">{counts.length > 0 ? counts.join(' · ') : '—'}</td>
     </tr>
   );
 }
@@ -415,6 +474,37 @@ export function RuntimePage() {
           </div>
         </section>
       </div>
+
+      {/* In-flight episodes */}
+      <div className="section-head">
+        <h3>
+          In-flight episodes <span className="count-pill">{snap.active_episodes.length}</span>
+        </h3>
+      </div>
+      {snap.active_episodes.length > 0 ? (
+        <table className="tbl">
+          <thead>
+            <tr>
+              <th>Episode</th>
+              <th>Source</th>
+              <th>Stage</th>
+              <th className="cell-num">In stage</th>
+              <th className="cell-num">Total</th>
+              <th className="cell-num">Attempt</th>
+              <th>Extracted</th>
+            </tr>
+          </thead>
+          <tbody>
+            {snap.active_episodes.map((ep) => (
+              <ActiveRow key={ep.episode_id} ep={ep} now={snap.ts} />
+            ))}
+          </tbody>
+        </table>
+      ) : (
+        <p style={{ color: 'var(--fg-3)', fontSize: 'var(--text-sm)', margin: '4px 0 0' }}>
+          Worker idle — no episodes being processed.
+        </p>
+      )}
 
       {/* Recent failures — section appears whenever any episode is in
           `failed` state, even if all of them have aged out of the 5-min

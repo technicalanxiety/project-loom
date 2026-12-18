@@ -78,6 +78,7 @@ fn app_no_db() -> Router {
         llm_client,
         config,
         telemetry: loom_engine::telemetry::new_shared(),
+        active_episodes: loom_engine::telemetry::ActiveEpisodes::new(),
     };
 
     Router::new()

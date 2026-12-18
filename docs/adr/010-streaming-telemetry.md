@@ -159,3 +159,31 @@ plain HTML and the existing design-system CSS custom properties
   dashboard pages, which also have no component-level tests for
   data-display-only views. Unit tests exist on the Rust side for
   `push_sparkline` / `push_error` cap behavior.
+
+## Amendment (2026-12): In-flight episodes
+
+The Runtime page showed queue counts but not what the worker was doing with
+the episodes it had claimed. A gemma4:26b extraction call can take minutes, so
+"4 active" said nothing about whether an episode was progressing or stuck.
+
+The processor now registers each episode when it claims it, in an
+`ActiveEpisodes` registry (`telemetry/active.rs`), and gets back an
+`EpisodeProgress` guard that the pipeline uses to report stage transitions
+(`embed_episode` → `extract_entities` → `resolve_entities` → `extract_facts`
+→ `write_facts` → `serving_state` → `procedures` → `finalize`) and the entity
+and fact counts as they become known. Dropping the guard removes the entry, so
+success, failure, the claim deadline and a panicking task all clean up the
+same way, and no ghost rows survive. Every SSE frame carries the registry as
+`active_episodes`; the page computes elapsed times against the frame's `ts`,
+not the browser clock.
+
+This is pushed state, not sampled state, and it deliberately lives outside
+`TelemetryState`, which only the sampler writes. It uses a `std::sync::Mutex`
+because the guard removes its entry in `Drop`, which cannot await; no critical
+section spans an await point. Like the rest of this ADR it is in-process only
+and empty after a restart, which matches the stale-claim reclaim: an episode
+that was in flight at the restart shows up again when it is re-claimed.
+
+The registry carries only small, fixed-size fields. Prompts and model output
+are out of scope for the stream; recording them is proposed in
+[ADR-016](016-llm-call-inspection.md), which attaches to the same guard.

@@ -40,7 +40,7 @@ use crate::pipeline::online::{
     retrieve::{self, RetrievalResult},
     weight,
 };
-use crate::telemetry::SharedTelemetry;
+use crate::telemetry::{ActiveEpisodes, SharedTelemetry};
 use crate::types::classification::TaskClass;
 use crate::types::compilation::OutputFormat;
 use crate::types::ingestion::IngestionMode;
@@ -65,6 +65,9 @@ pub struct AppState {
     /// Live runtime telemetry — written by the background sampler, read by
     /// the SSE handler in `api::dashboard`.
     pub telemetry: SharedTelemetry,
+    /// Episodes the worker is processing right now — written by the
+    /// processor, read by the SSE handler.
+    pub active_episodes: ActiveEpisodes,
 }
 
 // ---------------------------------------------------------------------------
