@@ -5,7 +5,6 @@
 loom-engine/target/
 **/*.rs.bk
 *.pdb
-Cargo.lock
 
 # =========================
 # Node / React
