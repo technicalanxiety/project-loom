@@ -2,9 +2,7 @@
 
 ## Status
 
-Accepted (December 2026). Passage storage, search and rendering are
-built. How passages compete with facts for the warm-tier budget is open:
-see *Results*.
+Accepted (December 2026).
 
 ## Context
 
@@ -110,6 +108,14 @@ candidates; neighbour expansion is out of scope.
 
 ### Compile
 
+The six best-ranked passages (`PASSAGE_RESERVE`) are offered the
+warm-tier budget before any other candidate; everything else, including
+further passages, follows in score order. Class weights still rank
+passages below facts for most classes, and without the reservation facts
+derived from an episode took every slot ahead of its text. Six passages
+cost at most about 1,200 tokens of the default 3,000-token budget. The
+weights and the ranker are unchanged.
+
 Passages render as
 `<passage episode="…" seq="…" date="…" source="…" mode="…">…</passage>`,
 with the verbatim text XML-escaped. Whole episodes no longer go into
@@ -126,27 +132,26 @@ then after this change.
 
 ## Results
 
-25 questions on `technical-anxiety`, run 18 December 2026 before and after
-the change (`cli/recall-eval.py`):
+25 questions on `technical-anxiety`, run 18 December 2026 with
+`cli/recall-eval.py`:
 
-| | Baseline | Passages |
-|---|---|---|
-| Answer phrase in package | 8 / 25 | 16 / 25 |
-| Answer episode cited | 18 / 25 | 20 / 25 |
-| Average package size | about 13.8K characters for fact-only packages, about 120K when whole episodes were included | 17.4K characters |
+| | Baseline | Passages | + reserve | + reserve, 8,000 budget |
+|---|---|---|---|---|
+| Answer phrase in package | 8 / 25 | 16 / 25 | 21 / 25 | 22 / 25 |
+| Answer episode cited | 18 / 25 | 20 / 25 | 23 / 25 | 24 / 25 |
+| Average package (characters) | ~13.8K fact-only, ~120K with whole episodes | 17.4K | 18.7K | 29.4K |
 
-Of the nine misses, five (q01, q09, q14, q15, q22) have the answer
-passage ranked first or second by passage search, yet their packages hold
-no passages at all. Each is an `architecture` or `chat` query. Their
-episodic weight (0.5 and 0.4) puts every passage below about 90 facts,
-and the audit log rejects all twelve with `token_budget_exceeded`. The
-other four are ranking misses inside passage search: the answer passage
-sits outside the top 30 by vector similarity.
+Without the reservation, five misses (q01, q09, q14, q15, q22) had the
+answer passage ranked first or second by passage search but no passages
+in the package: architecture and chat give passages a weight of 0.5 and
+0.4, and about 90 facts filled the budget first. The reservation brought
+all five back.
 
-Getting those five in means either retuning the episodic class weights
-or giving passages their own share of the package instead of competing
-with facts. Both change tuned ranking behaviour, so the choice is left to
-a follow-up with this eval as its evidence.
+The last column raises that namespace's `warm_tier_budget` from 3,000 to
+8,000 in `loom_namespace_config`. That is runtime configuration, not part
+of this change; Loom runs against local models, so a larger package costs
+only context length. The three remaining misses rank outside the top 30
+by vector similarity, so neither change reaches them.
 
 ## Consequences
 

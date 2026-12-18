@@ -41,6 +41,13 @@ use crate::types::ingestion::IngestionMode;
 /// Default warm tier token budget when no namespace config is available.
 pub const DEFAULT_WARM_TIER_BUDGET: usize = 3000;
 
+/// How many of the best-ranked passages are offered the warm tier budget
+/// before any other candidate. Class weights rank passages below facts for
+/// most classes, and without a reservation the verbatim source text lost
+/// every slot to facts derived from it (ADR-017). Six passages cost at most
+/// about 1,200 tokens of the default 3,000.
+pub const PASSAGE_RESERVE: usize = 6;
+
 // ---------------------------------------------------------------------------
 // Hot tier item
 // ---------------------------------------------------------------------------
@@ -271,8 +278,9 @@ pub fn deduplicate_candidates(
 /// Select warm tier candidates within the token budget, letting summaries
 /// replace the facts they cover.
 ///
-/// Candidates arrive sorted by score descending and are admitted greedily.
-/// A summary's source facts are suppressed only once the summary itself is
+/// Candidates arrive sorted by score descending and are admitted greedily,
+/// except that the top [`PASSAGE_RESERVE`] passages are offered the budget
+/// first. Kept candidates come back in score order. A summary's source facts are suppressed only once the summary itself is
 /// admitted, so a summary cut for budget never takes its facts with it.
 /// Admitting a summary evicts its already-admitted source facts and refunds
 /// their tokens; candidates that missed the budget earlier get another pass
@@ -288,6 +296,13 @@ pub fn select_within_budget(
     let mut used = 0usize;
     let mut rejected = Vec::new();
     let mut pending: Vec<(usize, RankedCandidate)> = candidates.into_iter().enumerate().collect();
+    let reserved: Vec<usize> = pending
+        .iter()
+        .filter(|(_, rc)| matches!(rc.candidate.payload, CandidatePayload::Passage(_)))
+        .take(PASSAGE_RESERVE)
+        .map(|(order, _)| *order)
+        .collect();
+    pending.sort_by_key(|(order, _)| !reserved.contains(order));
 
     let is_fact = |rc: &RankedCandidate| matches!(rc.candidate.payload, CandidatePayload::Fact(_));
     let reject = |rc: &RankedCandidate, reason: &str| RejectedItem {
@@ -1175,6 +1190,53 @@ mod tests {
         assert_eq!(rejected.len(), 1);
         assert_eq!(rejected[0].id, covered_id);
         assert_eq!(rejected[0].reason, "covered_by_summary");
+    }
+
+    #[test]
+    fn reserved_passages_are_admitted_before_higher_ranked_facts() {
+        let facts: Vec<RankedCandidate> = (0..10).map(|_| make_ranked_fact(0.9)).collect();
+        let passage = make_ranked_episode(0.1, &"verbatim answer text ".repeat(20));
+        let passage_id = passage.candidate.id;
+        let fact_tokens = estimate_candidate_tokens(&facts[0].candidate);
+        let budget = estimate_candidate_tokens(&passage.candidate) + 2 * fact_tokens;
+
+        let mut candidates = facts;
+        candidates.push(passage);
+        let (kept, rejected) = select_within_budget(candidates, budget, 0);
+
+        assert!(kept.iter().any(|rc| rc.candidate.id == passage_id));
+        assert_eq!(kept.len(), 3, "the passage plus two facts fit");
+        assert_eq!(
+            kept.last().map(|rc| rc.candidate.id),
+            Some(passage_id),
+            "kept candidates stay in score order"
+        );
+        assert_eq!(rejected.len(), 8);
+        assert!(rejected.iter().all(|r| r.reason == "token_budget_exceeded"));
+    }
+
+    #[test]
+    fn only_the_top_passages_are_reserved() {
+        let fact = make_ranked_fact(0.9);
+        let fact_id = fact.candidate.id;
+        let passages: Vec<RankedCandidate> = (0..PASSAGE_RESERVE + 1)
+            .map(|i| make_ranked_episode(0.5 - i as f64 * 0.01, "short passage"))
+            .collect();
+        let last_passage_id = passages[PASSAGE_RESERVE].candidate.id;
+        let budget: usize = passages[..PASSAGE_RESERVE]
+            .iter()
+            .map(|rc| estimate_candidate_tokens(&rc.candidate))
+            .sum::<usize>()
+            + estimate_candidate_tokens(&fact.candidate);
+
+        let mut candidates = vec![fact];
+        candidates.extend(passages);
+        let (kept, rejected) = select_within_budget(candidates, budget, 0);
+
+        assert!(kept.iter().any(|rc| rc.candidate.id == fact_id));
+        assert_eq!(kept.len(), PASSAGE_RESERVE + 1);
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].id, last_passage_id);
     }
 
     #[test]
