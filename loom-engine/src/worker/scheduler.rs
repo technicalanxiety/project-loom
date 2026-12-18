@@ -381,6 +381,9 @@ async fn run_embedding_backfill(
         SELECT f.namespace FROM loom_facts f
         JOIN loom_fact_state fs ON fs.fact_id = f.id
         WHERE f.deleted_at IS NULL AND fs.embedding IS NULL
+        UNION
+        SELECT namespace FROM loom_episodes
+        WHERE deleted_at IS NULL AND processing_status = 'completed' AND embedding IS NULL
         "#,
     )
     .fetch_all(pool)
@@ -403,10 +406,19 @@ async fn run_embedding_backfill(
                 break;
             }
         }
+        let mut episodes = 0;
+        loop {
+            let n = extract::embed_pending_episodes(pool, llm, config, namespace).await?;
+            episodes += n;
+            if (n as i64) < extract::EMBED_BATCH {
+                break;
+            }
+        }
         tracing::info!(
             namespace,
             entities,
             facts,
+            episodes,
             "embedding backfill pass complete"
         );
     }

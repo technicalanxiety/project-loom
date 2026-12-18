@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::config::LlmConfig;
 use crate::db::{consolidation, entities, procedures};
 use crate::llm::client::LlmClient;
-use crate::llm::embeddings::generate_embedding;
+use crate::llm::embeddings::{generate_embedding, EmbeddingRole};
 use crate::llm::extraction::sanitize_schema_for_ollama;
 use crate::types::summary::{ConsolidationResult, CoverageItem, SynthesisResponse};
 
@@ -266,9 +266,14 @@ async fn synthesize_cluster(
 
     validate_coverage(&synthesis.coverage, cluster.fact_ids.len())?;
 
-    let embedding = generate_embedding(llm, config, &synthesis.summary_text)
-        .await
-        .map_err(|e| ConsolidationError::Llm(e.to_string()))?;
+    let embedding = generate_embedding(
+        llm,
+        config,
+        EmbeddingRole::Document,
+        &synthesis.summary_text,
+    )
+    .await
+    .map_err(|e| ConsolidationError::Llm(e.to_string()))?;
 
     let contains_sole_source = cluster
         .facts

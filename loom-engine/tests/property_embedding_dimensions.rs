@@ -15,7 +15,9 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use loom_engine::config::LlmConfig;
 use loom_engine::llm::client::LlmClient;
-use loom_engine::llm::embeddings::{generate_embedding, EmbeddingError, EXPECTED_DIMENSION};
+use loom_engine::llm::embeddings::{
+    generate_embedding, EmbeddingError, EmbeddingRole, EXPECTED_DIMENSION,
+};
 
 /// Build an `LlmClient` + `LlmConfig` pointing at the given mock server URI.
 fn test_config(server_uri: &str) -> (LlmClient, LlmConfig) {
@@ -72,7 +74,7 @@ mod correct_dimensions {
                     .await;
 
                 let (client, config) = test_config(&server.uri());
-                let result = generate_embedding(&client, &config, &text).await;
+                let result = generate_embedding(&client, &config, EmbeddingRole::Document, &text).await;
 
                 let vec = result.expect("embedding generation should succeed");
                 prop_assert_eq!(
@@ -122,7 +124,7 @@ mod wrong_dimensions {
                     .await;
 
                 let (client, config) = test_config(&server.uri());
-                let result = generate_embedding(&client, &config, &text).await;
+                let result = generate_embedding(&client, &config, EmbeddingRole::Document, &text).await;
 
                 let err = result.expect_err(
                     "embedding generation should fail for wrong dimensions",

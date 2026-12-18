@@ -318,10 +318,14 @@ pub async fn handle_loom_think(
     // -----------------------------------------------------------------------
     // Stage 3: Generate query embedding
     // -----------------------------------------------------------------------
-    let query_embedding_vec =
-        embeddings::generate_embedding(&state.llm_client, &state.config.llm, &req.query)
-            .await
-            .map_err(|e| McpError::Embedding(e.to_string()))?;
+    let query_embedding_vec = embeddings::generate_embedding(
+        &state.llm_client,
+        &state.config.llm,
+        embeddings::EmbeddingRole::Query,
+        &req.query,
+    )
+    .await
+    .map_err(|e| McpError::Embedding(e.to_string()))?;
 
     let query_embedding = pgvector::Vector::from(query_embedding_vec);
 

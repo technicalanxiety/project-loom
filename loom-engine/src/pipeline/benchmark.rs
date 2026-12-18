@@ -569,7 +569,14 @@ async fn run_condition_b(
 ) -> CondResult {
     let start = Instant::now();
 
-    let emb_vec = match embeddings::generate_embedding(llm_client, &config.llm, &task.query).await {
+    let emb_vec = match embeddings::generate_embedding(
+        llm_client,
+        &config.llm,
+        embeddings::EmbeddingRole::Query,
+        &task.query,
+    )
+    .await
+    {
         Ok(v) => v,
         Err(e) => {
             return (
@@ -700,7 +707,14 @@ async fn run_condition_c(
 ) -> CondResult {
     let start = Instant::now();
 
-    let emb_vec = match embeddings::generate_embedding(llm_client, &config.llm, &task.query).await {
+    let emb_vec = match embeddings::generate_embedding(
+        llm_client,
+        &config.llm,
+        embeddings::EmbeddingRole::Query,
+        &task.query,
+    )
+    .await
+    {
         Ok(v) => v,
         Err(e) => {
             return (

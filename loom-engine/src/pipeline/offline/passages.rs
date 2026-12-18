@@ -20,7 +20,7 @@ use sqlx::PgPool;
 use crate::config::LlmConfig;
 use crate::db::passages::{self, NewPassage};
 use crate::llm::client::LlmClient;
-use crate::llm::embeddings;
+use crate::llm::embeddings::{self, EmbeddingRole};
 
 /// Upper bound on a passage's length in characters.
 pub const TARGET_CHARS: usize = 1_600;
@@ -203,7 +203,14 @@ pub async fn build_pending_passages(
         for episode in pending {
             let mut rows = Vec::new();
             for p in chunk(&episode.content) {
-                match embeddings::generate_embedding(client, config, &p.text).await {
+                match embeddings::generate_embedding(
+                    client,
+                    config,
+                    EmbeddingRole::Document,
+                    &p.text,
+                )
+                .await
+                {
                     Ok(embedding) => rows.push(NewPassage {
                         seq: p.seq,
                         char_start: p.char_start as i32,
