@@ -115,9 +115,12 @@ observation counts.
 
 ## Coding conventions for this repo
 
-- **Rust**: stable, tokio + axum 0.8 + sqlx 0.8. The `ring` crypto
+- **Rust**: stable, tokio + axum 0.8 + sqlx 0.9. The `ring` crypto
   provider is installed at startup (see `src/crypto.rs`) — do not
-  pull in `aws-lc-sys`. Compile-time checked SQL via sqlx.
+  pull in `aws-lc-sys`. SQL goes through sqlx's runtime-checked
+  `query`/`query_as` functions, not the compile-time macros, so builds
+  need no database or `.sqlx` offline data. Integration tests are what
+  catch SQL errors.
 - **Dashboard**: React 19 + Vite 8 + TypeScript 6 + vitest 4 + biome 2.
 - **No defensive coding beyond system boundaries.** Don't validate
   internal invariants that the type system or DB constraints already
