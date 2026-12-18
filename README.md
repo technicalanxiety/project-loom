@@ -588,11 +588,15 @@ Runs the full online pipeline: classify intent → select retrieval profiles →
 
 | Task Class | Retrieval Profiles |
 |------------|-------------------|
-| `debug` | graph_neighborhood, episode_recall |
+| `debug` | graph_neighborhood, fact_lookup |
 | `architecture` | fact_lookup, graph_neighborhood |
-| `compliance` | episode_recall, fact_lookup |
+| `compliance` | fact_lookup |
 | `writing` | fact_lookup |
 | `chat` | fact_lookup |
+
+`passage_search` (verbatim episode passages, vector plus full-text) and
+`procedure_assist` run on every query outside the class mapping. See
+[ADR-017](docs/adr/017-passage-retrieval.md).
 
 ---
 

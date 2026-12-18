@@ -197,7 +197,7 @@ pub fn apply_compression_bonus(relevance_score: f64, fact_count: i32) -> f64 {
 mod tests {
     use super::*;
     use crate::pipeline::online::retrieve::{
-        CandidatePayload, EpisodeCandidate, FactCandidate, ProcedureCandidate,
+        CandidatePayload, FactCandidate, PassageCandidate, ProcedureCandidate,
     };
     use chrono::Utc;
     use uuid::Uuid;
@@ -206,7 +206,7 @@ mod tests {
     fn make_candidate(memory_type: MemoryType, score: f64) -> RetrievalCandidate {
         let profile = match &memory_type {
             MemoryType::Episodic => {
-                crate::pipeline::online::retrieve::RetrievalProfile::EpisodeRecall
+                crate::pipeline::online::retrieve::RetrievalProfile::PassageSearch
             }
             MemoryType::Semantic | MemoryType::Summary => {
                 crate::pipeline::online::retrieve::RetrievalProfile::FactLookup
@@ -220,7 +220,9 @@ mod tests {
         };
 
         let payload = match &memory_type {
-            MemoryType::Episodic => CandidatePayload::Episode(EpisodeCandidate {
+            MemoryType::Episodic => CandidatePayload::Passage(PassageCandidate {
+                episode_id: Uuid::new_v4(),
+                seq: 0,
                 source: "test".to_string(),
                 content: "test content".to_string(),
                 occurred_at: Utc::now(),

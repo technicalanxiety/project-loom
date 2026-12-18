@@ -48,6 +48,8 @@ pub struct ForgetReport {
     pub summaries_invalidated: u64,
     /// Procedures soft-deleted because their only source was forgotten.
     pub procedures_deleted: u64,
+    /// Verbatim passages of the forgotten episode, deleted outright.
+    pub passages_deleted: u64,
     /// Entities soft-deleted because nothing references them any more.
     pub entities_deleted: u64,
     /// Hot-tier snapshots that had forgotten items removed.
@@ -110,6 +112,13 @@ pub async fn forget_episode(
         episodes_purged: 1,
         ..Default::default()
     };
+
+    report.passages_deleted =
+        sqlx::query("DELETE FROM loom_episode_passages WHERE episode_id = $1")
+            .bind(episode_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
 
     let deleted_facts: Vec<Uuid> = sqlx::query_scalar(
         "UPDATE loom_facts

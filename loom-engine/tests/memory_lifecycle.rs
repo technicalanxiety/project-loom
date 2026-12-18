@@ -389,6 +389,7 @@ mod summary_recall {
             &pool,
             &[RetrievalProfile::FactLookup],
             &axis(0),
+            "Loom",
             &ns,
             &["Loom".to_string()],
             &TaskClass::Architecture,
@@ -419,11 +420,9 @@ mod summary_recall {
 
         let result = execute_profiles(
             &pool,
-            &[
-                RetrievalProfile::GraphNeighborhood,
-                RetrievalProfile::EpisodeRecall,
-            ],
+            &[RetrievalProfile::GraphNeighborhood],
             &axis(0),
+            "Loom",
             &ns,
             &["Loom".to_string()],
             &TaskClass::Debug,
@@ -498,7 +497,7 @@ mod procedure_recall {
     /// and query embedding.
     async fn compile(pool: &PgPool, ns: &str, class: TaskClass, format: OutputFormat) -> String {
         let profiles = merge_profiles(&class, None);
-        let retrieved = execute_profiles(pool, &profiles, &axis(0), ns, &[], &class)
+        let retrieved = execute_profiles(pool, &profiles, &axis(0), "", ns, &[], &class)
             .await
             .expect("execute profiles");
         let ranked = rank_candidates(apply_weights(retrieved.candidates, &class));

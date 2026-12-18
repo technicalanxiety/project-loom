@@ -19,7 +19,7 @@ use loom_engine::pipeline::online::compile::{
 };
 use loom_engine::pipeline::online::rank;
 use loom_engine::pipeline::online::retrieve::{
-    CandidatePayload, EpisodeCandidate, FactCandidate, MemoryType, RetrievalCandidate,
+    CandidatePayload, FactCandidate, MemoryType, PassageCandidate, RetrievalCandidate,
     RetrievalProfile,
 };
 use loom_engine::pipeline::online::weight;
@@ -68,9 +68,11 @@ fn mock_candidates(count: usize) -> Vec<RetrievalCandidate> {
                 RetrievalCandidate {
                     id: Uuid::new_v4(),
                     score,
-                    source_profile: RetrievalProfile::EpisodeRecall,
+                    source_profile: RetrievalProfile::PassageSearch,
                     memory_type: MemoryType::Episodic,
-                    payload: CandidatePayload::Episode(EpisodeCandidate {
+                    payload: CandidatePayload::Passage(PassageCandidate {
+                        episode_id: uuid::Uuid::new_v4(),
+                        seq: 0,
                         source: "test".to_string(),
                         content: format!("Episode content for test candidate {i}"),
                         occurred_at: Utc::now(),

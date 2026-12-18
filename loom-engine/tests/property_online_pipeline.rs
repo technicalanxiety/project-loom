@@ -252,16 +252,13 @@ mod retrieval_profile_mapping_and_cap {
             let expected = match class {
                 TaskClass::Debug => vec![
                     RetrievalProfile::GraphNeighborhood,
-                    RetrievalProfile::EpisodeRecall,
+                    RetrievalProfile::FactLookup,
                 ],
                 TaskClass::Architecture => vec![
                     RetrievalProfile::FactLookup,
                     RetrievalProfile::GraphNeighborhood,
                 ],
-                TaskClass::Compliance => vec![
-                    RetrievalProfile::EpisodeRecall,
-                    RetrievalProfile::FactLookup,
-                ],
+                TaskClass::Compliance => vec![RetrievalProfile::FactLookup],
                 TaskClass::Writing => vec![RetrievalProfile::FactLookup],
                 TaskClass::Chat => vec![RetrievalProfile::FactLookup],
             };
@@ -566,7 +563,7 @@ mod hard_exclusion_by_weight {
     use chrono::Utc;
     use loom_engine::pipeline::online::rank::rank_candidates;
     use loom_engine::pipeline::online::retrieve::{
-        CandidatePayload, EpisodeCandidate, FactCandidate, MemoryType, ProcedureCandidate,
+        CandidatePayload, FactCandidate, MemoryType, PassageCandidate, ProcedureCandidate,
         RetrievalCandidate, RetrievalProfile,
     };
     use loom_engine::pipeline::online::weight::{apply_weights, weight_for_memory_type};
@@ -593,8 +590,10 @@ mod hard_exclusion_by_weight {
     fn build_candidate(memory_type: MemoryType, score: f64) -> RetrievalCandidate {
         let (profile, payload) = match &memory_type {
             MemoryType::Episodic => (
-                RetrievalProfile::EpisodeRecall,
-                CandidatePayload::Episode(EpisodeCandidate {
+                RetrievalProfile::PassageSearch,
+                CandidatePayload::Passage(PassageCandidate {
+                    episode_id: uuid::Uuid::new_v4(),
+                    seq: 0,
                     source: "test".to_string(),
                     content: "test content".to_string(),
                     occurred_at: Utc::now(),
@@ -1658,7 +1657,7 @@ mod hot_tier_injection {
 /// tags (loom, identity, project, knowledge, episodes, patterns) with model,
 /// token count, namespace, and task class attributes. For any compact output
 /// compilation, the result should be a valid JSON object with ns, task,
-/// identity, facts, recent, and patterns fields.
+/// identity, facts, passages, and patterns fields.
 mod output_format_correctness {
     use super::*;
     use loom_engine::pipeline::online::compile::{
@@ -1666,7 +1665,7 @@ mod output_format_correctness {
     };
     use loom_engine::pipeline::online::rank::RankedCandidate;
     use loom_engine::pipeline::online::retrieve::{
-        CandidatePayload, EpisodeCandidate, FactCandidate, MemoryType, ProcedureCandidate,
+        CandidatePayload, FactCandidate, MemoryType, PassageCandidate, ProcedureCandidate,
         RetrievalCandidate, RetrievalProfile,
     };
     use loom_engine::types::classification::TaskClass;
@@ -1730,9 +1729,11 @@ mod output_format_correctness {
         let candidate = RetrievalCandidate {
             id: Uuid::new_v4(),
             score,
-            source_profile: RetrievalProfile::EpisodeRecall,
+            source_profile: RetrievalProfile::PassageSearch,
             memory_type: MemoryType::Episodic,
-            payload: CandidatePayload::Episode(EpisodeCandidate {
+            payload: CandidatePayload::Passage(PassageCandidate {
+                episode_id: uuid::Uuid::new_v4(),
+                seq: 0,
                 source: "claude-code".to_string(),
                 content: "Test episode content for property testing".to_string(),
                 occurred_at: chrono::Utc::now(),
@@ -1929,7 +1930,7 @@ mod output_format_correctness {
             prop_assert!(parsed.get("task").is_some(), "Missing 'task' field");
             prop_assert!(parsed.get("identity").is_some(), "Missing 'identity' field");
             prop_assert!(parsed.get("facts").is_some(), "Missing 'facts' field");
-            prop_assert!(parsed.get("recent").is_some(), "Missing 'recent' field");
+            prop_assert!(parsed.get("passages").is_some(), "Missing 'passages' field");
             prop_assert!(parsed.get("patterns").is_some(), "Missing 'patterns' field");
 
             // Property: ns and task should match input.
@@ -1945,9 +1946,9 @@ mod output_format_correctness {
                 "task field should match input task class"
             );
 
-            // Property: facts, recent, patterns should be arrays.
+            // Property: facts, passages, patterns should be arrays.
             prop_assert!(parsed["facts"].is_array(), "facts should be an array");
-            prop_assert!(parsed["recent"].is_array(), "recent should be an array");
+            prop_assert!(parsed["passages"].is_array(), "passages should be an array");
             prop_assert!(parsed["patterns"].is_array(), "patterns should be an array");
         }
     }
@@ -1994,7 +1995,7 @@ mod output_format_correctness {
 
         /// Test that compact JSON episodes have the correct keys.
         #[test]
-        fn compact_episodes_have_correct_keys(
+        fn compact_passages_have_correct_keys(
             score in relevance_score(),
         ) {
             let candidates = vec![build_ranked_episode(score)];
@@ -2013,10 +2014,12 @@ mod output_format_correctness {
             let parsed: serde_json::Value =
                 serde_json::from_str(&result.package.context_package).unwrap();
 
-            let recent = parsed["recent"].as_array().unwrap();
-            prop_assert!(!recent.is_empty(), "Should have at least one episode");
+            let passages = parsed["passages"].as_array().unwrap();
+            prop_assert!(!passages.is_empty(), "Should have at least one passage");
 
-            for ep in recent {
+            for ep in passages {
+                prop_assert!(ep.get("episode").is_some(), "passage missing 'episode' key");
+                prop_assert!(ep.get("seq").is_some(), "passage missing 'seq' key");
                 prop_assert!(ep.get("date").is_some(), "episode missing 'date' key");
                 prop_assert!(ep.get("src").is_some(), "episode missing 'src' key");
                 prop_assert!(ep.get("text").is_some(), "episode missing 'text' key");

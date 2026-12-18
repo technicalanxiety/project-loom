@@ -401,6 +401,7 @@ export interface ForgetReport {
   facts_restored: number;
   summaries_invalidated: number;
   procedures_deleted: number;
+  passages_deleted: number;
   entities_deleted: number;
   snapshots_scrubbed: number;
   audit_queries_cleared: number;

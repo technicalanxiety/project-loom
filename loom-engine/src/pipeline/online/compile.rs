@@ -23,12 +23,13 @@
 
 use std::collections::HashSet;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::pipeline::online::rank::RankedCandidate;
-use crate::pipeline::online::retrieve::{CandidatePayload, MemoryType, RetrievalCandidate};
+use crate::pipeline::online::retrieve::{
+    CandidatePayload, MemoryType, PassageCandidate, RetrievalCandidate,
+};
 use crate::types::classification::TaskClass;
 use crate::types::compilation::{CompiledPackage, OutputFormat};
 use crate::types::ingestion::IngestionMode;
@@ -39,6 +40,13 @@ use crate::types::ingestion::IngestionMode;
 
 /// Default warm tier token budget when no namespace config is available.
 pub const DEFAULT_WARM_TIER_BUDGET: usize = 3000;
+
+/// How many of the best-ranked passages are offered the warm tier budget
+/// before any other candidate. Class weights rank passages below facts for
+/// most classes, and without a reservation the verbatim source text lost
+/// every slot to facts derived from it (ADR-017). Six passages cost at most
+/// about 1,200 tokens of the default 3,000.
+pub const PASSAGE_RESERVE: usize = 6;
 
 // ---------------------------------------------------------------------------
 // Hot tier item
@@ -210,7 +218,7 @@ pub struct CompilationResult {
 pub fn estimate_candidate_tokens(candidate: &RetrievalCandidate) -> usize {
     match &candidate.payload {
         CandidatePayload::Fact(_) => 50,
-        CandidatePayload::Episode(ep) => {
+        CandidatePayload::Passage(ep) => {
             // ~1 token per 4 characters, clamped to [20, 200].
             (ep.content.len() / 4).clamp(20, 200)
         }
@@ -270,8 +278,9 @@ pub fn deduplicate_candidates(
 /// Select warm tier candidates within the token budget, letting summaries
 /// replace the facts they cover.
 ///
-/// Candidates arrive sorted by score descending and are admitted greedily.
-/// A summary's source facts are suppressed only once the summary itself is
+/// Candidates arrive sorted by score descending and are admitted greedily,
+/// except that the top [`PASSAGE_RESERVE`] passages are offered the budget
+/// first. Kept candidates come back in score order. A summary's source facts are suppressed only once the summary itself is
 /// admitted, so a summary cut for budget never takes its facts with it.
 /// Admitting a summary evicts its already-admitted source facts and refunds
 /// their tokens; candidates that missed the budget earlier get another pass
@@ -287,6 +296,13 @@ pub fn select_within_budget(
     let mut used = 0usize;
     let mut rejected = Vec::new();
     let mut pending: Vec<(usize, RankedCandidate)> = candidates.into_iter().enumerate().collect();
+    let reserved: Vec<usize> = pending
+        .iter()
+        .filter(|(_, rc)| matches!(rc.candidate.payload, CandidatePayload::Passage(_)))
+        .take(PASSAGE_RESERVE)
+        .map(|(order, _)| *order)
+        .collect();
+    pending.sort_by_key(|(order, _)| !reserved.contains(order));
 
     let is_fact = |rc: &RankedCandidate| matches!(rc.candidate.payload, CandidatePayload::Fact(_));
     let reject = |rc: &RankedCandidate, reason: &str| RejectedItem {
@@ -501,9 +517,9 @@ pub fn compile_package(input: CompilationInput) -> CompilationResult {
 ///   <knowledge>
 ///     <fact subject="..." predicate="..." object="..." evidence="..." observed="..." source="..."/>
 ///   </knowledge>
-///   <episodes>
-///     <episode date="..." source="..." id="...">...</episode>
-///   </episodes>
+///   <passages>
+///     <passage episode="..." seq="..." date="..." source="...">...</passage>
+///   </passages>
 ///   <patterns>
 ///     <pattern confidence="0.85" observations="5">...</pattern>
 ///   </patterns>
@@ -517,7 +533,7 @@ pub fn format_structured(
     target_model: &str,
 ) -> String {
     let mut facts = Vec::new();
-    let mut episodes = Vec::new();
+    let mut passages = Vec::new();
     let mut patterns = Vec::new();
     let mut identity = String::new();
     let mut project = String::new();
@@ -575,14 +591,8 @@ pub fn format_structured(
                     sole_source,
                 ));
             }
-            CandidatePayload::Episode(ep) => {
-                episodes.push(format_structured_episode(
-                    &ep.occurred_at,
-                    &ep.source,
-                    &rc.candidate.id,
-                    &ep.content,
-                    mode,
-                ));
+            CandidatePayload::Passage(ep) => {
+                passages.push(format_structured_passage(ep, mode));
             }
             CandidatePayload::Graph(g) => {
                 if let (Some(pred), Some(subject), Some(object)) =
@@ -622,7 +632,7 @@ pub fn format_structured(
 
     // Estimate token count for the root tag.
     let estimated_tokens =
-        estimate_structured_tokens(&identity, &project, &facts, &episodes, &patterns);
+        estimate_structured_tokens(&identity, &project, &facts, &passages, &patterns);
 
     let mut out = String::new();
     out.push_str(&format!(
@@ -655,14 +665,14 @@ pub fn format_structured(
         out.push_str("  </knowledge>\n");
     }
 
-    if !episodes.is_empty() {
-        out.push_str("  <episodes>\n");
-        for ep in &episodes {
+    if !passages.is_empty() {
+        out.push_str("  <passages>\n");
+        for p in &passages {
             out.push_str("    ");
-            out.push_str(ep);
+            out.push_str(p);
             out.push('\n');
         }
-        out.push_str("  </episodes>\n");
+        out.push_str("  </passages>\n");
     }
 
     if !patterns.is_empty() {
@@ -712,30 +722,25 @@ fn format_structured_fact(
     )
 }
 
-/// Format a single episode as an XML element.
+/// Format a verbatim episode passage as an XML element.
 ///
-/// Emits `mode="<ingestion_mode>"` when the effective mode is known, so
-/// readers can see per-episode provenance alongside the facts derived from
-/// it. Omitted when `None` (synthetic candidates in tests).
-fn format_structured_episode(
-    occurred_at: &DateTime<Utc>,
-    source: &str,
-    id: &Uuid,
-    content: &str,
-    mode: Option<IngestionMode>,
-) -> String {
-    let date = occurred_at.format("%Y-%m-%d").to_string();
+/// `episode` is the source episode's id, the one `loom_forget` takes, and
+/// `seq` the passage's position in it. Emits `mode="<ingestion_mode>"` when
+/// the mode is known; omitted when `None` (synthetic candidates in tests).
+fn format_structured_passage(p: &PassageCandidate, mode: Option<IngestionMode>) -> String {
+    let date = p.occurred_at.format("%Y-%m-%d").to_string();
     let mode_attr = match mode {
         Some(m) => format!(" mode=\"{m}\""),
         None => String::new(),
     };
     format!(
-        "<episode date=\"{}\" source=\"{}\" id=\"{}\"{}>{}</episode>",
+        "<passage episode=\"{}\" seq=\"{}\" date=\"{}\" source=\"{}\"{}>{}</passage>",
+        p.episode_id,
+        p.seq,
         xml_escape(&date),
-        xml_escape(source),
-        id,
+        xml_escape(&p.source),
         mode_attr,
-        xml_escape(content),
+        xml_escape(&p.content),
     )
 }
 
@@ -803,7 +808,7 @@ fn format_source_episodes(episodes: &[Uuid]) -> String {
 ///   "task": "architecture",
 ///   "identity": "Project memory context",
 ///   "facts": [{"s": "...", "p": "...", "o": "...", "e": "...", "t": "..."}],
-///   "recent": [{"date": "...", "src": "...", "text": "..."}],
+///   "passages": [{"episode": "...", "seq": 0, "date": "...", "src": "...", "text": "..."}],
 ///   "patterns": [{"p": "...", "c": 0.85, "n": 5}]
 /// }
 /// ```
@@ -814,7 +819,7 @@ pub fn format_compact(
     task_class: &TaskClass,
 ) -> String {
     let mut facts: Vec<serde_json::Value> = Vec::new();
-    let mut recent: Vec<serde_json::Value> = Vec::new();
+    let mut passages: Vec<serde_json::Value> = Vec::new();
     let mut patterns: Vec<serde_json::Value> = Vec::new();
     let mut identity = String::new();
 
@@ -867,8 +872,10 @@ pub fn format_compact(
                 }
                 facts.push(obj);
             }
-            CandidatePayload::Episode(ep) => {
+            CandidatePayload::Passage(ep) => {
                 let mut obj = serde_json::json!({
+                    "episode": ep.episode_id,
+                    "seq": ep.seq,
                     "date": ep.occurred_at.format("%Y-%m-%d").to_string(),
                     "src": ep.source,
                     "text": ep.content,
@@ -876,7 +883,7 @@ pub fn format_compact(
                 if let Some(m) = mode {
                     obj["mode"] = serde_json::Value::String(m.to_string());
                 }
-                recent.push(obj);
+                passages.push(obj);
             }
             CandidatePayload::Graph(g) => {
                 if let (Some(pred), Some(subject), Some(object)) =
@@ -927,7 +934,7 @@ pub fn format_compact(
         "task": task_class.to_string(),
         "identity": identity,
         "facts": facts,
-        "recent": recent,
+        "passages": passages,
         "patterns": patterns,
     });
 
@@ -1015,7 +1022,7 @@ mod tests {
     use super::*;
     use crate::pipeline::online::rank::RankedCandidate;
     use crate::pipeline::online::retrieve::{
-        CandidatePayload, EpisodeCandidate, FactCandidate, MemoryType, ProcedureCandidate,
+        CandidatePayload, FactCandidate, MemoryType, PassageCandidate, ProcedureCandidate,
         RetrievalCandidate, RetrievalProfile,
     };
     use crate::types::compilation::RankingScore;
@@ -1186,6 +1193,53 @@ mod tests {
     }
 
     #[test]
+    fn reserved_passages_are_admitted_before_higher_ranked_facts() {
+        let facts: Vec<RankedCandidate> = (0..10).map(|_| make_ranked_fact(0.9)).collect();
+        let passage = make_ranked_episode(0.1, &"verbatim answer text ".repeat(20));
+        let passage_id = passage.candidate.id;
+        let fact_tokens = estimate_candidate_tokens(&facts[0].candidate);
+        let budget = estimate_candidate_tokens(&passage.candidate) + 2 * fact_tokens;
+
+        let mut candidates = facts;
+        candidates.push(passage);
+        let (kept, rejected) = select_within_budget(candidates, budget, 0);
+
+        assert!(kept.iter().any(|rc| rc.candidate.id == passage_id));
+        assert_eq!(kept.len(), 3, "the passage plus two facts fit");
+        assert_eq!(
+            kept.last().map(|rc| rc.candidate.id),
+            Some(passage_id),
+            "kept candidates stay in score order"
+        );
+        assert_eq!(rejected.len(), 8);
+        assert!(rejected.iter().all(|r| r.reason == "token_budget_exceeded"));
+    }
+
+    #[test]
+    fn only_the_top_passages_are_reserved() {
+        let fact = make_ranked_fact(0.9);
+        let fact_id = fact.candidate.id;
+        let passages: Vec<RankedCandidate> = (0..PASSAGE_RESERVE + 1)
+            .map(|i| make_ranked_episode(0.5 - i as f64 * 0.01, "short passage"))
+            .collect();
+        let last_passage_id = passages[PASSAGE_RESERVE].candidate.id;
+        let budget: usize = passages[..PASSAGE_RESERVE]
+            .iter()
+            .map(|rc| estimate_candidate_tokens(&rc.candidate))
+            .sum::<usize>()
+            + estimate_candidate_tokens(&fact.candidate);
+
+        let mut candidates = vec![fact];
+        candidates.extend(passages);
+        let (kept, rejected) = select_within_budget(candidates, budget, 0);
+
+        assert!(kept.iter().any(|rc| rc.candidate.id == fact_id));
+        assert_eq!(kept.len(), PASSAGE_RESERVE + 1);
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].id, last_passage_id);
+    }
+
+    #[test]
     fn graph_fact_renders_real_endpoints_not_entity_type() {
         let rc = ranked(RetrievalCandidate {
             id: Uuid::new_v4(),
@@ -1214,9 +1268,11 @@ mod tests {
         let candidate = RetrievalCandidate {
             id: Uuid::new_v4(),
             score,
-            source_profile: RetrievalProfile::EpisodeRecall,
+            source_profile: RetrievalProfile::PassageSearch,
             memory_type: MemoryType::Episodic,
-            payload: CandidatePayload::Episode(EpisodeCandidate {
+            payload: CandidatePayload::Passage(PassageCandidate {
+                episode_id: Uuid::new_v4(),
+                seq: 0,
                 source: "claude-code".to_string(),
                 content: content.to_string(),
                 occurred_at: Utc::now(),
@@ -1376,27 +1432,31 @@ mod tests {
     }
 
     #[test]
-    fn structured_format_contains_episodes_section() {
+    fn structured_format_contains_passages_section() {
         let input = sample_input();
         let result = compile_package(input);
         let pkg = &result.package.context_package;
 
-        assert!(pkg.contains("<episodes>"), "should contain <episodes> tag");
+        assert!(pkg.contains("<passages>"), "should contain <passages> tag");
         assert!(
-            pkg.contains("<episode "),
-            "should contain <episode> elements"
+            pkg.contains("<passage "),
+            "should contain <passage> elements"
         );
     }
 
     #[test]
-    fn structured_format_episode_has_required_attributes() {
+    fn structured_format_passage_has_required_attributes() {
         let input = sample_input();
         let result = compile_package(input);
         let pkg = &result.package.context_package;
 
-        assert!(pkg.contains("date=\""), "episode should have date attr");
-        assert!(pkg.contains("source=\""), "episode should have source attr");
-        assert!(pkg.contains("id=\""), "episode should have id attr");
+        assert!(
+            pkg.contains("episode=\""),
+            "passage should have episode attr"
+        );
+        assert!(pkg.contains("seq=\""), "passage should have seq attr");
+        assert!(pkg.contains("date=\""), "passage should have date attr");
+        assert!(pkg.contains("source=\""), "passage should have source attr");
     }
 
     #[test]
@@ -1471,7 +1531,10 @@ mod tests {
             "should have 'identity' field"
         );
         assert!(parsed.get("facts").is_some(), "should have 'facts' field");
-        assert!(parsed.get("recent").is_some(), "should have 'recent' field");
+        assert!(
+            parsed.get("passages").is_some(),
+            "should have 'passages' field"
+        );
         assert!(
             parsed.get("patterns").is_some(),
             "should have 'patterns' field"
@@ -1513,17 +1576,22 @@ mod tests {
     }
 
     #[test]
-    fn compact_format_recent_have_correct_keys() {
+    fn compact_format_passages_have_correct_keys() {
         let mut input = sample_input();
         input.format = OutputFormat::Compact;
         let result = compile_package(input);
         let pkg = &result.package.context_package;
 
         let parsed: serde_json::Value = serde_json::from_str(pkg).unwrap();
-        let recent = parsed["recent"].as_array().unwrap();
-        assert!(!recent.is_empty(), "should have at least one episode");
+        let passages = parsed["passages"].as_array().unwrap();
+        assert!(!passages.is_empty(), "should have at least one passage");
 
-        let ep = &recent[0];
+        let ep = &passages[0];
+        assert!(
+            ep.get("episode").is_some(),
+            "passage should have 'episode' field"
+        );
+        assert!(ep.get("seq").is_some(), "passage should have 'seq' field");
         assert!(ep.get("date").is_some(), "episode should have 'date' field");
         assert!(ep.get("src").is_some(), "episode should have 'src' field");
         assert!(ep.get("text").is_some(), "episode should have 'text' field");
@@ -1643,17 +1711,17 @@ mod tests {
     }
 
     #[test]
-    fn compact_output_includes_episode_source() {
+    fn compact_output_includes_passage_source() {
         let mut input = sample_input();
         input.format = OutputFormat::Compact;
         let result = compile_package(input);
         let pkg = &result.package.context_package;
 
         let parsed: serde_json::Value = serde_json::from_str(pkg).unwrap();
-        let recent = parsed["recent"].as_array().unwrap();
-        if !recent.is_empty() {
+        let passages = parsed["passages"].as_array().unwrap();
+        if !passages.is_empty() {
             assert!(
-                recent[0].get("src").is_some(),
+                passages[0].get("src").is_some(),
                 "episode should include source provenance"
             );
         }
