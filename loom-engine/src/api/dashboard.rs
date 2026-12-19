@@ -824,23 +824,11 @@ pub async fn handle_dashboard_health(
     .fetch_one(pool)
     .await?;
 
-    // Most recent extraction model, falling back to configured model name
-    let extraction_model: Option<String> = sqlx::query_scalar(
-        "SELECT extraction_model FROM loom_episodes WHERE extraction_model IS NOT NULL ORDER BY ingested_at DESC LIMIT 1",
-    )
-    .fetch_optional(pool)
-    .await?
-    .flatten()
-    .or_else(|| Some(state.config.llm.extraction_model.clone()));
-
-    // Most recent classification model, falling back to configured model name
-    let classification_model: Option<String> = sqlx::query_scalar(
-        "SELECT classification_model FROM loom_episodes WHERE classification_model IS NOT NULL ORDER BY ingested_at DESC LIMIT 1",
-    )
-    .fetch_optional(pool)
-    .await?
-    .flatten()
-    .or_else(|| Some(state.config.llm.classification_model.clone()));
+    // The configured models, not the last ones recorded on an episode: the
+    // newest episodes may still be queued, and a model switch should show
+    // at once.
+    let extraction_model = Some(state.config.llm.extraction_model.clone());
+    let classification_model = Some(state.config.llm.classification_model.clone());
 
     Ok(Json(PipelineHealthResponse {
         episodes_by_source: episodes_by_source

@@ -105,6 +105,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The dashboard's extraction and classification model cards show the
+  configured models. They showed the model recorded on the most recently
+  ingested episode, which lagged a model switch while new episodes queued.
 - Summaries were embedded with the synthesis model instead of
   `nomic-embed-text`; they are now embedded before anything is written.
 - Consolidation never ran: `identify_clusters` joined on a column that does
