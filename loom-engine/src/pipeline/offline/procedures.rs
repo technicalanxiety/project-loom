@@ -251,8 +251,13 @@ pub async fn flag_candidate_procedures(
 
     for pattern in &detected {
         // Generate embedding for the pattern text.
-        let embedding_vec =
-            embeddings::generate_embedding(client, config, &pattern.pattern).await?;
+        let embedding_vec = embeddings::generate_embedding(
+            client,
+            config,
+            embeddings::EmbeddingRole::Symmetric,
+            &pattern.pattern,
+        )
+        .await?;
         let embedding = Vector::from(embedding_vec.clone());
 
         // Check for existing similar procedure in the namespace.

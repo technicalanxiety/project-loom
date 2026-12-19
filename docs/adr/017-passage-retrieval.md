@@ -181,3 +181,45 @@ by vector similarity, so neither change reaches them.
   dashboard. Older audit rows keep the old name.
 - The single episode embedding stays. Passages don't replace it, and it
   can be removed later if nothing uses it.
+
+## Amendment 2026-12-18: nomic-embed-text task prefixes
+
+nomic-embed-text is trained with task prefixes, and Loom sent none. Every
+embedding call now names a role (`EmbeddingRole` in `llm/embeddings.rs`):
+
+| Role | Prefix | Used for |
+|------|--------|----------|
+| Query | `search_query: ` | the `loom_think` and benchmark query |
+| Document | `search_document: ` | passages, facts, episodes, summaries |
+| Symmetric | none | entities, procedures |
+
+Entities and procedures stay unprefixed because their stored vectors are
+also merge probes compared with each other against tuned thresholds
+(entity resolution 0.92, health check 0.85, procedure dedup 0.88). The
+document prefix raises every pairwise similarity: across the 701
+procedures, pairs at or above 0.88 went from 0 to 244 and the median
+from 0.52 to 0.64. Retuning those thresholds is a separate change.
+
+Migration 030 clears fact and episode embeddings and truncates passages.
+The embedding backfill (which now covers completed episodes) and the
+passage job rebuild them. Entity and procedure vectors are kept.
+
+**Evidence.** An offline bake-off scored the answer passage's rank in
+the fused passage search for 57 questions across three namespaces
+(technical-anxiety 25, project-loom 16, weaving-memory 16):
+
+| Setup | Fused top 6 | Fused top 12 |
+|-------|-------------|--------------|
+| nomic, no prefixes (before) | 47 | 52 |
+| nomic + prefixes | 49 | 53 |
+| embeddinggemma + prompts, keyword at half weight | 51 | 54 |
+
+The gains are small, and embeddinggemma's lead came from one namespace:
+on the other two it tied nomic and ranked some answers far lower. The
+prefixes cost only a re-embed, so they ship; the model stays. The
+questions were written by Claude while reading the passages, so they
+share wording with the answers and understate what queries written from
+memory need. Keyword fusion keeps equal weight, which scored best with
+nomic. Changing `EMBEDDING_MODEL` means revisiting the prefixes, since
+they belong to this model.
+

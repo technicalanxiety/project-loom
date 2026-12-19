@@ -52,11 +52,41 @@ pub enum EmbeddingError {
 // Public API
 // ---------------------------------------------------------------------------
 
+/// Which side of a similarity comparison a text is embedded for.
+///
+/// nomic-embed-text is trained with task prefixes: `search_query: ` on the
+/// question and `search_document: ` on the text it should find. The prefixes
+/// belong to that model; changing `EMBEDDING_MODEL` means revisiting them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbeddingRole {
+    /// A query compared against stored documents.
+    Query,
+    /// Stored text that is only ever compared against a query: passages,
+    /// facts, episodes and summaries.
+    Document,
+    /// Stored text whose vector is also a merge probe against its own kind:
+    /// entities (0.92 resolution, 0.85 health check) and procedures (0.88).
+    /// The document prefix raises every pairwise similarity, so those tuned
+    /// thresholds would start merging: procedure pairs at or above 0.88 went
+    /// from 0 to 244 of 74,736 when measured. These stay unprefixed.
+    Symmetric,
+}
+
+impl EmbeddingRole {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Query => "search_query: ",
+            Self::Document => "search_document: ",
+            Self::Symmetric => "",
+        }
+    }
+}
+
 /// Generate a 768-dimension embedding for the given text.
 ///
-/// Calls `client.call_embeddings()` with the configured embedding model and
-/// validates that the returned vector has exactly [`EXPECTED_DIMENSION`]
-/// elements.
+/// Prepends the role's task prefix, calls `client.call_embeddings()` with
+/// the configured embedding model and validates that the returned vector
+/// has exactly [`EXPECTED_DIMENSION`] elements.
 ///
 /// # Errors
 ///
@@ -66,12 +96,14 @@ pub enum EmbeddingError {
 pub async fn generate_embedding(
     client: &LlmClient,
     config: &LlmConfig,
+    role: EmbeddingRole,
     text: &str,
 ) -> Result<Vec<f32>, EmbeddingError> {
     tracing::debug!("generating embedding for text ({} chars)", text.len());
 
+    let input = format!("{}{text}", role.prefix());
     let embedding = client
-        .call_embeddings(&config.embedding_model, text)
+        .call_embeddings(&config.embedding_model, &input)
         .await?;
 
     validate_dimension(&embedding)?;
@@ -105,7 +137,13 @@ pub async fn generate_entity_embedding(
     name: &str,
     entity_type: &str,
 ) -> Result<Vec<f32>, EmbeddingError> {
-    generate_embedding(client, config, &entity_embedding_text(name, entity_type)).await
+    generate_embedding(
+        client,
+        config,
+        EmbeddingRole::Symmetric,
+        &entity_embedding_text(name, entity_type),
+    )
+    .await
 }
 
 /// Generate a 768-dimension embedding for episode content.
@@ -136,7 +174,7 @@ pub async fn generate_episode_embedding(
         content_len = truncated.len(),
         "generating episode embedding"
     );
-    generate_embedding(client, config, truncated).await
+    generate_embedding(client, config, EmbeddingRole::Document, truncated).await
 }
 
 // ---------------------------------------------------------------------------
@@ -146,7 +184,7 @@ pub async fn generate_episode_embedding(
 /// Truncate `text` to at most [`EMBED_CHAR_LIMIT`] Unicode scalar values,
 /// always on a valid char boundary. Returns the original slice unchanged
 /// when it is already within the limit.
-fn truncate_for_embedding(text: &str) -> &str {
+pub(crate) fn truncate_for_embedding(text: &str) -> &str {
     match text.char_indices().nth(EMBED_CHAR_LIMIT) {
         Some((byte_idx, _)) => &text[..byte_idx],
         None => text,
@@ -182,7 +220,7 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use serde_json::json;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{body_partial_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// Helper: build an `LlmClient` + `LlmConfig` pointing at the given mock
@@ -224,7 +262,8 @@ mod tests {
             .await;
 
         let (client, config) = test_config(&server.uri());
-        let result = generate_embedding(&client, &config, "hello world").await;
+        let result =
+            generate_embedding(&client, &config, EmbeddingRole::Document, "hello world").await;
 
         let vec = result.expect("should succeed");
         assert_eq!(vec.len(), 768);
@@ -242,7 +281,7 @@ mod tests {
             .await;
 
         let (client, config) = test_config(&server.uri());
-        let err = generate_embedding(&client, &config, "hello world")
+        let err = generate_embedding(&client, &config, EmbeddingRole::Document, "hello world")
             .await
             .unwrap_err();
 
@@ -267,11 +306,34 @@ mod tests {
             .await;
 
         let (client, config) = test_config(&server.uri());
-        let err = generate_embedding(&client, &config, "hello world")
+        let err = generate_embedding(&client, &config, EmbeddingRole::Document, "hello world")
             .await
             .unwrap_err();
 
         assert!(matches!(err, EmbeddingError::Llm(_)));
+    }
+
+    #[tokio::test]
+    async fn generate_embedding_prepends_the_role_prefix() {
+        for (role, expected) in [
+            (EmbeddingRole::Query, "search_query: hello"),
+            (EmbeddingRole::Document, "search_document: hello"),
+            (EmbeddingRole::Symmetric, "hello"),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/embeddings"))
+                .and(body_partial_json(json!({ "input": expected })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(embedding_response(768)))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let (client, config) = test_config(&server.uri());
+            generate_embedding(&client, &config, role, "hello")
+                .await
+                .expect("should succeed");
+        }
     }
 
     // -- generate_entity_embedding ------------------------------------------
@@ -414,7 +476,7 @@ mod tests {
             .await;
 
         let (client, config) = test_config(&server.uri());
-        let result = generate_embedding(&client, &config, "").await;
+        let result = generate_embedding(&client, &config, EmbeddingRole::Document, "").await;
 
         let vec = result.expect("should succeed with empty text");
         assert_eq!(vec.len(), 768);
@@ -434,7 +496,8 @@ mod tests {
         let (client, config) = test_config(&server.uri());
         // Build a string longer than 10000 characters.
         let long_text = "a".repeat(15_000);
-        let result = generate_embedding(&client, &config, &long_text).await;
+        let result =
+            generate_embedding(&client, &config, EmbeddingRole::Document, &long_text).await;
 
         let vec = result.expect("should succeed with very long text");
         assert_eq!(vec.len(), 768);
@@ -473,8 +536,13 @@ mod tests {
             .await;
 
         let (client, config) = test_config(&server.uri());
-        let result =
-            generate_embedding(&client, &config, "Hello 🌍🚀 日本語テスト Ñoño café").await;
+        let result = generate_embedding(
+            &client,
+            &config,
+            EmbeddingRole::Document,
+            "Hello 🌍🚀 日本語テスト Ñoño café",
+        )
+        .await;
 
         let vec = result.expect("should succeed with unicode/emoji text");
         assert_eq!(vec.len(), 768);
@@ -492,7 +560,8 @@ mod tests {
             .await;
 
         let (client, config) = test_config(&server.uri());
-        let result = generate_embedding(&client, &config, "   \t\n  ").await;
+        let result =
+            generate_embedding(&client, &config, EmbeddingRole::Document, "   \t\n  ").await;
 
         let vec = result.expect("should succeed with whitespace-only text");
         assert_eq!(vec.len(), 768);
@@ -551,7 +620,7 @@ mod tests {
                     .await;
 
                 let (client, config) = test_config(&server.uri());
-                let result = generate_embedding(&client, &config, &text).await;
+                let result = generate_embedding(&client, &config, EmbeddingRole::Document, &text).await;
                 let vec = result.expect("should succeed for any input text");
                 assert_eq!(vec.len(), EXPECTED_DIMENSION);
             });
@@ -581,7 +650,7 @@ mod tests {
                     .await;
 
                 let (client, config) = test_config(&server.uri());
-                let err = generate_embedding(&client, &config, "test input")
+                let err = generate_embedding(&client, &config, EmbeddingRole::Document, "test input")
                     .await
                     .unwrap_err();
 

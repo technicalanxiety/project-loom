@@ -23,7 +23,7 @@ use crate::db::facts as facts_db;
 use crate::db::facts::NewFact;
 use crate::db::predicates as pred_db;
 use crate::llm::client::LlmClient;
-use crate::llm::embeddings::{self, EmbeddingError};
+use crate::llm::embeddings::{self, EmbeddingError, EmbeddingRole};
 use crate::llm::extraction::{self, EntityExtractionResult, ExtractionError, FactExtractionResult};
 use crate::pipeline::offline::resolve::{self, ResolveError};
 use crate::pipeline::offline::state;
@@ -119,6 +119,7 @@ pub async fn embed_pending_facts(
         client,
         config,
         &pending,
+        EmbeddingRole::Document,
         "UPDATE loom_fact_state SET embedding = $2, updated_at = now() WHERE fact_id = $1",
         "fact",
     )
@@ -162,8 +163,52 @@ pub async fn embed_pending_entities(
         client,
         config,
         &pending,
+        EmbeddingRole::Symmetric,
         "UPDATE loom_entity_state SET embedding = $2, updated_at = now() WHERE entity_id = $1",
         "entity",
+    )
+    .await
+}
+
+/// Embed completed episodes in `namespace` whose embedding is missing, as
+/// after migration 030 cleared them for the nomic task prefixes. Same
+/// failure handling as [`embed_pending_facts`].
+pub async fn embed_pending_episodes(
+    pool: &PgPool,
+    client: &LlmClient,
+    config: &LlmConfig,
+    namespace: &str,
+) -> Result<usize, PipelineError> {
+    let pending: Vec<(Uuid, String)> = sqlx::query_as(
+        r#"
+        SELECT id, content
+        FROM loom_episodes
+        WHERE namespace = $1
+          AND deleted_at IS NULL
+          AND processing_status = 'completed'
+          AND embedding IS NULL
+        ORDER BY occurred_at DESC
+        LIMIT $2
+        "#,
+    )
+    .bind(namespace)
+    .bind(EMBED_BATCH)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| PipelineError::Database(e.to_string()))?;
+
+    let pending = pending
+        .into_iter()
+        .map(|(id, content)| (id, embeddings::truncate_for_embedding(&content).to_owned()))
+        .collect::<Vec<_>>();
+    store_embeddings(
+        pool,
+        client,
+        config,
+        &pending,
+        EmbeddingRole::Document,
+        "UPDATE loom_episodes SET embedding = $2 WHERE id = $1",
+        "episode",
     )
     .await
 }
@@ -176,12 +221,13 @@ async fn store_embeddings(
     client: &LlmClient,
     config: &LlmConfig,
     pending: &[(Uuid, String)],
+    role: EmbeddingRole,
     update_sql: &'static str,
     kind: &'static str,
 ) -> Result<usize, PipelineError> {
     let mut embedded = 0;
     for (id, text) in pending {
-        let vector = match embeddings::generate_embedding(client, config, text).await {
+        let vector = match embeddings::generate_embedding(client, config, role, text).await {
             Ok(v) => Vector::from(v),
             Err(e) => {
                 tracing::warn!(

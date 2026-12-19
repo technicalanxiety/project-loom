@@ -188,7 +188,12 @@ burned once by mocked tests passing while a prod migration was broken.
   query, outside the three-profile cap; a passage is an exact slice of
   its episode, built by a one-minute scheduler task, and forgetting an
   episode deletes its passages. Measure recall changes with
-  `cli/recall-eval.py` (question sets stay outside the repo).
+  `cli/recall-eval.py` (question sets stay outside the repo). Every
+  embedding call names an `EmbeddingRole`: nomic's `search_query: ` on
+  queries, `search_document: ` on passages, facts, episodes and
+  summaries, and no prefix on entities and procedures, whose vectors are
+  merge probes with tuned thresholds (ADR-017 amendment). Changing a
+  stored text's role means re-embedding that table.
 - **Touching the LLM client or extraction prompts?** Re-read
   [ADR-009](docs/adr/009-extraction-model-for-igpu.md) and its 2026-12
   amendment (models chosen by bake-off: `gemma4:26b` at 24K context for
