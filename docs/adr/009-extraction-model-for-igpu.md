@@ -209,8 +209,10 @@ Rules that hold on every tier:
 - **Classify with the QAT build, not the bare tag.** On Apple Silicon
   `gemma4:e4b` resolves to a 9.5 GB MLX build that will not co-reside
   with a 26B extractor in 32 GB.
-- **Thinking off.** The engine sends `reasoning_effort: "none"` on every
-  Ollama chat request. A thinking model without it returns no JSON.
+- **Thinking off, except for extraction.** Classification and synthesis
+  send `reasoning_effort: "none"`; without it a thinking model spends the
+  output cap reasoning and returns no JSON. Extraction reasons first (see
+  the 2026-12-18 amendment).
 - **Size contexts so every model fits at once.** Check `ollama ps`: all
   three models at 100% GPU, `UNTIL` reads `Forever`.
 - **Choose by measurement.** Run `cli/extraction-bakeoff.py` against
@@ -230,3 +232,100 @@ Rules that hold on every tier:
 - **Neutral.** The evidence is one host and eight episodes. A new model
   family, a new Ollama release, or a different corpus can change the
   answer; the harness exists so that changing it is cheap.
+
+## Amendment — 2026-12-18: extraction thinks
+
+The bake-off above measured whether extraction finished and how fast, not
+whether the facts were right. A hand-labelled sample of 7
+technical-anxiety episodes (each fact checked against its episode as
+correct, true but useless, or wrong) showed the thinking-off extractor
+was mostly wrong:
+
+| `gemma4-26b-24k` | Facts | Correct | Useless | Wrong |
+|---|---|---|---|---|
+| Old prompt, thinking off | 67 | 32% | 28% | 38% |
+| Tightened prompt, thinking off | 49 | 36% | 22% | 40% |
+| Tightened prompt, thinking on | 49 | 59% | 24% | 16% |
+
+Prompt rules alone barely moved it; the model ignored the new negative
+rules. With reasoning it stopped attributing authorship to whoever was
+named, stopped turning co-occurrence into relations, and nearly stopped
+producing implied facts (2 of 49).
+
+Thinking failed in the original bake-off because the engine samples at
+temperature 0.1: gemma4's reasoning then repeats itself until any cap.
+At Gemma's recommended sampling (temperature 1.0, top_p 0.95) all 14
+calls finished.
+
+**Decision.** Entity and fact extraction call Ollama with `Thinking::On`:
+no `reasoning_effort`, temperature 1.0, top_p 0.95, and a 12,288-token
+output cap (reasoning counts toward it; the largest call used 7,234).
+Classification and consolidation synthesis keep `Thinking::Off`. The
+Azure fallback body is unchanged.
+
+**Cost.** Per episode, extraction went from 15–25 s to 2–3.5 minutes
+(entity call 44–79 s, fact call 66–149 s). The worker processes one
+episode at a time in the background, so live capture is unaffected; a
+full namespace re-extract of ~200 episodes takes about 10 hours. The
+slowest call (149 s, 31K-char episode) is inside the fixed 300 s
+`REQUEST_TIMEOUT`; at ~55 tok/s the 12,288-token cap ends a runaway in
+about 225 s, still inside it.
+
+
+## Amendment — 2026-12-19: second bake-off, Qwen3.8 on trial
+
+Eight configurations of ~20–32B models ran the tightened prompts on the
+same 7 technical-anxiety episodes, thinking on unless noted. A second
+run removed every limit (no timeout, no output cap, reasoning streamed
+to logs) to separate slow models from looping ones: every call that had
+failed finished, none looped. The earlier failures were slow dense
+models and GPU contention with the live engine. Facts from all models
+were pooled, deduplicated, shuffled and labelled with model names
+hidden (one labeller).
+
+| Model | Facts | Correct | Useless | Wrong | Correct facts | Per call |
+|---|---|---|---|---|---|---|
+| Bonsai 2.5 27B (ternary, Q2_0, llama-server) | 25 | 64% | 36% | 0% | 16 | 9–18 min |
+| `qwen3.8:27b`, thinking | 82 | 60% | 30% | 10% | 49 | ~140–310 s |
+| `gemma4:26b` (current) | 49 | 47% | 37% | 16% | 23 | ~45–150 s |
+| `gpt-oss:20b` | 54 | 43% | 24% | 33% | 23 | fast |
+| `qwen3.8:27b`, no thinking | 76 | 36% | 21% | 43% | 27 | ~50 s |
+| `nemotron-3-nano:30b-a3b` | 38 | 29% | 29% | 42% | 11 | slow |
+| `granite4:32b-a9b-h` | 9 | 22% | 0% | 78% | 2 | — |
+| `glm-4.7-flash` | 51 | 16% | 41% | 43% | 8 | slow |
+
+Qwen3.8 with thinking found twice gemma4's correct facts with fewer
+wrong ones, but two of its calls exceed 300 s, and a dense 27B runs
+about 3x slower than the gemma4 MoE on a 32 GB Mac. Bonsai never erred
+but extracted little, and nothing at all from an episode whose human
+speaker is unnamed. Its ternary weights halve memory, not latency.
+
+**Decision.** Run `qwen3.8-27b-24k` (`ollama/Modelfile.qwen3.8-27b-24k`)
+as `EXTRACTION_MODEL` on trial; synthesis follows it. Classification
+and embeddings are unchanged. The repo default stays `gemma4-26b-24k`
+until the trial ends.
+
+This supersedes two earlier rules:
+
+- **The timeout is configurable for extraction.**
+  `EXTRACTION_TIMEOUT_SECS` (default 300; 0 disables it) sets the
+  per-request timeout of thinking calls. Every other call keeps the
+  fixed 300 s `REQUEST_TIMEOUT`, so a stuck classification still cannot
+  hang `loom_think`. With no timeout, the worker's 45-minute claim
+  deadline (ADR-007) bounds an episode, and the 12,288-token output cap
+  still ends a runaway generation with a named error (Qwen used at most
+  8,361 tokens).
+- **Thinking sampling lives in the Modelfile.** Extraction calls send no
+  temperature or top_p; each Modelfile sets its family's recommended
+  values (gemma4 1.0/0.95, Qwen3.8 0.6/0.95/top_k 20). Verified on
+  Ollama 0.40: the OpenAI-compatible endpoint applies Modelfile sampling
+  when the request omits it. Calls with thinking off still send 0.1.
+
+**Trial exit.** Re-label a sample of Qwen-extracted facts the same way
+and re-run the recall comparison of ADR-018. Keep Qwen if its facts stay
+more precise in production; drop back to gemma4 if the slower pipeline
+buys nothing recall or the dashboard uses.
+
+**Open.** Transcripts label the human `Human:` and never name the
+namespace owner, so models drop or garble facts about them. Telling the
+extractor who the human speaker is should help every model.

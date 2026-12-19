@@ -418,6 +418,8 @@ All configuration is via environment variables. Copy `.env.example` to `.env` an
 
 After `EPISODE_MAX_ATTEMPTS` failures the episode transitions to `processing_status='failed'` and the worker stops retrying. The dashboard surfaces these at `/dashboard/api/episodes/failed` for triage; once the root cause is fixed, `POST /dashboard/api/episodes/{id}/requeue` resets the counter. See [ADR-007](docs/adr/007-episode-processing-retry-backoff.md).
 
+After an extraction prompt or model change, `POST /dashboard/api/namespaces/{namespace}/reextract` re-extracts a whole namespace: it soft-deletes the namespace's facts (pinned ones excepted), procedures and summaries, and requeues every episode. Episode content and entities are kept, so merges and aliases survive. It returns 409 while one of the namespace's episodes is processing, and the worker then works through the queue at its normal pace.
+
 ### Test Database
 
 | Variable | Description | Default |

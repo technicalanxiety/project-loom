@@ -17,6 +17,28 @@ has the bake-off numbers.
 | Classification | `CLASSIFICATION_MODEL` | `gemma4-e4b-qat-8k` | `Modelfile.gemma4-e4b-qat-8k` (`gemma4:e4b-it-qat`, 8K context) | ~0.5 GiB |
 | Embeddings | `EMBEDDING_MODEL` | `nomic-embed-text` | pulled as is | ~0.3 GiB |
 
+### Trial: Qwen3.8 27B for extraction
+
+`Modelfile.qwen3.8-27b-24k` builds the extraction model on trial since
+2026-12-19 (ADR-009 amendment). It is more precise than gemma4 but about 3x
+slower, so it needs `EXTRACTION_TIMEOUT_SECS=0`:
+
+```bash
+ollama pull qwen3.8:27b
+```
+
+```bash
+ollama create qwen3.8-27b-24k -f ollama/Modelfile.qwen3.8-27b-24k
+```
+
+```dotenv
+EXTRACTION_MODEL=qwen3.8-27b-24k
+EXTRACTION_TIMEOUT_SECS=0
+```
+
+Each Modelfile sets its family's recommended sampling: the engine sends no
+temperature on extraction calls, so the Modelfile's applies.
+
 ## Setup on a new host
 
 Ollama runs natively on the host, not in Docker (ADR-002 amendment: Docker

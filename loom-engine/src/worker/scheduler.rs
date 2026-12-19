@@ -1334,6 +1334,7 @@ mod tests {
             embedding_model: "test-model".to_string(),
             azure_openai_url: None,
             azure_openai_key: None,
+            extraction_timeout_secs: None,
         }
     }
 

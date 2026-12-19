@@ -23,7 +23,7 @@ use serde_json::json;
 use thiserror::Error;
 
 use crate::config::LlmConfig;
-use crate::llm::client::{LlmClient, LlmError};
+use crate::llm::client::{LlmClient, LlmError, Thinking};
 use crate::types::classification::{ClassificationResult, TaskClass};
 
 // ---------------------------------------------------------------------------
@@ -305,6 +305,7 @@ async fn classify_with_llm(
             query,
             "intent_classification",
             &classification_schema(),
+            Thinking::Off,
         )
         .await?;
 
@@ -740,6 +741,7 @@ mod tests {
             embedding_model: "nomic-embed-text".to_string(),
             azure_openai_url: None,
             azure_openai_key: None,
+            extraction_timeout_secs: None,
         };
         let client = LlmClient::new(&config).expect("should build client");
         (client, config)

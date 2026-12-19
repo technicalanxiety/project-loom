@@ -262,11 +262,14 @@ showed up as 300 s timeouts (ADR-009 amendment has the measurements):
   descriptions sent to the model.
 - **Thinking off.** Thinking models (gemma4, Qwen3.x) spend the output
   budget on reasoning before any JSON. `build_ollama_chat_body` sends
-  `reasoning_effort: "none"`. Azure requests are unchanged.
+  `reasoning_effort: "none"` for `Thinking::Off` calls. Azure requests
+  are unchanged. Extraction has since moved to `Thinking::On` with a
+  12,288-token cap (ADR-009 amendment, 2026-12-18).
 
 Two bounds turn what is left into fast, named failures:
 
-- **Output cap.** Every chat request sends `max_tokens: 4096`. A
+- **Output cap.** Chat requests send `max_tokens: 4096` (12,288 with
+  thinking on). A
   response that stops with `finish_reason = "length"` fails with
   `LlmError::OutputTruncated` ("likely a generation loop") instead of
   passing truncated JSON to the parser or running into the timeout.

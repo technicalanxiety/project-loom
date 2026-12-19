@@ -98,6 +98,7 @@ async fn backfill_embeds_completed_episodes_as_documents_and_skips_pending() {
         embedding_model: "nomic-embed-text".to_string(),
         azure_openai_url: None,
         azure_openai_key: None,
+        extraction_timeout_secs: None,
     };
     let client = LlmClient::new(&config).expect("build client");
 

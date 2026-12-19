@@ -28,6 +28,7 @@ fn test_config(server_uri: &str) -> (LlmClient, LlmConfig) {
         embedding_model: "nomic-embed-text".to_string(),
         azure_openai_url: None,
         azure_openai_key: None,
+        extraction_timeout_secs: None,
     };
     let client = LlmClient::new(&config).expect("should build client");
     (client, config)

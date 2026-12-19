@@ -971,6 +971,7 @@ mod fact_embeddings {
             embedding_model: "nomic-embed-text".to_string(),
             azure_openai_url: None,
             azure_openai_key: None,
+            extraction_timeout_secs: None,
         };
         let client = LlmClient::new(&config).expect("client");
 
@@ -1027,6 +1028,7 @@ mod entity_resolution {
             embedding_model: "nomic-embed-text".to_string(),
             azure_openai_url: None,
             azure_openai_key: None,
+            extraction_timeout_secs: None,
         };
         let client = LlmClient::new(&config).expect("client");
         (server, client, config)

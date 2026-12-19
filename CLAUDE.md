@@ -204,11 +204,19 @@ burned once by mocked tests passing while a prod migration was broken.
   `response_format: json_schema`). Invariants: the JSON Schema must cover
   every key the prompt example shows, in the same order — the grammar
   forbids omitted keys, and a gap makes the model loop until the
-  4,096-token output cap (`LlmError::OutputTruncated`). Ollama requests
-  send `reasoning_effort: "none"`, or thinking models return no JSON.
+  4,096-token output cap (`LlmError::OutputTruncated`). Each schema call
+  passes a `Thinking` mode: extraction (entities and facts) runs
+  `Thinking::On` — no temperature sent, so the Modelfile's sampling
+  applies (gemma4 1.0/0.95, Qwen3.8 0.6/0.95; at 0.1 gemma4's reasoning
+  loops), 12,288-token cap; classification and synthesis run
+  `Thinking::Off` (`reasoning_effort: "none"`, 0.1, 4,096), or the
+  thinking model spends the cap reasoning and returns no JSON.
   Doc comments on schema types become schema descriptions sent to the
-  model; put rationale in `//` comments. The 300 s `REQUEST_TIMEOUT` is
-  not configurable and timeouts are not retried in-client. Before
+  model; put rationale in `//` comments. Extraction calls time out after
+  `EXTRACTION_TIMEOUT_SECS` (default 300, 0 = none, bounded by the claim
+  deadline); every other call keeps the fixed 300 s `REQUEST_TIMEOUT`.
+  Timeouts are not retried in-client. `qwen3.8-27b-24k` is on trial as
+  the extraction model (ADR-009 amendment 2026-12-19). Before
   changing `EXTRACTION_MODEL`, run `cli/extraction-bakeoff.py` on real
   episodes rather than choosing by reputation.
 - **Touching the MCP wire protocol?** Re-read [ADR-008](docs/adr/008-mcp-wire-protocol.md).

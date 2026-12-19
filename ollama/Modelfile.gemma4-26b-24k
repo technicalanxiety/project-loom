@@ -6,6 +6,12 @@
 # covers the largest episode (~59K chars ≈ 18K tokens) plus the fact prompt
 # and the 4,096-token output cap.
 #
+# Sampling is Google's recommendation for gemma4. The engine sends no
+# temperature on thinking (extraction) calls, so these apply there; at 0.1
+# gemma4's reasoning loops until the output cap.
+#
 #   ollama create gemma4-26b-24k -f ollama/Modelfile.gemma4-26b-24k
 FROM gemma4:26b
 PARAMETER num_ctx 24576
+PARAMETER temperature 1.0
+PARAMETER top_p 0.95

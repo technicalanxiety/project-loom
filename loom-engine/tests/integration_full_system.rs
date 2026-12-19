@@ -96,6 +96,7 @@ fn test_config() -> AppConfig {
             embedding_model: "nomic-embed-text".to_string(),
             azure_openai_url: None,
             azure_openai_key: None,
+            extraction_timeout_secs: None,
         },
     }
 }
@@ -1479,6 +1480,7 @@ mod connection_pool_separation {
                 embedding_model: "nomic-embed-text".to_string(),
                 azure_openai_url: None,
                 azure_openai_key: None,
+                extraction_timeout_secs: None,
             },
         };
 
@@ -1548,6 +1550,7 @@ mod connection_pool_separation {
                 embedding_model: "nomic-embed-text".to_string(),
                 azure_openai_url: None,
                 azure_openai_key: None,
+                extraction_timeout_secs: None,
             },
         };
 

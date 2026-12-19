@@ -69,6 +69,7 @@ fn app_no_db() -> Router {
             embedding_model: "nomic-embed-text".into(),
             azure_openai_url: None,
             azure_openai_key: None,
+            extraction_timeout_secs: None,
         },
     };
 

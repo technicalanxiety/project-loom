@@ -300,6 +300,7 @@ mod llm_retry {
             embedding_model: "test".to_string(),
             azure_openai_url: None,
             azure_openai_key: None,
+            extraction_timeout_secs: None,
         }
     }
 
@@ -416,6 +417,7 @@ mod llm_retry {
             embedding_model: "test".to_string(),
             azure_openai_url: Some(azure_server.uri()),
             azure_openai_key: Some("test-key".to_string()),
+            extraction_timeout_secs: None,
         };
 
         let client = LlmClient::new(&config).expect("should build");
@@ -436,6 +438,7 @@ mod llm_retry {
             embedding_model: "test".to_string(),
             azure_openai_url: None,
             azure_openai_key: None,
+            extraction_timeout_secs: None,
         };
 
         let client = LlmClient::new(&config).expect("should build");
