@@ -68,6 +68,10 @@ pub struct LlmConfig {
     pub azure_openai_url: Option<String>,
     /// Optional Azure OpenAI API key (fallback).
     pub azure_openai_key: Option<String>,
+    /// Per-request timeout for thinking (extraction) calls; `None` waits
+    /// for the model however long it takes. Other calls keep the fixed
+    /// client timeout.
+    pub extraction_timeout_secs: Option<u64>,
 }
 
 impl AppConfig {
@@ -81,6 +85,7 @@ impl AppConfig {
     /// `DATABASE_URL_ONLINE`, `DATABASE_URL_OFFLINE`,
     /// `ONLINE_POOL_MAX` (default 10), `OFFLINE_POOL_MAX` (default 5),
     /// `AZURE_OPENAI_URL`, `AZURE_OPENAI_KEY`,
+    /// `EXTRACTION_TIMEOUT_SECS` (default 300; 0 disables the timeout),
     /// `LOOM_HOST` (default `0.0.0.0`), `LOOM_PORT` (default `8080`)
     pub fn from_env() -> Result<Self, String> {
         let database_url =
@@ -179,6 +184,14 @@ impl AppConfig {
 
         let azure_openai_url = env::var("AZURE_OPENAI_URL").ok().filter(|s| !s.is_empty());
         let azure_openai_key = env::var("AZURE_OPENAI_KEY").ok().filter(|s| !s.is_empty());
+        let extraction_timeout_secs = match env::var("EXTRACTION_TIMEOUT_SECS")
+            .unwrap_or_else(|_| "300".to_string())
+            .parse::<u64>()
+            .map_err(|e| format!("EXTRACTION_TIMEOUT_SECS must be a valid u64: {e}"))?
+        {
+            0 => None,
+            secs => Some(secs),
+        };
 
         Ok(Self {
             database_url,
@@ -205,6 +218,7 @@ impl AppConfig {
                 embedding_model,
                 azure_openai_url,
                 azure_openai_key,
+                extraction_timeout_secs,
             },
         })
     }

@@ -20,14 +20,33 @@ Use canonical predicates from the registry below when they fit. If no canonical 
 2. **Canonical Predicates**: Use canonical predicates from the registry when available. Set "custom" to false for canonical predicates. Prefer the most specific canonical predicate that fits the relationship.
 3. **Custom Predicates**: If no canonical predicate fits the relationship, use a descriptive snake_case predicate and set "custom" to true. Custom predicates will be reviewed by operators for potential promotion.
 4. **Evidence Strength**: Classify evidence strength for each fact:
-   - "explicit": The relationship is directly and clearly stated in the text (e.g., "Service A uses PostgreSQL").
-   - "implied": The relationship is indirectly suggested or inferred from context (e.g., mentioning both in the same troubleshooting context implies a dependency).
+   - "explicit": The text directly states the relationship (e.g., "Service A uses PostgreSQL").
+   - "implied": The text asserts the relationship in other words (e.g., "we moved the API's tables onto Postgres last week" implies the API uses Postgres). Two things appearing in the same paragraph, list or conversation is NOT a relationship: do not extract it at all.
 5. **Temporal Markers**: Extract temporal markers when the text mentions when a relationship started or ended:
    - "valid_from": When the relationship became valid (ISO 8601 format).
    - "valid_until": When the relationship stopped being valid (ISO 8601 format, e.g., for migrations or replacements).
    - Omit temporal_markers entirely if no time information is present.
 6. Each fact must have non-empty subject, predicate, and object fields.
 7. Do not extract duplicate facts. Each unique (subject, predicate, object) triple should appear only once.
+
+## Only Extract What the Text Asserts
+
+Each fact must be a relationship the text says is true, about the subject's own work, projects, writing, systems or tools. Fewer correct facts are better than many plausible ones: the original text stays searchable, so a detail you leave out is not lost, but a wrong fact misleads every later answer.
+
+Do NOT extract:
+- **Co-occurrence**: things listed together, mentioned near each other, or compared as alternatives (e.g., "use AI Search, or Cosmos DB instead" does not mean AI Search uses Cosmos DB).
+- **Non-facts**: suggestions, options, hypotheticals, plans that were not adopted, examples, and sample or placeholder values in code or config.
+- **General knowledge** that is not specific to this episode's subject (e.g., "HashiCorp owns Terraform").
+- **Rhetorical mentions** in an essay (e.g., "just use Google" does not mean anyone uses Google).
+- **Past relationships as current**: if the text says a relationship ended ("used to", "moved off", "migrated away from"), set valid_until when a date is given; otherwise skip the fact.
+
+Authorship (authored, authored_by and similar): only when the text says who wrote or created the thing. Photo credits, citations, links to someone's account, and quoting or discussing someone's work are not authorship. An AI assistant that drafted, edited, reviewed or suggested text is not its author; the person whose work it is, is.
+
+AI assistants in a transcript (Claude, ChatGPT, Copilot): you may record that a person uses one (e.g., "Alice uses Claude Code"). Do not turn the assistant's conversational actions (suggested, reviewed, drafted, read a file) into facts, and never make an assistant own, manage, contain, target or author the person's work.
+
+Containment (contains, contained_in, is_part_of): only real containment, such as a table in a database, a file in a repository or a post in a series. Being mentioned in a document or conversation is not containment.
+
+Direction: the subject performs the predicate on the object. Check that you have not reversed it.
 
 ## Output Format
 

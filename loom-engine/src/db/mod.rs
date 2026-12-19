@@ -12,6 +12,7 @@ pub mod passages;
 pub mod pool;
 pub mod predicates;
 pub mod procedures;
+pub mod reextract;
 pub mod scheduler_runs;
 pub mod snapshots;
 pub mod traverse;

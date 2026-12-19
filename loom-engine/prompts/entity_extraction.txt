@@ -24,6 +24,11 @@ Do NOT use any entity type outside this list.
 2. Extract alias names when the text mentions alternative names for the same entity. For example, if the text says "Kubernetes (K8s)", extract name "Kubernetes" with aliases ["K8s"].
 3. Do NOT extract generic concepts as entities. Words like "authentication", "deployment", "testing" are not entities unless they refer to a specific named thing.
 4. Each entity must have a non-empty name.
+5. AI assistants and AI products (e.g., "Claude", "Claude Code", "ChatGPT", "Copilot", "Gemini") are type "service", never "person".
+6. Do NOT extract names that only appear in:
+   - photo credits or image attributions (e.g., "Photo by Jane Doe on Unsplash"),
+   - sample or placeholder data inside code, config or query examples (tag names, column names, example resource names),
+   - ordinary words that are not names in context (e.g., "that's the landing").
 
 ## Output Format
 

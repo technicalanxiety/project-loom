@@ -2467,6 +2467,40 @@ pub async fn handle_requeue_episode(
 }
 
 // ---------------------------------------------------------------------------
+// POST /dashboard/api/namespaces/{namespace}/reextract
+// ---------------------------------------------------------------------------
+
+/// Clear a namespace's extracted facts, procedures and summaries and requeue
+/// all of its episodes, so they are extracted again with the current prompts
+/// and model. Returns 404 for an unknown namespace and 409 while one of its
+/// episodes is mid-processing.
+pub async fn handle_reextract_namespace(
+    State(state): State<AppState>,
+    Path(namespace): Path<String>,
+) -> Result<Json<crate::db::reextract::ReextractReport>, DashboardError> {
+    use crate::db::reextract::{reextract_namespace, ReextractError};
+
+    let report = reextract_namespace(&state.pools.online, &namespace)
+        .await
+        .map_err(|e| match e {
+            ReextractError::NotFound(_) => DashboardError::NotFound,
+            ReextractError::Processing(_) => DashboardError::Conflict(e.to_string()),
+            ReextractError::Sqlx(_) => DashboardError::Database(e.to_string()),
+        })?;
+
+    tracing::info!(
+        namespace,
+        facts_deleted = report.facts_deleted,
+        procedures_deleted = report.procedures_deleted,
+        summaries_deleted = report.summaries_deleted,
+        episodes_requeued = report.episodes_requeued,
+        "dashboard: namespace requeued for re-extraction"
+    );
+
+    Ok(Json(report))
+}
+
+// ---------------------------------------------------------------------------
 // DELETE /dashboard/api/episodes/{id}, DELETE /dashboard/api/facts/{id}
 // ---------------------------------------------------------------------------
 

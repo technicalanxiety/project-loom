@@ -16,7 +16,7 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use crate::config::LlmConfig;
-use crate::llm::client::{LlmClient, LlmError};
+use crate::llm::client::{LlmClient, LlmError, Thinking};
 use crate::types::entity::ExtractedEntity;
 use crate::types::fact::ExtractedFact;
 
@@ -129,6 +129,7 @@ pub async fn extract_entities(
             episode_content,
             "entity_extraction",
             &schema,
+            Thinking::On,
         )
         .await?;
 
@@ -224,6 +225,7 @@ pub async fn extract_facts(
             episode_content,
             "fact_extraction",
             &schema,
+            Thinking::On,
         )
         .await?;
 
@@ -780,6 +782,7 @@ mod tests {
             embedding_model: "nomic-embed-text".to_string(),
             azure_openai_url: None,
             azure_openai_key: None,
+            extraction_timeout_secs: None,
         };
         let client = crate::llm::client::LlmClient::new(&config).expect("should build client");
         (client, config)

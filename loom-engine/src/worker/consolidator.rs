@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::config::LlmConfig;
 use crate::db::{consolidation, entities, procedures};
-use crate::llm::client::LlmClient;
+use crate::llm::client::{LlmClient, Thinking};
 use crate::llm::embeddings::{generate_embedding, EmbeddingRole};
 use crate::llm::extraction::sanitize_schema_for_ollama;
 use crate::types::summary::{ConsolidationResult, CoverageItem, SynthesisResponse};
@@ -258,6 +258,7 @@ async fn synthesize_cluster(
             &user_prompt,
             "consolidation",
             &schema,
+            Thinking::Off,
         )
         .await
         .map_err(|e| ConsolidationError::Llm(e.to_string()))?;

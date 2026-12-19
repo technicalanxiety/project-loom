@@ -5,7 +5,7 @@
 //! OpenAI when Ollama is unreachable (connection error or timeout).
 //!
 //! Calls retry transient failures (5xx, 429, connection errors) with
-//! exponential backoff; a request that hits [`REQUEST_TIMEOUT`] is not
+//! exponential backoff; a request that times out is not
 //! retried. Structured logging via [`tracing`].
 
 use std::time::Duration;
@@ -42,10 +42,11 @@ pub enum LlmError {
     #[error("failed to parse response JSON: {0}")]
     Parse(String),
 
-    /// Generation stopped at [`MAX_OUTPUT_TOKENS`] (`finish_reason: length`).
-    /// The JSON is cut off, and no extraction legitimately needs this much
-    /// output, so the model was almost certainly looping.
-    #[error("output hit the {MAX_OUTPUT_TOKENS}-token cap — likely a generation loop")]
+    /// Generation stopped at the output cap (`finish_reason: length`):
+    /// [`MAX_OUTPUT_TOKENS`], or [`THINKING_MAX_OUTPUT_TOKENS`] with
+    /// thinking on. The JSON is cut off, and no call legitimately needs this
+    /// much output, so the model was almost certainly looping.
+    #[error("output hit the token cap — likely a generation loop")]
     OutputTruncated,
 
     /// All retry attempts (including fallback) were exhausted.
@@ -64,10 +65,9 @@ const MAX_RETRIES: u32 = 3;
 /// Uses escalating backoff: 1s, 2s, 4s, 8s, 16s.
 const AZURE_RATE_LIMIT_MAX_RETRIES: u32 = 5;
 
-/// Per-request timeout. 300s accommodates large-model inference on slow
-/// shared-memory hardware, where a complex extraction prompt can take
-/// minutes (on Apple Silicon gemma4:26b takes ~10s). Embeddings always
-/// return in under a second, so the long timeout costs nothing there.
+/// Timeout for every call except thinking (extraction) calls, which use
+/// `EXTRACTION_TIMEOUT_SECS` instead. Classification and synthesis return
+/// in seconds to a couple of minutes; embeddings in under a second.
 ///
 /// A timeout is not retried in-client: the same prompt on the same model
 /// will time out again, and retrying tripled the time each poison episode
@@ -75,11 +75,32 @@ const AZURE_RATE_LIMIT_MAX_RETRIES: u32 = 5;
 /// (ADR-007) owns retrying it.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Upper bound on generated tokens per chat call. At ~15 tok/s on Apple
-/// Silicon this ends a runaway generation in about 4.5 minutes, inside
-/// [`REQUEST_TIMEOUT`], and with a named error rather than a timeout.
-/// Real extraction output is a few hundred to ~2K tokens.
+/// Upper bound on generated tokens per chat call with [`Thinking::Off`].
+/// Ends a runaway generation with a named error rather than a timeout. Real output is a few hundred to ~2K
+/// tokens.
 const MAX_OUTPUT_TOKENS: u32 = 4096;
+
+/// Output cap for calls with [`Thinking::On`], where the reasoning counts
+/// toward it. Extraction with thinking used up to ~7.2K tokens on gemma4
+/// and ~8.4K on Qwen3.8 in testing; the cap ends a runaway with a named
+/// error whether or not a timeout is set.
+const THINKING_MAX_OUTPUT_TOKENS: u32 = 12_288;
+
+/// Whether a thinking model (gemma4, Qwen3.x) reasons before answering an
+/// Ollama chat call. Models that don't think ignore it, and the Azure
+/// fallback always gets a plain body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Thinking {
+    /// Answer directly (`reasoning_effort: "none"`), temperature 0.1. For
+    /// classification and synthesis, where speed matters more.
+    Off,
+    /// Reason first, at the sampling set in the model's Modelfile (each
+    /// family publishes its own: gemma4 1.0/0.95, Qwen3.8 0.6/0.95). At
+    /// temperature 0.1 gemma4's reasoning loops until the cap. Used for
+    /// extraction: on hand-labelled episodes it cut wrong facts from 40%
+    /// to 16%, at about eight times the latency.
+    On,
+}
 
 /// Base delay for exponential backoff (doubles each retry).
 const BACKOFF_BASE: Duration = Duration::from_millis(500);
@@ -91,8 +112,13 @@ const AZURE_RATE_LIMIT_BACKOFF_BASE: Duration = Duration::from_secs(1);
 /// fallback.
 #[derive(Debug, Clone)]
 pub struct LlmClient {
-    /// Underlying HTTP client with timeout configuration.
+    /// Underlying HTTP client. Timeouts are set per request.
     http: reqwest::Client,
+    /// Timeout for all calls except thinking calls.
+    request_timeout: Duration,
+    /// Timeout for [`Thinking::On`] calls; `None` waits indefinitely, which
+    /// the episode worker's claim deadline still bounds.
+    thinking_timeout: Option<Duration>,
     /// Ollama base URL (e.g. `http://ollama:11434`).
     ollama_url: String,
     /// Azure OpenAI fallback; `None` disables fallback entirely.
@@ -109,14 +135,15 @@ struct AzureFallback {
 impl LlmClient {
     /// Create a new [`LlmClient`] from the application's [`LlmConfig`].
     ///
-    /// The underlying reqwest client is configured with [`REQUEST_TIMEOUT`].
+    /// Calls use [`REQUEST_TIMEOUT`], thinking calls the configured
+    /// extraction timeout.
     pub fn new(config: &LlmConfig) -> Result<Self, LlmError> {
         Self::with_timeout(config, REQUEST_TIMEOUT)
     }
 
-    /// Construct with an explicit request timeout. Private so the timeout
-    /// stays fixed in production; tests use it to exercise the timeout path
-    /// without waiting 300s.
+    /// Construct with an explicit non-thinking request timeout. Private so
+    /// it stays fixed in production; tests use it to exercise the timeout
+    /// path without waiting 300s.
     fn with_timeout(config: &LlmConfig, timeout: Duration) -> Result<Self, LlmError> {
         // Ensure the rustls crypto provider is installed before reqwest
         // attempts any TLS handshake. reqwest is compiled with
@@ -128,7 +155,7 @@ impl LlmClient {
         // declare `mod crypto`).
         crate::crypto::ensure_crypto_provider();
 
-        let http = reqwest::Client::builder().timeout(timeout).build()?;
+        let http = reqwest::Client::builder().build()?;
 
         let azure = match (&config.azure_openai_url, &config.azure_openai_key) {
             (Some(url), Some(key)) => Some(AzureFallback {
@@ -146,6 +173,8 @@ impl LlmClient {
 
         Ok(Self {
             http,
+            request_timeout: timeout,
+            thinking_timeout: config.extraction_timeout_secs.map(Duration::from_secs),
             ollama_url: config.ollama_url.trim_end_matches('/').to_string(),
             azure,
         })
@@ -165,7 +194,7 @@ impl LlmClient {
         system_prompt: &str,
         user_prompt: &str,
     ) -> Result<serde_json::Value, LlmError> {
-        self.call_llm_internal(model, system_prompt, user_prompt, None)
+        self.call_llm_internal(model, system_prompt, user_prompt, None, Thinking::Off)
             .await
     }
 
@@ -192,12 +221,14 @@ impl LlmClient {
         user_prompt: &str,
         schema_name: &str,
         schema: &serde_json::Value,
+        thinking: Thinking,
     ) -> Result<serde_json::Value, LlmError> {
         self.call_llm_internal(
             model,
             system_prompt,
             user_prompt,
             Some((schema_name, schema)),
+            thinking,
         )
         .await
     }
@@ -209,11 +240,19 @@ impl LlmClient {
         system_prompt: &str,
         user_prompt: &str,
         schema: Option<(&str, &serde_json::Value)>,
+        thinking: Thinking,
     ) -> Result<serde_json::Value, LlmError> {
-        let body = build_ollama_chat_body(model, system_prompt, user_prompt, schema);
+        let body = build_ollama_chat_body(model, system_prompt, user_prompt, schema, thinking);
 
+        let timeout = match thinking {
+            Thinking::On => self.thinking_timeout,
+            Thinking::Off => Some(self.request_timeout),
+        };
         let ollama_endpoint = format!("{}/v1/chat/completions", self.ollama_url);
-        match self.post_with_retry(&ollama_endpoint, &body, None).await {
+        match self
+            .post_with_retry(&ollama_endpoint, &body, None, timeout)
+            .await
+        {
             Ok(resp) => parse_chat_response(&resp),
             Err(e) => match &self.azure {
                 Some(azure) if is_connection_error(&e) => {
@@ -271,7 +310,10 @@ impl LlmClient {
         });
 
         let ollama_endpoint = format!("{}/v1/embeddings", self.ollama_url);
-        match self.post_with_retry(&ollama_endpoint, &body, None).await {
+        match self
+            .post_with_retry(&ollama_endpoint, &body, None, Some(self.request_timeout))
+            .await
+        {
             Ok(resp) => parse_embedding_response(&resp),
             Err(e) => match &self.azure {
                 Some(azure) if is_connection_error(&e) => {
@@ -341,6 +383,7 @@ impl LlmClient {
         url: &str,
         body: &serde_json::Value,
         api_key: Option<&str>,
+        timeout: Option<Duration>,
     ) -> Result<serde_json::Value, LlmError> {
         let mut last_err: Option<LlmError> = None;
 
@@ -363,6 +406,9 @@ impl LlmClient {
 
             if let Some(key) = api_key {
                 req = req.header("api-key", key);
+            }
+            if let Some(timeout) = timeout {
+                req = req.timeout(timeout);
             }
 
             match req.json(body).send().await {
@@ -449,6 +495,7 @@ impl LlmClient {
             let req = self
                 .http
                 .post(url)
+                .timeout(self.request_timeout)
                 .header("Content-Type", "application/json")
                 .header("api-key", api_key);
 
@@ -546,20 +593,31 @@ fn build_chat_body(
     body
 }
 
-/// Ollama chat body: [`build_chat_body`] with model thinking disabled.
+/// Ollama chat body: [`build_chat_body`] adjusted for [`Thinking`].
 ///
-/// Thinking models (gemma4, Qwen3.x) otherwise spend the whole
-/// [`MAX_OUTPUT_TOKENS`] budget on reasoning and emit no JSON; models that
-/// don't think ignore the field. Azure gets the plain body because
-/// gpt-4.1-mini rejects `reasoning_effort`.
+/// With thinking off, `reasoning_effort: "none"`: thinking models would
+/// otherwise spend the whole [`MAX_OUTPUT_TOKENS`] budget on reasoning and
+/// emit no JSON. Azure gets the plain body because gpt-4.1-mini rejects
+/// `reasoning_effort`.
 fn build_ollama_chat_body(
     model: &str,
     system_prompt: &str,
     user_prompt: &str,
     schema: Option<(&str, &serde_json::Value)>,
+    thinking: Thinking,
 ) -> serde_json::Value {
     let mut body = build_chat_body(model, system_prompt, user_prompt, schema);
-    body["reasoning_effort"] = json!("none");
+    match thinking {
+        Thinking::Off => body["reasoning_effort"] = json!("none"),
+        Thinking::On => {
+            // Sampling comes from the Modelfile, so each model family runs
+            // at its publisher's recommended settings.
+            if let Some(map) = body.as_object_mut() {
+                map.remove("temperature");
+            }
+            body["max_tokens"] = json!(THINKING_MAX_OUTPUT_TOKENS);
+        }
+    }
     body
 }
 
@@ -669,7 +727,7 @@ fn is_reqwest_connection_error(e: &reqwest::Error) -> bool {
         || msg.contains("error sending request")
 }
 
-/// Return `true` if `err` is a request that hit [`REQUEST_TIMEOUT`].
+/// Return `true` if `err` is a request that hit its timeout.
 fn is_timeout(err: &LlmError) -> bool {
     matches!(err, LlmError::Http(e) if e.is_timeout())
 }
@@ -765,12 +823,22 @@ mod tests {
 
     #[test]
     fn only_ollama_body_disables_thinking() {
-        let ollama = build_ollama_chat_body("m", "s", "u", None);
+        let ollama = build_ollama_chat_body("m", "s", "u", None, Thinking::Off);
         assert_eq!(ollama["reasoning_effort"], "none");
         assert_eq!(ollama["max_tokens"], MAX_OUTPUT_TOKENS);
+        assert_eq!(ollama["temperature"], 0.1);
 
         let azure = build_chat_body("gpt-4.1-mini", "s", "u", None);
         assert!(azure.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn thinking_body_reasons_at_gemma_sampling_with_a_larger_cap() {
+        let body = build_ollama_chat_body("m", "s", "u", None, Thinking::On);
+        assert!(body.get("reasoning_effort").is_none());
+        assert!(body.get("temperature").is_none());
+        assert!(body.get("top_p").is_none());
+        assert_eq!(body["max_tokens"], THINKING_MAX_OUTPUT_TOKENS);
     }
 
     #[test]
@@ -899,6 +967,7 @@ mod tests {
             embedding_model: "nomic-embed-text".to_string(),
             azure_openai_url: Some("https://my-azure.openai.azure.com/".to_string()),
             azure_openai_key: Some("test-key".to_string()),
+            extraction_timeout_secs: None,
         };
 
         let client = LlmClient::new(&config).expect("should build");
@@ -918,6 +987,7 @@ mod tests {
             embedding_model: "nomic-embed-text".to_string(),
             azure_openai_url: None,
             azure_openai_key: None,
+            extraction_timeout_secs: None,
         };
 
         let client = LlmClient::new(&config).expect("should build");
@@ -967,6 +1037,7 @@ mod tests {
             embedding_model: "test".to_string(),
             azure_openai_url: None,
             azure_openai_key: None,
+            extraction_timeout_secs: None,
         };
 
         let client = LlmClient::new(&config).expect("should build");
@@ -1000,6 +1071,7 @@ mod tests {
             embedding_model: "test".to_string(),
             azure_openai_url: None,
             azure_openai_key: None,
+            extraction_timeout_secs: None,
         };
 
         let client = LlmClient::new(&config).expect("should build");
@@ -1033,6 +1105,7 @@ mod tests {
             embedding_model: "test".to_string(),
             azure_openai_url: None,
             azure_openai_key: None,
+            extraction_timeout_secs: None,
         };
 
         let client = LlmClient::new(&config).expect("should build");
@@ -1069,6 +1142,7 @@ mod tests {
             embedding_model: "test".to_string(),
             azure_openai_url: None,
             azure_openai_key: None,
+            extraction_timeout_secs: None,
         };
 
         let client = LlmClient::new(&config).expect("should build");
@@ -1108,6 +1182,7 @@ mod tests {
             embedding_model: "test".to_string(),
             azure_openai_url: Some(azure_server.uri()),
             azure_openai_key: Some("test-key".to_string()),
+            extraction_timeout_secs: None,
         };
 
         let client = LlmClient::new(&config).expect("should build");
@@ -1128,6 +1203,7 @@ mod tests {
             embedding_model: "test".to_string(),
             azure_openai_url: None,
             azure_openai_key: None,
+            extraction_timeout_secs: None,
         };
 
         let client = LlmClient::new(&config).expect("should build");
@@ -1180,6 +1256,7 @@ mod tests {
             embedding_model: "test".to_string(),
             azure_openai_url: None,
             azure_openai_key: None,
+            extraction_timeout_secs: None,
         };
 
         let client = LlmClient::new(&config).expect("should build");
@@ -1213,6 +1290,7 @@ mod tests {
             embedding_model: "test".to_string(),
             azure_openai_url: None,
             azure_openai_key: None,
+            extraction_timeout_secs: None,
         };
 
         let client = LlmClient::new(&config).expect("should build");
@@ -1225,6 +1303,47 @@ mod tests {
     }
 
     // -- timeout handling ---------------------------------------------------
+
+    #[tokio::test]
+    async fn thinking_call_uses_extraction_timeout_not_request_timeout() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(500))
+                    .set_body_json(json!({ "choices": [{ "message": { "content": "{}" } }] })),
+            )
+            .mount(&server)
+            .await;
+
+        let config = LlmConfig {
+            ollama_url: server.uri(),
+            extraction_model: "test".to_string(),
+            classification_model: "test".to_string(),
+            embedding_model: "test".to_string(),
+            azure_openai_url: None,
+            azure_openai_key: None,
+            extraction_timeout_secs: None,
+        };
+        let client =
+            LlmClient::with_timeout(&config, Duration::from_millis(200)).expect("should build");
+        let schema = json!({ "type": "object" });
+
+        client
+            .call_llm_with_schema("m", "s", "u", "x", &schema, Thinking::On)
+            .await
+            .expect("no extraction timeout: the thinking call should wait");
+        let err = client
+            .call_llm_with_schema("m", "s", "u", "x", &schema, Thinking::Off)
+            .await
+            .unwrap_err();
+        assert!(is_timeout(&err), "expected a timeout, got {err:?}");
+    }
 
     #[tokio::test]
     async fn timeout_is_not_retried_and_names_cause() {
@@ -1251,6 +1370,7 @@ mod tests {
             embedding_model: "test".to_string(),
             azure_openai_url: None,
             azure_openai_key: None,
+            extraction_timeout_secs: None,
         };
 
         let client =
@@ -1307,6 +1427,7 @@ mod tests {
             embedding_model: "nomic-embed-text".to_string(),
             azure_openai_url: None,
             azure_openai_key: None,
+            extraction_timeout_secs: None,
         };
 
         let client = LlmClient::new(&config).expect("should build");
@@ -1343,6 +1464,7 @@ mod tests {
             embedding_model: "nomic-embed-text".to_string(),
             azure_openai_url: None,
             azure_openai_key: None,
+            extraction_timeout_secs: None,
         };
 
         let client = LlmClient::new(&config).expect("should build");

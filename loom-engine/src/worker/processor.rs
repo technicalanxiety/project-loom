@@ -78,9 +78,10 @@ const DEFAULT_MAX_CONCURRENCY: usize = 4;
 /// Maximum number of unprocessed episodes to fetch per poll cycle.
 const BATCH_SIZE: i64 = 10;
 
-/// Wall-clock limit on one claimed pipeline run. A single LLM call can take
-/// up to 15 minutes in the worst case (300 s `REQUEST_TIMEOUT` x 3 retries),
-/// so this allows three such calls. The limit exists so that
+/// Wall-clock limit on one claimed pipeline run. With the default 300 s
+/// timeout a single LLM call can take up to 15 minutes (x 3 retries), so
+/// this allows three such calls; with `EXTRACTION_TIMEOUT_SECS=0` it is the
+/// only bound on an extraction call. The limit exists so that
 /// [`STALE_CLAIM_SECS`] is a real upper bound on a live claim's age.
 const CLAIM_DEADLINE: Duration = Duration::from_secs(45 * 60);
 
@@ -566,6 +567,7 @@ mod tests {
             embedding_model: "nomic-embed-text".to_string(),
             azure_openai_url: None,
             azure_openai_key: None,
+            extraction_timeout_secs: None,
         };
         let client = LlmClient::new(&config).expect("should build client");
         (client, config)

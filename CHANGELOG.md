@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `EXTRACTION_TIMEOUT_SECS` (default 300; 0 disables it) sets the timeout
+  of extraction (thinking) calls; other LLM calls keep the fixed 300 s.
+  Extraction calls no longer send temperature or top_p, so each model's
+  Modelfile sampling applies. `ollama/Modelfile.qwen3.8-27b-24k` builds
+  the extraction model on trial (ADR-009 amendment, 2026-12-19).
+- ADR-018 (proposed): passages, not facts, fill the recall package.
+
+- `POST /dashboard/api/namespaces/{namespace}/reextract` clears a
+  namespace's extracted facts, procedures and summaries and requeues all of
+  its episodes, so a prompt or model change can be applied to existing
+  memory. Episodes and entities are kept.
+
 - Runtime page "In-flight episodes" table: each episode the worker has
   claimed, its pipeline stage, time in stage, total time, attempt, and
   entity/fact counts, streamed in the telemetry SSE frame as
@@ -46,6 +58,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Entity and fact extraction now let the model reason before answering
+  (temperature 1.0, top_p 0.95, 12,288-token cap). On a hand-labelled
+  sample, wrong facts fell from 40% to 16% and correct facts rose from 36%
+  to 59%; extraction takes 2–3.5 minutes per episode instead of 15–25 s.
+  Classification and summary synthesis still answer directly. Extraction
+  prompts also tighten rules on co-occurrence, authorship, AI assistants
+  and containment. See the ADR-009 amendment.
 - Entity identity is the name within a namespace (ADR-015, migration 028).
   Exact and alias resolution ignore `entity_type`; same-name entities were
   merged through the new `loom_merge_entities` SQL function, which the

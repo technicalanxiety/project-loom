@@ -285,6 +285,10 @@ async fn main() {
             post(dashboard::handle_requeue_episode),
         )
         .route(
+            "/dashboard/api/namespaces/{namespace}/reextract",
+            post(dashboard::handle_reextract_namespace),
+        )
+        .route(
             "/dashboard/api/episodes/{id}",
             delete(dashboard::handle_forget_episode),
         )
