@@ -21,12 +21,11 @@
 //! - `precision` (the headline number, stored as the `precision` column) =
 //!   **answer precision**: fraction of `expected_entities` mentioned in the
 //!   LLM's answer. Comparable across A/B/C because all three call the LLM.
-//! - `details.retrieval_precision` (B and C only) = **predicate-aware
-//!   retrieval precision**: average of (entity recall) and (predicate recall)
+//! - `details.retrieval_precision` (B and C only) = **entity recall**
 //!   across the retrieved candidate set. Names are hydrated from
-//!   `loom_entities` so warm-tier facts contribute properly — the previous
-//!   substring-on-JSON metric saw UUIDs and always returned zero for warm
-//!   facts.
+//!   `loom_entities` so warm-tier facts contribute properly. It averaged in
+//!   exact predicate recall until open predicates (ADR-019) made exact
+//!   matching meaningless, so runs before 2026-12-20 are not comparable.
 //!
 //! `task_success` = answer precision > 0 (at least one expected entity
 //! mentioned). `token_count` = compiled-context input tokens (0 for A,
@@ -107,21 +106,18 @@ pub fn benchmark_tasks() -> Vec<BenchmarkTask> {
             query: "Why is the authentication failing for the APIM gateway?".to_string(),
             namespace: "benchmark".to_string(),
             expected_entities: vec!["APIM".to_string(), "Auth Service".to_string()],
-            expected_facts: vec!["uses".to_string(), "deployed_to".to_string()],
         },
         BenchmarkTask {
             name: "debug_memory_leak".to_string(),
             query: "Investigate the memory leak in the worker service".to_string(),
             namespace: "benchmark".to_string(),
             expected_entities: vec!["Worker Service".to_string(), "Redis Cache".to_string()],
-            expected_facts: vec!["depends_on".to_string(), "monitors".to_string()],
         },
         BenchmarkTask {
             name: "arch_service_topology".to_string(),
             query: "What is the service topology for the payment system?".to_string(),
             namespace: "benchmark".to_string(),
             expected_entities: vec!["Payment Service".to_string(), "Stripe Gateway".to_string()],
-            expected_facts: vec!["communicates_with".to_string(), "owns".to_string()],
         },
         BenchmarkTask {
             name: "arch_data_flow".to_string(),
@@ -131,28 +127,24 @@ pub fn benchmark_tasks() -> Vec<BenchmarkTask> {
                 "Data Pipeline".to_string(),
                 "Analytics Dashboard".to_string(),
             ],
-            expected_facts: vec!["produces".to_string(), "consumes".to_string()],
         },
         BenchmarkTask {
             name: "compliance_gdpr_audit".to_string(),
             query: "Show the GDPR compliance audit trail for user data processing".to_string(),
             namespace: "benchmark".to_string(),
             expected_entities: vec!["User Data Store".to_string(), "GDPR Policy".to_string()],
-            expected_facts: vec!["complies_with".to_string(), "governs".to_string()],
         },
         BenchmarkTask {
             name: "compliance_access_review".to_string(),
             query: "Review access control decisions for the production database".to_string(),
             namespace: "benchmark".to_string(),
             expected_entities: vec!["Production DB".to_string(), "IAM Policy".to_string()],
-            expected_facts: vec!["authorized_by".to_string(), "restricts".to_string()],
         },
         BenchmarkTask {
             name: "writing_api_docs".to_string(),
             query: "Generate API documentation for the notification service endpoints".to_string(),
             namespace: "benchmark".to_string(),
             expected_entities: vec!["Notification Service".to_string(), "REST API".to_string()],
-            expected_facts: vec!["exposes".to_string(), "implements".to_string()],
         },
         BenchmarkTask {
             name: "writing_runbook".to_string(),
@@ -162,21 +154,18 @@ pub fn benchmark_tasks() -> Vec<BenchmarkTask> {
                 "CI/CD Pipeline".to_string(),
                 "Kubernetes Cluster".to_string(),
             ],
-            expected_facts: vec!["deploys_to".to_string(), "manages".to_string()],
         },
         BenchmarkTask {
             name: "chat_project_status".to_string(),
             query: "What is the current status of Project Sentinel?".to_string(),
             namespace: "benchmark".to_string(),
             expected_entities: vec!["Project Sentinel".to_string()],
-            expected_facts: vec!["has_status".to_string()],
         },
         BenchmarkTask {
             name: "chat_team_ownership".to_string(),
             query: "Who owns the billing module?".to_string(),
             namespace: "benchmark".to_string(),
             expected_entities: vec!["Billing Module".to_string(), "Platform Team".to_string()],
-            expected_facts: vec!["owns".to_string(), "maintains".to_string()],
         },
     ]
 }
@@ -215,25 +204,20 @@ fn entity_match_fraction(text: &str, expected_entities: &[String]) -> f64 {
     matched as f64 / expected_entities.len() as f64
 }
 
-/// Predicate-aware retrieval score for B and C.
+/// Retrieval score for B and C.
 #[derive(Debug, Clone)]
 struct RetrievalScore {
     /// Fraction of `expected_entities` found across the hydrated retrieval set
     /// (hot tier identity/facts + warm-tier facts with hydrated names + episode
     /// content + graph entity names).
     entity_recall: f64,
-    /// Fraction of `expected_facts` predicates present in the retrieved set
-    /// (hot-tier facts + warm-tier fact predicates + graph predicates).
-    predicate_recall: f64,
-    /// Average of the two — the headline retrieval precision number.
-    combined: f64,
     /// Number of retrieved warm-tier candidates considered (after compile-time
     /// budget filtering). Useful for diagnosing empty-namespace runs in
     /// `details`.
     candidates_considered: usize,
 }
 
-/// Compute predicate-aware retrieval precision over the items that survived
+/// Compute entity recall over the items that survived
 /// the compilation budget. Hydrates entity names by UUID so warm-tier facts
 /// can contribute to entity recall — the previous substring-on-JSON metric
 /// saw UUIDs and always returned zero for warm facts.
@@ -244,7 +228,6 @@ async fn compute_retrieval_score(
     ranked: &[RankedCandidate],
     hot_items: &[HotTierItem],
     expected_entities: &[String],
-    expected_facts: &[String],
 ) -> RetrievalScore {
     let selected: HashSet<Uuid> = selected_ids.iter().copied().collect();
     let survived: Vec<&RankedCandidate> = ranked
@@ -283,7 +266,6 @@ async fn compute_retrieval_score(
     };
 
     let mut entity_corpus = String::new();
-    let mut predicates: HashSet<String> = HashSet::new();
 
     // Hot tier: facts already carry name strings; entity payload contributes
     // its name + summary to the identity corpus.
@@ -294,7 +276,6 @@ async fn compute_retrieval_score(
                 entity_corpus.push(' ');
                 entity_corpus.push_str(&f.object);
                 entity_corpus.push(' ');
-                predicates.insert(f.predicate.clone());
             }
             HotTierPayload::Entity(e) => {
                 entity_corpus.push_str(&e.name);
@@ -309,8 +290,7 @@ async fn compute_retrieval_score(
     }
 
     // Warm tier: hydrate fact subject/object names; episodes contribute their
-    // verbatim content; graph candidates carry entity_name and an optional
-    // predicate.
+    // verbatim content; graph candidates carry entity_name.
     for rc in &survived {
         match &rc.candidate.payload {
             CandidatePayload::Fact(f) => {
@@ -322,7 +302,6 @@ async fn compute_retrieval_score(
                     entity_corpus.push_str(n);
                     entity_corpus.push(' ');
                 }
-                predicates.insert(f.predicate.clone());
             }
             CandidatePayload::Passage(ep) => {
                 entity_corpus.push_str(&ep.content);
@@ -331,9 +310,6 @@ async fn compute_retrieval_score(
             CandidatePayload::Graph(g) => {
                 entity_corpus.push_str(&g.entity_name);
                 entity_corpus.push(' ');
-                if let Some(p) = &g.predicate {
-                    predicates.insert(p.clone());
-                }
             }
             CandidatePayload::Procedure(_) => {}
             CandidatePayload::Summary(s) => {
@@ -345,22 +321,8 @@ async fn compute_retrieval_score(
 
     let entity_recall = entity_match_fraction(&entity_corpus, expected_entities);
 
-    let predicates_lc: HashSet<String> = predicates.iter().map(|p| p.to_lowercase()).collect();
-    let predicate_recall = if expected_facts.is_empty() {
-        0.0
-    } else {
-        let matched = expected_facts
-            .iter()
-            .filter(|p| predicates_lc.contains(&p.to_lowercase()))
-            .count();
-        matched as f64 / expected_facts.len() as f64
-    };
-
-    let combined = (entity_recall + predicate_recall) / 2.0;
     RetrievalScore {
         entity_recall,
-        predicate_recall,
-        combined,
         candidates_considered: survived.len(),
     }
 }
@@ -636,7 +598,6 @@ async fn run_condition_b(
         &ranked,
         &[],
         &task.expected_entities,
-        &task.expected_facts,
     )
     .await;
 
@@ -661,9 +622,7 @@ async fn run_condition_b(
                     "condition_description": "Episode-only retrieval",
                     "candidates_found": candidates_found,
                     "candidates_selected": result.selected_items.len(),
-                    "retrieval_precision": retrieval.combined,
-                    "entity_recall": retrieval.entity_recall,
-                    "predicate_recall": retrieval.predicate_recall,
+                    "retrieval_precision": retrieval.entity_recall,
                     "error": format!("llm: {e}"),
                 }),
             );
@@ -687,9 +646,7 @@ async fn run_condition_b(
             "candidates_considered": retrieval.candidates_considered,
             "answer": answer,
             "answer_precision": precision,
-            "retrieval_precision": retrieval.combined,
-            "entity_recall": retrieval.entity_recall,
-            "predicate_recall": retrieval.predicate_recall,
+            "retrieval_precision": retrieval.entity_recall,
         }),
     )
 }
@@ -788,7 +745,6 @@ async fn run_condition_c(
         &ranked,
         &hot_tier_items,
         &task.expected_entities,
-        &task.expected_facts,
     )
     .await;
 
@@ -815,9 +771,7 @@ async fn run_condition_c(
                     "profiles": profile_names,
                     "candidates_found": candidates_found,
                     "candidates_selected": result.selected_items.len(),
-                    "retrieval_precision": retrieval.combined,
-                    "entity_recall": retrieval.entity_recall,
-                    "predicate_recall": retrieval.predicate_recall,
+                    "retrieval_precision": retrieval.entity_recall,
                     "error": format!("llm: {e}"),
                 }),
             );
@@ -843,9 +797,7 @@ async fn run_condition_c(
             "candidates_considered": retrieval.candidates_considered,
             "answer": answer,
             "answer_precision": precision,
-            "retrieval_precision": retrieval.combined,
-            "entity_recall": retrieval.entity_recall,
-            "predicate_recall": retrieval.predicate_recall,
+            "retrieval_precision": retrieval.entity_recall,
         }),
     )
 }
@@ -1555,11 +1507,6 @@ mod tests {
             assert!(
                 !task.expected_entities.is_empty(),
                 "task {} has empty expected_entities",
-                task.name
-            );
-            assert!(
-                !task.expected_facts.is_empty(),
-                "task {} has empty expected_facts",
                 task.name
             );
         }

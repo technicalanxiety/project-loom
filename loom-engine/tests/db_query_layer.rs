@@ -810,103 +810,6 @@ mod soft_deletion_filtering {
 }
 
 // ---------------------------------------------------------------------------
-// Predicate candidate occurrence counting tests
-// ---------------------------------------------------------------------------
-
-/// Tests predicate candidate upsert logic: occurrence incrementing and
-/// threshold-based querying.
-///
-/// **Validates: Requirement 5.2**
-mod predicate_candidate_counting {
-    use super::*;
-    use loom_engine::db::predicates::{insert_or_update_candidate, query_candidates_by_threshold};
-
-    #[tokio::test]
-    async fn insert_or_update_increments_occurrences() {
-        let pool = setup_test_pool().await;
-
-        let predicate = format!("custom_pred_{}", Uuid::new_v4());
-        let fact_id_1 = Uuid::new_v4();
-        let fact_id_2 = Uuid::new_v4();
-        let fact_id_3 = Uuid::new_v4();
-
-        // First call creates a new candidate with occurrences = 1
-        insert_or_update_candidate(&pool, &predicate, fact_id_1)
-            .await
-            .expect("first insert");
-
-        // Second and third calls increment occurrences
-        insert_or_update_candidate(&pool, &predicate, fact_id_2)
-            .await
-            .expect("second insert");
-        insert_or_update_candidate(&pool, &predicate, fact_id_3)
-            .await
-            .expect("third insert");
-
-        // Query with threshold 1 — should find our candidate
-        let candidates = query_candidates_by_threshold(&pool, 1)
-            .await
-            .expect("query candidates");
-
-        let ours = candidates
-            .iter()
-            .find(|c| c.predicate == predicate)
-            .expect("should find our candidate");
-
-        assert_eq!(
-            ours.occurrences,
-            Some(3),
-            "Occurrences should be 3 after three inserts"
-        );
-
-        // Verify example_facts contains all three fact IDs
-        let example_facts = ours
-            .example_facts
-            .as_ref()
-            .expect("should have example_facts");
-        assert_eq!(example_facts.len(), 3, "Should have 3 example facts");
-        assert!(example_facts.contains(&fact_id_1));
-        assert!(example_facts.contains(&fact_id_2));
-        assert!(example_facts.contains(&fact_id_3));
-    }
-
-    #[tokio::test]
-    async fn threshold_query_filters_by_minimum_occurrences() {
-        let pool = setup_test_pool().await;
-
-        let pred_low = format!("low_pred_{}", Uuid::new_v4());
-        let pred_high = format!("high_pred_{}", Uuid::new_v4());
-
-        // Insert low-occurrence candidate (1 occurrence)
-        insert_or_update_candidate(&pool, &pred_low, Uuid::new_v4())
-            .await
-            .expect("insert low");
-
-        // Insert high-occurrence candidate (5 occurrences)
-        for _ in 0..5 {
-            insert_or_update_candidate(&pool, &pred_high, Uuid::new_v4())
-                .await
-                .expect("insert high");
-        }
-
-        // Query with threshold 5 — should only find the high-occurrence candidate
-        let candidates = query_candidates_by_threshold(&pool, 5)
-            .await
-            .expect("query threshold 5");
-
-        let predicates: Vec<&str> = candidates.iter().map(|c| c.predicate.as_str()).collect();
-        assert!(
-            predicates.contains(&pred_high.as_str()),
-            "High-occurrence candidate should be returned at threshold 5"
-        );
-        assert!(
-            !predicates.contains(&pred_low.as_str()),
-            "Low-occurrence candidate should be excluded at threshold 5"
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Episode processing lifecycle (retry / backoff / failed / requeue)
 // ---------------------------------------------------------------------------
 
@@ -1072,6 +975,41 @@ mod episode_processing_lifecycle {
             !pending.iter().any(|e| e.id == ep.id),
             "failed episode must not appear in the pending poll result"
         );
+    }
+
+    // Supersession only retires facts asserted earlier, so history must be
+    // extracted in the order it happened, whatever order it was ingested in.
+    #[tokio::test]
+    async fn poll_returns_earlier_occurred_episodes_first() {
+        let pool = setup_test_pool().await;
+        let at = |year| chrono::TimeZone::with_ymd_and_hms(&Utc, year, 1, 1, 0, 0, 0).unwrap();
+        let newer = insert_episode(
+            &pool,
+            &NewEpisode {
+                occurred_at: at(2001),
+                ..fresh_episode("ingested first, happened later")
+            },
+        )
+        .await
+        .expect("insert newer");
+        let older = insert_episode(
+            &pool,
+            &NewEpisode {
+                occurred_at: at(2000),
+                ..fresh_episode("ingested second, happened earlier")
+            },
+        )
+        .await
+        .expect("insert older");
+
+        let ours: Vec<Uuid> = list_unprocessed_episodes(&pool, 100_000, 1)
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|e| e.id)
+            .filter(|id| *id == newer.id || *id == older.id)
+            .collect();
+        assert_eq!(ours, [older.id, newer.id]);
     }
 
     #[tokio::test]

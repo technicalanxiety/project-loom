@@ -74,45 +74,6 @@ def sample_episodes(namespace: str, per_bucket: int) -> list[dict]:
     return episodes
 
 
-def predicate_block(namespace: str) -> str:
-    """Rebuild the engine's predicate block (format_predicate_block)."""
-    packs_raw = psql(
-        "SELECT coalesce(array_to_json(predicate_packs), '[]') "
-        f"FROM loom_namespace_config WHERE namespace = '{namespace}';"
-    ).strip()
-    packs = json.loads(packs_raw) if packs_raw else []
-    if "core" not in packs:
-        packs.insert(0, "core")
-    pack_list = ",".join(f"'{p}'" for p in packs)
-    rows = psql(
-        "SELECT json_build_object('pack', pack, 'category', category, "
-        "'predicate', predicate, 'description', description, 'inverse', inverse) "
-        f"FROM loom_predicates WHERE pack IN ({pack_list}) "
-        "ORDER BY pack, category, predicate;"
-    )
-    preds = [json.loads(line) for line in rows.splitlines() if line]
-    if not preds:
-        return "(no canonical predicates available)"
-
-    grouped: dict[str, list[dict]] = {}
-    for p in preds:
-        grouped.setdefault(p["pack"], []).append(p)
-
-    out = ""
-    for pack, entries in grouped.items():
-        cats = sorted({e["category"] for e in entries})
-        out += f"### {pack} ({', '.join(cats)})\n"
-        for e in entries:
-            line = f"- {e['predicate']} ({e['category']})"
-            if e.get("description"):
-                line += f": {e['description']}"
-            if e.get("inverse"):
-                line += f" [inverse: {e['inverse']}]"
-            out += line + "\n"
-        out += "\n"
-    return out.rstrip()
-
-
 def chat(ollama: str, model: str, system: str, user: str,
          schema_name: str, schema: dict, no_think: bool) -> dict:
     """One schema-constrained chat call; never raises, returns a record."""
@@ -219,7 +180,6 @@ def main() -> None:
     schemas = json.loads(args.schemas.read_text())
     entity_prompt = (PROMPTS / "entity_extraction.txt").read_text()
     fact_template = (PROMPTS / "fact_extraction.txt").read_text()
-    preds = predicate_block(args.namespace)
     episodes = sample_episodes(args.namespace, args.per_bucket)
     print(f"{len(episodes)} episodes, sizes "
           f"{sorted(len(e['content']) for e in episodes)}", flush=True)
@@ -239,10 +199,9 @@ def main() -> None:
                 ent = chat(args.ollama, model, entity_prompt, ep["content"],
                            "entity_extraction", schemas["entity"], not args.think)
                 ent_names = names(ent.get("parsed"), "entities", "name")
-                fact_prompt = (fact_template
-                               .replace("{{PREDICATE_BLOCK}}", preds)
-                               .replace("{{ENTITY_NAMES}}",
-                                        "\n".join(f"- {n}" for n in sorted(ent_names)) or "(none)"))
+                fact_prompt = fact_template.replace(
+                    "{{ENTITY_NAMES}}",
+                    "\n".join(f"- {n}" for n in sorted(ent_names)) or "(none)")
                 fact = (chat(args.ollama, model, fact_prompt, ep["content"],
                              "fact_extraction", schemas["fact"], not args.think)
                         if ent.get("ok") else {"ok": False, "error": "skipped"})

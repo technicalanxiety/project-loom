@@ -6,7 +6,6 @@
  * and Caddy routes in production.
  */
 import type {
-  ActivePredicatesResponse,
   BenchmarkComparison,
   BenchmarkRun,
   CancelBenchmarkResponse,
@@ -24,16 +23,11 @@ import type {
   HotTierMetrics,
   IngestionDistributionMetrics,
   NamespaceInfo,
-  PackDetail,
-  PackSummary,
   ParserHealthMetrics,
   PipelineHealthResponse,
-  PredicateCandidateSummary,
   RequeueAllFailedResponse,
   ResolveConflictRequest,
   ResolveConflictResponse,
-  ResolvePredicateCandidateRequest,
-  ResolvePredicateCandidateResponse,
   RetrievalMetrics,
   SeedSummary,
 } from '../types';
@@ -167,26 +161,6 @@ export async function getConflicts(): Promise<ConflictSummary[]> {
   return fetchJson<ConflictSummary[]>('/conflicts');
 }
 
-/** Fetch all predicate candidates. */
-export async function getPredicateCandidates(): Promise<PredicateCandidateSummary[]> {
-  return fetchJson<PredicateCandidateSummary[]>('/predicates/candidates');
-}
-
-/** Fetch all predicate pack summaries. */
-export async function getPredicatePacks(): Promise<PackSummary[]> {
-  return fetchJson<PackSummary[]>('/predicates/packs');
-}
-
-/** Fetch full detail for a predicate pack. */
-export async function getPredicatePackDetail(pack: string): Promise<PackDetail> {
-  return fetchJson<PackDetail>(`/predicates/packs/${encodeURIComponent(pack)}`);
-}
-
-/** Fetch active predicates for a namespace. */
-export async function getActivePredicates(namespace: string): Promise<ActivePredicatesResponse> {
-  return fetchJson<ActivePredicatesResponse>(`/predicates/active/${encodeURIComponent(namespace)}`);
-}
-
 /** Fetch retrieval quality metrics. */
 export async function getRetrievalMetrics(): Promise<RetrievalMetrics> {
   return fetchJson<RetrievalMetrics>('/metrics/retrieval');
@@ -227,17 +201,6 @@ export async function resolveConflict(
   request: ResolveConflictRequest,
 ): Promise<ResolveConflictResponse> {
   return postJson<ResolveConflictResponse>(`/conflicts/${encodeURIComponent(id)}/resolve`, request);
-}
-
-/** Resolve a predicate candidate. */
-export async function resolvePredicateCandidate(
-  id: string,
-  request: ResolvePredicateCandidateRequest,
-): Promise<ResolvePredicateCandidateResponse> {
-  return postJson<ResolvePredicateCandidateResponse>(
-    `/predicates/candidates/${encodeURIComponent(id)}/resolve`,
-    request,
-  );
 }
 
 /**

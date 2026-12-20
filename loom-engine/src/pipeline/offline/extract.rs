@@ -4,11 +4,7 @@
 //! responses into strict Rust types via serde, and validates entity types
 //! against the [`EntityType`] enum before returning results.
 //!
-//! Fact extraction uses **pack-aware prompt assembly**: the namespace's
-//! configured predicate packs are loaded from `loom_namespace_config`,
-//! the `core` pack is always included, and all predicates from active
-//! packs are formatted into a grouped block injected into the prompt
-//! template.
+//! The extractor writes its own predicates; there is no registry (ADR-019).
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -21,18 +17,16 @@ use crate::config::LlmConfig;
 use crate::db::episodes as episodes_db;
 use crate::db::facts as facts_db;
 use crate::db::facts::NewFact;
-use crate::db::predicates as pred_db;
 use crate::llm::client::LlmClient;
 use crate::llm::embeddings::{self, EmbeddingError, EmbeddingRole};
 use crate::llm::extraction::{self, EntityExtractionResult, ExtractionError, FactExtractionResult};
 use crate::pipeline::offline::resolve::{self, ResolveError};
 use crate::pipeline::offline::state;
-use crate::pipeline::offline::supersede::{self, NewFactDetails};
+use crate::pipeline::offline::supersede;
 use crate::telemetry::active::{EpisodeProgress, Stage};
 use crate::types::entity::{EntityType, ExtractedEntity, ResolutionResult};
 use crate::types::episode::{Episode, ExtractionMetrics};
 use crate::types::fact::ExtractedFact;
-use crate::types::predicate::PredicateEntry;
 
 // ---------------------------------------------------------------------------
 // Full pipeline error
@@ -553,18 +547,6 @@ fn count_conflict_flagged(_results: &[ResolutionResult]) -> usize {
 // Public API
 // ---------------------------------------------------------------------------
 
-/// Result of predicate validation across a batch of extracted facts.
-///
-/// Tracks how many predicates matched the canonical registry versus how
-/// many were custom (non-canonical), along with per-fact custom flags.
-#[derive(Debug, Clone)]
-pub struct PredicateValidationResult {
-    /// Number of facts whose predicate matched a canonical entry.
-    pub canonical_count: usize,
-    /// Number of facts whose predicate was custom (not in the registry).
-    pub custom_count: usize,
-}
-
 /// Extract entities from episode content, validate entity types, and return
 /// only those with valid [`EntityType`] values.
 ///
@@ -600,17 +582,17 @@ pub async fn extract_entities_from_episode(
 }
 
 // ---------------------------------------------------------------------------
-// Fact extraction — pack-aware pipeline
+// Fact extraction
 // ---------------------------------------------------------------------------
 
 /// Errors produced by the fact extraction pipeline.
 ///
-/// Wraps both database errors (loading namespace config / predicates) and
-/// LLM extraction errors into a single type for the orchestration layer.
+/// Wraps both database errors and LLM extraction errors into a single type
+/// for the orchestration layer.
 #[derive(Debug, thiserror::Error)]
 pub enum FactExtractionPipelineError {
-    /// A database error occurred while loading namespace config or predicates.
-    #[error("database error during fact extraction setup: {0}")]
+    /// A database error occurred while writing or reading facts.
+    #[error("database error during fact extraction: {0}")]
     Database(String),
 
     /// The underlying LLM extraction call failed.
@@ -624,130 +606,20 @@ impl From<sqlx::Error> for FactExtractionPipelineError {
     }
 }
 
-impl From<pred_db::PredicateError> for FactExtractionPipelineError {
-    fn from(err: pred_db::PredicateError) -> Self {
-        Self::Database(err.to_string())
-    }
-}
-
-/// Assemble a pack-aware predicate block for the fact extraction prompt.
-///
-/// Orchestration steps:
-/// 1. Query `loom_namespace_config` for the namespace's `predicate_packs`.
-///    If the namespace has no config row, default to `["core"]`.
-/// 2. Ensure `"core"` is always present in the pack list.
-/// 3. Query `loom_predicates` for all predicates in the active packs.
-/// 4. Format predicates into a grouped block organized by pack name.
-///
-/// # Error Handling
-///
-/// If the namespace config or predicate query fails, falls back to core
-/// pack only and logs a warning. This ensures fact extraction can proceed
-/// even when the pack system has issues.
+/// Extract facts from an episode via [`extraction::extract_facts`].
 ///
 /// # Errors
 ///
-/// Returns [`FactExtractionPipelineError::Database`] only if the core pack
-/// fallback also fails.
-pub async fn assemble_fact_prompt(
-    pool: &PgPool,
-    namespace: &str,
-) -> Result<String, FactExtractionPipelineError> {
-    // Step 1: Load namespace predicate packs from loom_namespace_config.
-    let packs_row: Option<NamespacePacksRow> = match sqlx::query_as(
-        "SELECT predicate_packs FROM loom_namespace_config WHERE namespace = $1",
-    )
-    .bind(namespace)
-    .fetch_optional(pool)
-    .await
-    {
-        Ok(row) => row,
-        Err(e) => {
-            tracing::warn!(
-                namespace,
-                error = %e,
-                "failed to load namespace config, falling back to core pack only"
-            );
-            None
-        }
-    };
-
-    let mut packs: Vec<String> = packs_row
-        .and_then(|r| r.predicate_packs)
-        .unwrap_or_default();
-
-    // Step 2: Always include the core pack.
-    if !packs.iter().any(|p| p == "core") {
-        packs.insert(0, "core".to_string());
-    }
-
-    tracing::info!(
-        namespace,
-        packs = ?packs,
-        "loaded predicate packs for namespace"
-    );
-
-    // Step 3: Query all predicates in the active packs.
-    // Fall back to core-only if the full pack query fails.
-    let predicates = match pred_db::query_predicates_by_pack(pool, &packs).await {
-        Ok(preds) => preds,
-        Err(e) => {
-            tracing::warn!(
-                namespace,
-                error = %e,
-                packs = ?packs,
-                "failed to load predicates for configured packs, falling back to core pack only"
-            );
-            // Try core-only as fallback.
-            pred_db::query_predicates_by_pack(pool, &["core".to_string()]).await?
-        }
-    };
-
-    tracing::info!(
-        predicate_count = predicates.len(),
-        pack_count = packs.len(),
-        "loaded predicates for fact extraction prompt"
-    );
-
-    // Step 4: Format into a grouped block.
-    let block = format_predicate_block(&predicates);
-
-    Ok(block)
-}
-
-/// Extract facts from an episode using pack-aware prompt assembly.
-///
-/// Orchestration steps:
-/// 1. Assemble the predicate block from the namespace's configured packs.
-/// 2. Call the LLM via [`extraction::extract_facts`] with the assembled
-///    prompt, entity names, and episode content.
-/// 3. Deserialize the JSON response into `Vec<ExtractedFact>` via serde.
-/// 4. Return the validated results with model provenance.
-///
-/// # Errors
-///
-/// Returns [`FactExtractionPipelineError`] if the database queries fail or
-/// the LLM call / deserialization fails.
+/// Returns [`FactExtractionPipelineError`] if the LLM call or
+/// deserialization fails.
 pub async fn extract_facts_from_episode(
     client: &LlmClient,
     config: &LlmConfig,
-    pool: &PgPool,
     namespace: &str,
     episode_content: &str,
     entity_names: &[String],
 ) -> Result<FactExtractionResult, FactExtractionPipelineError> {
-    // Step 1: Assemble the pack-aware predicate block.
-    let predicate_block = assemble_fact_prompt(pool, namespace).await?;
-
-    // Step 2–3: Call the LLM and deserialize.
-    let result = extraction::extract_facts(
-        client,
-        config,
-        episode_content,
-        entity_names,
-        &predicate_block,
-    )
-    .await?;
+    let result = extraction::extract_facts(client, config, episode_content, entity_names).await?;
 
     tracing::info!(
         fact_count = result.facts.len(),
@@ -766,8 +638,7 @@ pub async fn extract_facts_from_episode(
 /// Result of the full fact extraction orchestration flow.
 ///
 /// Contains counts and details for inserted facts, skipped facts (invalid
-/// entity references), predicate validation results, and supersession
-/// resolution.
+/// entity references), and supersession resolution.
 #[derive(Debug, Clone)]
 pub struct FactOrchestrationResult {
     /// Number of facts successfully inserted into `loom_facts`.
@@ -780,8 +651,6 @@ pub struct FactOrchestrationResult {
     /// The subset of `inserted_fact_ids` that are new rows. Only these get
     /// fresh serving state; merged facts keep theirs.
     pub created_fact_ids: Vec<Uuid>,
-    /// Predicate validation result (canonical vs custom counts).
-    pub predicate_validation: Option<PredicateValidationResult>,
     /// Total number of old facts superseded by the new batch.
     pub superseded_count: usize,
     /// The model identifier used for extraction.
@@ -802,16 +671,15 @@ pub struct FactOrchestrationResult {
 /// 3. For each valid fact, look up `subject_id` and `object_id` from the
 ///    entity map and insert the fact into `loom_facts` via
 ///    [`facts_db::insert_fact`].
-/// 4. Call [`validate_and_track_predicates`] to check canonical vs custom
-///    predicates.
-/// 5. Call [`supersede::resolve_supersessions_batch`] for all inserted
-///    facts.
-/// 6. Return a [`FactOrchestrationResult`] with counts and details.
+/// 4. Call [`supersede::resolve_supersessions`] to judge which existing
+///    facts the inserted ones supersede.
+/// 5. Return a [`FactOrchestrationResult`] with counts and details.
 ///
 /// # Errors
 ///
-/// Returns [`FactExtractionPipelineError`] if the LLM call, database
-/// inserts, predicate validation, or supersession resolution fails.
+/// Returns [`FactExtractionPipelineError`] if the extraction call, database
+/// inserts, or supersession's database writes fail. A failed supersession
+/// judge call is logged, not returned.
 #[tracing::instrument(
     skip(client, config, pool, episode_content, entity_map, progress),
     fields(
@@ -833,15 +701,9 @@ pub async fn orchestrate_fact_extraction(
     // Step 1: Extract raw facts from the LLM.
     let entity_names: Vec<String> = entity_map.keys().cloned().collect();
 
-    let extraction_result = extract_facts_from_episode(
-        client,
-        config,
-        pool,
-        namespace,
-        episode_content,
-        &entity_names,
-    )
-    .await?;
+    let extraction_result =
+        extract_facts_from_episode(client, config, namespace, episode_content, &entity_names)
+            .await?;
 
     let model = extraction_result.model.clone();
     let facts = extraction_result.facts;
@@ -858,7 +720,6 @@ pub async fn orchestrate_fact_extraction(
     // Step 2: Validate entity references and insert valid facts.
     let mut inserted_fact_ids: Vec<Uuid> = Vec::new();
     let mut created_fact_ids: Vec<Uuid> = Vec::new();
-    let mut new_fact_details: Vec<NewFactDetails> = Vec::new();
     let mut valid_fact_indices: Vec<usize> = Vec::new();
     let mut skipped_count: usize = 0;
 
@@ -927,9 +788,6 @@ pub async fn orchestrate_fact_extraction(
                     created_fact_ids.push(inserted.id);
                 }
 
-                // Build supersession details from the inserted row.
-                let details = supersede::new_fact_details_from(&inserted);
-                new_fact_details.push(details);
                 inserted_fact_ids.push(inserted.id);
                 valid_fact_indices.push(idx);
             }
@@ -955,37 +813,22 @@ pub async fn orchestrate_fact_extraction(
         "entity reference validation complete"
     );
 
-    // Step 4: Validate and track predicates for the valid facts.
-    // Build a mutable slice of only the valid extracted facts.
-    let mut valid_facts: Vec<ExtractedFact> = valid_fact_indices
+    let valid_facts: Vec<ExtractedFact> = valid_fact_indices
         .iter()
         .map(|&idx| facts[idx].clone())
         .collect();
 
-    let predicate_validation = if !valid_facts.is_empty() {
-        let result =
-            validate_and_track_predicates(&mut valid_facts, &inserted_fact_ids, pool, episode_id)
-                .await?;
-        Some(result)
-    } else {
-        None
-    };
-
-    // Step 5: Resolve supersessions for all inserted facts.
-    let superseded_count = if !new_fact_details.is_empty() {
-        supersede::resolve_supersessions_batch(pool, &new_fact_details)
+    // Step 4: Judge supersessions for the facts this episode asserted.
+    progress.stage(Stage::Supersede);
+    let superseded_count =
+        supersede::resolve_supersessions(pool, client, config, namespace, &inserted_fact_ids)
             .await
-            .map_err(|e| FactExtractionPipelineError::Database(e.to_string()))?
-    } else {
-        0
-    };
+            .map_err(|e| FactExtractionPipelineError::Database(e.to_string()))?;
 
     tracing::info!(
         inserted = inserted_fact_ids.len(),
         skipped = skipped_count,
         superseded = superseded_count,
-        canonical = predicate_validation.as_ref().map_or(0, |v| v.canonical_count),
-        custom = predicate_validation.as_ref().map_or(0, |v| v.custom_count),
         model = %model,
         episode_id = %episode_id,
         "fact extraction orchestration complete"
@@ -996,204 +839,10 @@ pub async fn orchestrate_fact_extraction(
         skipped_count,
         inserted_fact_ids,
         created_fact_ids,
-        predicate_validation,
         superseded_count,
         model,
         valid_extracted_facts: valid_facts,
     })
-}
-
-// ---------------------------------------------------------------------------
-// Predicate validation and custom predicate tracking
-// ---------------------------------------------------------------------------
-
-/// The occurrence threshold at which a custom predicate candidate is flagged
-/// for operator review via the dashboard.
-pub const CANDIDATE_REVIEW_THRESHOLD: i32 = 5;
-
-/// Validate extracted fact predicates against the canonical registry and
-/// track custom predicates as candidates.
-///
-/// For each fact in `facts`:
-/// 1. Query `loom_predicates` to check if the predicate is canonical.
-/// 2. If canonical: set `custom = false`, increment `usage_count`.
-/// 3. If not canonical: set `custom = true`, insert or update a row in
-///    `loom_predicate_candidates` (increment occurrences, append `fact_id`
-///    to `example_facts`).
-/// 4. If the candidate reaches [`CANDIDATE_REVIEW_THRESHOLD`] occurrences,
-///    log a warning for operator review.
-///
-/// Returns a [`PredicateValidationResult`] with counts of canonical vs
-/// custom predicates and logs the counts per episode via tracing.
-///
-/// # Errors
-///
-/// Returns [`FactExtractionPipelineError::Database`] if any database query
-/// fails.
-pub async fn validate_and_track_predicates(
-    facts: &mut [ExtractedFact],
-    fact_ids: &[uuid::Uuid],
-    pool: &PgPool,
-    episode_id: uuid::Uuid,
-) -> Result<PredicateValidationResult, FactExtractionPipelineError> {
-    let mut canonical_count: usize = 0;
-    let mut custom_count: usize = 0;
-
-    for (fact, &fact_id) in facts.iter_mut().zip(fact_ids.iter()) {
-        let canonical = match pred_db::find_canonical_predicate(pool, &fact.predicate).await {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(
-                    predicate = %fact.predicate,
-                    fact_id = %fact_id,
-                    episode_id = %episode_id,
-                    error = %e,
-                    "predicate validation failed, skipping predicate tracking for this fact"
-                );
-                // Continue processing other facts on individual failures.
-                continue;
-            }
-        };
-
-        if canonical.is_some() {
-            // Canonical predicate: mark and increment usage.
-            fact.custom = false;
-            if let Err(e) = pred_db::increment_usage_count(pool, &fact.predicate).await {
-                tracing::warn!(
-                    predicate = %fact.predicate,
-                    error = %e,
-                    "failed to increment usage count for canonical predicate"
-                );
-            }
-            canonical_count += 1;
-        } else {
-            // Custom predicate: mark and track as candidate.
-            fact.custom = true;
-            if let Err(e) =
-                pred_db::insert_or_update_candidate(pool, &fact.predicate, fact_id).await
-            {
-                tracing::warn!(
-                    predicate = %fact.predicate,
-                    fact_id = %fact_id,
-                    error = %e,
-                    "failed to track custom predicate candidate"
-                );
-                custom_count += 1;
-                continue;
-            }
-            custom_count += 1;
-
-            // Check if the candidate has reached the review threshold.
-            if let Some(occurrences) =
-                pred_db::get_candidate_occurrences(pool, &fact.predicate).await?
-            {
-                if occurrences >= CANDIDATE_REVIEW_THRESHOLD {
-                    tracing::warn!(
-                        predicate = %fact.predicate,
-                        occurrences,
-                        episode_id = %episode_id,
-                        "custom predicate candidate reached review threshold — flag for operator review"
-                    );
-                }
-            }
-        }
-    }
-
-    tracing::info!(
-        canonical_count,
-        custom_count,
-        episode_id = %episode_id,
-        "predicate validation complete for episode"
-    );
-
-    Ok(PredicateValidationResult {
-        canonical_count,
-        custom_count,
-    })
-}
-
-// ---------------------------------------------------------------------------
-// Predicate block formatting
-// ---------------------------------------------------------------------------
-
-/// Format predicates into a grouped prompt block organized by pack name.
-///
-/// Each pack gets a markdown heading, and predicates are listed with their
-/// category, description, and inverse relationship (when available).
-///
-/// Example output:
-/// ```text
-/// ### core (structural, temporal, decisional, operational)
-/// - uses (structural): Indicates usage of a technology or service. Inverse: used_by
-/// - depends_on (structural): A dependency relationship. Inverse: dependency_of
-///
-/// ### grc (regulatory)
-/// - scoped_as (regulatory): Defines audit scope. Inverse: scoping_includes
-/// ```
-pub fn format_predicate_block(predicates: &[PredicateEntry]) -> String {
-    if predicates.is_empty() {
-        return "(no canonical predicates available)".to_string();
-    }
-
-    // Group predicates by pack, preserving query order (pack, category, predicate).
-    let mut packs: Vec<(String, Vec<&PredicateEntry>)> = Vec::new();
-
-    for pred in predicates {
-        if let Some((_pack_name, entries)) = packs.iter_mut().find(|(p, _)| *p == pred.pack) {
-            entries.push(pred);
-        } else {
-            packs.push((pred.pack.clone(), vec![pred]));
-        }
-    }
-
-    let mut output = String::new();
-
-    for (pack_name, entries) in &packs {
-        // Collect unique categories for the pack header.
-        let mut categories: Vec<&str> = entries
-            .iter()
-            .map(|e| e.category.as_str())
-            .collect::<Vec<_>>();
-        categories.sort_unstable();
-        categories.dedup();
-
-        output.push_str(&format!("### {} ({})\n", pack_name, categories.join(", ")));
-
-        for entry in entries {
-            let mut line = format!("- {} ({})", entry.predicate, entry.category);
-
-            if let Some(desc) = &entry.description {
-                if !desc.is_empty() {
-                    line.push_str(&format!(": {desc}"));
-                }
-            }
-
-            if let Some(inv) = &entry.inverse {
-                if !inv.is_empty() {
-                    line.push_str(&format!(" [inverse: {inv}]"));
-                }
-            }
-
-            line.push('\n');
-            output.push_str(&line);
-        }
-
-        output.push('\n');
-    }
-
-    // Trim trailing whitespace.
-    output.trim_end().to_string()
-}
-
-// ---------------------------------------------------------------------------
-// Internal helper types
-// ---------------------------------------------------------------------------
-
-/// Row type for querying just the `predicate_packs` column from
-/// `loom_namespace_config`.
-#[derive(Debug, sqlx::FromRow)]
-struct NamespacePacksRow {
-    predicate_packs: Option<Vec<String>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1278,7 +927,6 @@ mod tests {
     use super::*;
     use crate::llm::extraction::EntityExtractionResult;
     use crate::types::entity::ExtractedEntity;
-    use crate::types::predicate::PredicateEntry;
     use serde_json::json;
 
     // -- is_valid_entity_type -----------------------------------------------
@@ -1567,137 +1215,6 @@ mod tests {
         assert!(matches!(err, ExtractionError::Deserialization(_)));
     }
 
-    // -- format_predicate_block ---------------------------------------------
-
-    fn make_predicate(
-        name: &str,
-        category: &str,
-        pack: &str,
-        desc: &str,
-        inverse: Option<&str>,
-    ) -> PredicateEntry {
-        PredicateEntry {
-            predicate: name.to_string(),
-            category: category.to_string(),
-            pack: pack.to_string(),
-            inverse: inverse.map(|s| s.to_string()),
-            description: Some(desc.to_string()),
-            usage_count: Some(0),
-            created_at: None,
-        }
-    }
-
-    #[test]
-    fn format_predicate_block_groups_by_pack() {
-        let predicates = vec![
-            make_predicate(
-                "uses",
-                "structural",
-                "core",
-                "Usage relationship",
-                Some("used_by"),
-            ),
-            make_predicate(
-                "depends_on",
-                "structural",
-                "core",
-                "Dependency",
-                Some("dependency_of"),
-            ),
-            make_predicate(
-                "scoped_as",
-                "regulatory",
-                "grc",
-                "Audit scope",
-                Some("scoping_includes"),
-            ),
-        ];
-
-        let block = format_predicate_block(&predicates);
-
-        // Should have both pack headers.
-        assert!(block.contains("### core"));
-        assert!(block.contains("### grc"));
-
-        // Should contain predicate entries.
-        assert!(block.contains("- uses (structural): Usage relationship [inverse: used_by]"));
-        assert!(block.contains("- depends_on (structural): Dependency [inverse: dependency_of]"));
-        assert!(block.contains("- scoped_as (regulatory): Audit scope [inverse: scoping_includes]"));
-
-        // Core should appear before grc (preserves query order).
-        let core_pos = block.find("### core").unwrap();
-        let grc_pos = block.find("### grc").unwrap();
-        assert!(core_pos < grc_pos);
-    }
-
-    #[test]
-    fn format_predicate_block_empty_returns_placeholder() {
-        let block = format_predicate_block(&[]);
-        assert_eq!(block, "(no canonical predicates available)");
-    }
-
-    #[test]
-    fn format_predicate_block_no_inverse() {
-        let predicates = vec![make_predicate(
-            "custom_rel",
-            "operational",
-            "core",
-            "A custom relationship",
-            None,
-        )];
-
-        let block = format_predicate_block(&predicates);
-        assert!(block.contains("- custom_rel (operational): A custom relationship"));
-        assert!(!block.contains("[inverse:"));
-    }
-
-    #[test]
-    fn format_predicate_block_no_description() {
-        let predicates = vec![PredicateEntry {
-            predicate: "bare_pred".to_string(),
-            category: "structural".to_string(),
-            pack: "core".to_string(),
-            inverse: None,
-            description: None,
-            usage_count: Some(0),
-            created_at: None,
-        }];
-
-        let block = format_predicate_block(&predicates);
-        assert!(block.contains("- bare_pred (structural)"));
-    }
-
-    #[test]
-    fn format_predicate_block_multiple_categories_in_header() {
-        let predicates = vec![
-            make_predicate("uses", "structural", "core", "Usage", None),
-            make_predicate("decided", "decisional", "core", "Decision", None),
-            make_predicate("deployed_to", "operational", "core", "Deployment", None),
-        ];
-
-        let block = format_predicate_block(&predicates);
-
-        // Header should list all unique categories sorted.
-        assert!(block.contains("### core (decisional, operational, structural)"));
-    }
-
-    #[test]
-    fn format_predicate_block_single_pack_single_predicate() {
-        let predicates = vec![make_predicate(
-            "uses",
-            "structural",
-            "core",
-            "Usage relationship",
-            Some("used_by"),
-        )];
-
-        let block = format_predicate_block(&predicates);
-        assert!(block.contains("### core (structural)"));
-        assert!(block.contains("- uses (structural): Usage relationship [inverse: used_by]"));
-    }
-
-    // -- FactExtractionPipelineError ----------------------------------------
-
     #[test]
     fn fact_extraction_pipeline_error_display() {
         let err = FactExtractionPipelineError::Database("connection refused".into());
@@ -1715,40 +1232,6 @@ mod tests {
         assert!(matches!(err, FactExtractionPipelineError::Database(_)));
     }
 
-    #[test]
-    fn fact_extraction_pipeline_error_from_predicate_error() {
-        let pred_err = pred_db::PredicateError::Sqlx(sqlx::Error::RowNotFound);
-        let err: FactExtractionPipelineError = pred_err.into();
-        assert!(matches!(err, FactExtractionPipelineError::Database(_)));
-    }
-
-    // -- PredicateValidationResult ------------------------------------------
-
-    #[test]
-    fn predicate_validation_result_default_counts() {
-        let result = PredicateValidationResult {
-            canonical_count: 0,
-            custom_count: 0,
-        };
-        assert_eq!(result.canonical_count, 0);
-        assert_eq!(result.custom_count, 0);
-    }
-
-    #[test]
-    fn predicate_validation_result_tracks_counts() {
-        let result = PredicateValidationResult {
-            canonical_count: 7,
-            custom_count: 3,
-        };
-        assert_eq!(result.canonical_count, 7);
-        assert_eq!(result.custom_count, 3);
-    }
-
-    #[test]
-    fn candidate_review_threshold_is_five() {
-        assert_eq!(CANDIDATE_REVIEW_THRESHOLD, 5);
-    }
-
     // -- FactOrchestrationResult --------------------------------------------
 
     #[test]
@@ -1758,7 +1241,6 @@ mod tests {
             skipped_count: 0,
             inserted_fact_ids: vec![],
             created_fact_ids: vec![],
-            predicate_validation: None,
             superseded_count: 0,
             model: "test-model".to_string(),
             valid_extracted_facts: vec![],
@@ -1766,7 +1248,6 @@ mod tests {
         assert_eq!(result.inserted_count, 0);
         assert_eq!(result.skipped_count, 0);
         assert!(result.inserted_fact_ids.is_empty());
-        assert!(result.predicate_validation.is_none());
         assert_eq!(result.superseded_count, 0);
     }
 
@@ -1779,10 +1260,6 @@ mod tests {
             skipped_count: 1,
             inserted_fact_ids: vec![id1, id2],
             created_fact_ids: vec![],
-            predicate_validation: Some(PredicateValidationResult {
-                canonical_count: 1,
-                custom_count: 1,
-            }),
             superseded_count: 1,
             model: "gemma4:26b".to_string(),
             valid_extracted_facts: vec![],
@@ -1792,9 +1269,6 @@ mod tests {
         assert_eq!(result.inserted_fact_ids.len(), 2);
         assert_eq!(result.superseded_count, 1);
         assert_eq!(result.model, "gemma4:26b");
-        let pv = result.predicate_validation.unwrap();
-        assert_eq!(pv.canonical_count, 1);
-        assert_eq!(pv.custom_count, 1);
     }
 
     #[test]
@@ -1804,7 +1278,6 @@ mod tests {
             skipped_count: 0,
             inserted_fact_ids: vec![Uuid::new_v4()],
             created_fact_ids: vec![],
-            predicate_validation: None,
             superseded_count: 0,
             model: "test".to_string(),
             valid_extracted_facts: vec![],
@@ -1821,10 +1294,6 @@ mod tests {
             skipped_count: 2,
             inserted_fact_ids: vec![Uuid::new_v4()],
             created_fact_ids: vec![],
-            predicate_validation: Some(PredicateValidationResult {
-                canonical_count: 1,
-                custom_count: 0,
-            }),
             superseded_count: 0,
             model: "test".to_string(),
             valid_extracted_facts: vec![],
@@ -1837,134 +1306,6 @@ mod tests {
         assert_eq!(cloned.model, result.model);
     }
 
-    // -- Unit tests for task 7.10: fact extraction and supersession ----------
-
-    // -- Predicate validation against canonical registry --------------------
-
-    #[test]
-    fn canonical_predicate_classification_uses() {
-        // "uses" is a canonical core predicate — should be classified as
-        // custom=false.
-        use std::collections::HashSet;
-
-        let canonical: HashSet<&str> =
-            ["uses", "used_by", "depends_on", "deployed_to", "implements"]
-                .into_iter()
-                .collect();
-
-        let mut fact = crate::types::fact::ExtractedFact {
-            subject: "ServiceA".to_string(),
-            predicate: "uses".to_string(),
-            object: "PostgreSQL".to_string(),
-            custom: true, // default before validation
-            evidence_strength: Some("explicit".to_string()),
-            temporal_markers: None,
-        };
-
-        // Simulate classification logic.
-        if canonical.contains(fact.predicate.as_str()) {
-            fact.custom = false;
-        }
-
-        assert!(
-            !fact.custom,
-            "canonical predicate 'uses' should be custom=false"
-        );
-    }
-
-    #[test]
-    fn non_canonical_predicate_classified_as_custom() {
-        use std::collections::HashSet;
-
-        let canonical: HashSet<&str> = ["uses", "used_by", "depends_on", "deployed_to"]
-            .into_iter()
-            .collect();
-
-        let mut fact = crate::types::fact::ExtractedFact {
-            subject: "ServiceA".to_string(),
-            predicate: "talks_to".to_string(),
-            object: "ServiceB".to_string(),
-            custom: false,
-            evidence_strength: Some("implied".to_string()),
-            temporal_markers: None,
-        };
-
-        if !canonical.contains(fact.predicate.as_str()) {
-            fact.custom = true;
-        }
-
-        assert!(
-            fact.custom,
-            "non-canonical predicate 'talks_to' should be custom=true"
-        );
-    }
-
-    // -- Custom predicate candidate creation and flagging at 5 occurrences --
-
-    #[test]
-    fn custom_predicate_candidate_flagged_at_threshold() {
-        use std::collections::HashMap;
-
-        let mut occurrences: HashMap<String, i32> = HashMap::new();
-        let predicate = "communicates_with";
-
-        // Simulate 5 facts with the same custom predicate.
-        for _ in 0..5 {
-            let count = occurrences.entry(predicate.to_string()).or_insert(0);
-            *count += 1;
-        }
-
-        let count = occurrences[predicate];
-        assert_eq!(count, 5);
-        assert!(
-            count >= CANDIDATE_REVIEW_THRESHOLD,
-            "5 occurrences should meet the review threshold of {}",
-            CANDIDATE_REVIEW_THRESHOLD
-        );
-    }
-
-    #[test]
-    fn custom_predicate_candidate_not_flagged_below_threshold() {
-        use std::collections::HashMap;
-
-        let mut occurrences: HashMap<String, i32> = HashMap::new();
-        let predicate = "communicates_with";
-
-        // Simulate 4 facts — below threshold.
-        for _ in 0..4 {
-            let count = occurrences.entry(predicate.to_string()).or_insert(0);
-            *count += 1;
-        }
-
-        let count = occurrences[predicate];
-        assert_eq!(count, 4);
-        assert!(
-            count < CANDIDATE_REVIEW_THRESHOLD,
-            "4 occurrences should be below the review threshold of {}",
-            CANDIDATE_REVIEW_THRESHOLD
-        );
-    }
-
-    #[test]
-    fn multiple_custom_predicates_tracked_independently() {
-        use std::collections::HashMap;
-
-        let mut occurrences: HashMap<String, i32> = HashMap::new();
-
-        // 5 facts with "talks_to", 3 facts with "monitors".
-        for _ in 0..5 {
-            *occurrences.entry("talks_to".to_string()).or_insert(0) += 1;
-        }
-        for _ in 0..3 {
-            *occurrences.entry("monitors".to_string()).or_insert(0) += 1;
-        }
-
-        assert_eq!(occurrences["talks_to"], 5);
-        assert_eq!(occurrences["monitors"], 3);
-        assert!(occurrences["talks_to"] >= CANDIDATE_REVIEW_THRESHOLD);
-        assert!(occurrences["monitors"] < CANDIDATE_REVIEW_THRESHOLD);
-    }
-
     // -- Temporal marker extraction -----------------------------------------
 
     #[test]
@@ -1973,7 +1314,6 @@ mod tests {
             "subject": "ServiceA",
             "predicate": "deployed_to",
             "object": "Production",
-            "custom": false,
             "evidence_strength": "explicit",
             "temporal_markers": {
                 "valid_from": "2025-01-15T10:00:00Z",
@@ -1986,7 +1326,6 @@ mod tests {
 
         assert_eq!(fact.subject, "ServiceA");
         assert_eq!(fact.predicate, "deployed_to");
-        assert!(!fact.custom);
 
         let markers = fact.temporal_markers.expect("should have temporal markers");
         assert!(markers.valid_from.is_some());
@@ -1999,7 +1338,6 @@ mod tests {
             "subject": "ServiceA",
             "predicate": "uses",
             "object": "PostgreSQL",
-            "custom": false,
             "evidence_strength": "explicit"
         }"#;
 
@@ -2015,7 +1353,6 @@ mod tests {
             "subject": "ServiceA",
             "predicate": "deployed_to",
             "object": "Staging",
-            "custom": false,
             "evidence_strength": "explicit",
             "temporal_markers": {
                 "valid_from": "2025-03-01T00:00:00Z",
@@ -2029,96 +1366,6 @@ mod tests {
         let markers = fact.temporal_markers.expect("should have temporal markers");
         assert!(markers.valid_from.is_some());
         assert!(markers.valid_until.is_none());
-    }
-
-    // -- Pack-aware prompt assembly with various namespace configurations ----
-
-    #[test]
-    fn prompt_assembly_core_only() {
-        let predicates = vec![
-            make_predicate("uses", "structural", "core", "Usage", Some("used_by")),
-            make_predicate(
-                "depends_on",
-                "structural",
-                "core",
-                "Dependency",
-                Some("dependency_of"),
-            ),
-        ];
-
-        let block = format_predicate_block(&predicates);
-
-        assert!(block.contains("### core"));
-        assert!(block.contains("- uses (structural)"));
-        assert!(block.contains("- depends_on (structural)"));
-        // No other pack headers.
-        assert!(!block.contains("### grc"));
-    }
-
-    #[test]
-    fn prompt_assembly_core_plus_grc() {
-        let predicates = vec![
-            make_predicate("uses", "structural", "core", "Usage", Some("used_by")),
-            make_predicate(
-                "scoped_as",
-                "regulatory",
-                "grc",
-                "Audit scope",
-                Some("scoping_includes"),
-            ),
-            make_predicate(
-                "maps_to_control",
-                "regulatory",
-                "grc",
-                "Control mapping",
-                None,
-            ),
-        ];
-
-        let block = format_predicate_block(&predicates);
-
-        assert!(block.contains("### core"));
-        assert!(block.contains("### grc"));
-        assert!(block.contains("- uses (structural)"));
-        assert!(block.contains("- scoped_as (regulatory)"));
-        assert!(block.contains("- maps_to_control (regulatory)"));
-    }
-
-    #[test]
-    fn prompt_assembly_three_packs() {
-        let predicates = vec![
-            make_predicate("uses", "structural", "core", "Usage", None),
-            make_predicate("scoped_as", "regulatory", "grc", "Scope", None),
-            make_predicate("treats", "operational", "healthcare", "Treatment", None),
-        ];
-
-        let block = format_predicate_block(&predicates);
-
-        assert!(block.contains("### core"));
-        assert!(block.contains("### grc"));
-        assert!(block.contains("### healthcare"));
-        assert!(block.contains("- uses (structural)"));
-        assert!(block.contains("- scoped_as (regulatory)"));
-        assert!(block.contains("- treats (operational)"));
-    }
-
-    #[test]
-    fn prompt_assembly_preserves_pack_order() {
-        // Predicates ordered: core, grc, healthcare.
-        let predicates = vec![
-            make_predicate("uses", "structural", "core", "Usage", None),
-            make_predicate("scoped_as", "regulatory", "grc", "Scope", None),
-            make_predicate("treats", "operational", "healthcare", "Treatment", None),
-        ];
-
-        let block = format_predicate_block(&predicates);
-
-        let core_pos = block.find("### core").unwrap();
-        let grc_pos = block.find("### grc").unwrap();
-        let health_pos = block.find("### healthcare").unwrap();
-
-        assert!(core_pos < grc_pos, "core should appear before grc");
-        assert!(grc_pos < health_pos, "grc should appear before healthcare");
     }
 
     // -- PipelineError display ----------------------------------------------
@@ -2167,8 +1414,6 @@ mod tests {
             new: 1,
             conflict_flagged: 0,
             facts_extracted: 2,
-            canonical_predicate: 2,
-            custom_predicate: 0,
             explicit: 1,
             implied: 1,
             processing_time_ms: 500,
@@ -2200,8 +1445,6 @@ mod tests {
             new: 0,
             conflict_flagged: 0,
             facts_extracted: 1,
-            canonical_predicate: 1,
-            custom_predicate: 0,
             explicit: 1,
             implied: 0,
             processing_time_ms: 100,

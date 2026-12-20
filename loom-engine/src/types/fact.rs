@@ -19,7 +19,7 @@ pub struct Fact {
     pub id: Uuid,
     /// Subject entity identifier.
     pub subject_id: Uuid,
-    /// Relationship type (canonical or custom predicate).
+    /// Relationship, as a snake_case verb phrase the extractor chose.
     pub predicate: String,
     /// Object entity identifier.
     pub object_id: Uuid,
@@ -73,18 +73,15 @@ pub struct FactState {
 // Raw extraction output that feeds predicate matching and fact storage.
 // The `JsonSchema` derive is the grammar Ollama constrains generation with
 // (ADR-011); doc comments here become schema descriptions the model reads.
-/// A fact extracted from an LLM response before predicate resolution.
+/// A relationship the text asserts between two extracted entities.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ExtractedFact {
     /// Subject entity name as extracted.
     pub subject: String,
-    /// Predicate (relationship type) as extracted.
+    /// Short snake_case verb phrase stating the relationship as specifically as the text does.
     pub predicate: String,
     /// Object entity name as extracted.
     pub object: String,
-    /// Whether this uses a custom (non-canonical) predicate.
-    #[serde(default)]
-    pub custom: bool,
     /// Evidence strength classification.
     pub evidence_strength: Option<String>,
     /// Temporal markers for validity period.

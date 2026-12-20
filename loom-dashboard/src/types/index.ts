@@ -62,14 +62,6 @@ export interface ResolutionConflict {
   resolved: boolean;
 }
 
-/** A custom predicate candidate awaiting operator review. */
-export interface PredicateCandidate {
-  id: string;
-  predicate: string;
-  occurrences: number;
-  mapped_to: string | null;
-}
-
 // ---------------------------------------------------------------------------
 // Dashboard API response types
 // ---------------------------------------------------------------------------
@@ -97,7 +89,6 @@ export interface NamespaceInfo {
   namespace: string;
   hot_tier_budget: number;
   warm_tier_budget: number;
-  predicate_packs: string[];
   description: string | null;
 }
 
@@ -175,48 +166,6 @@ export interface ConflictSummary {
   created_at: string;
 }
 
-/** Summary of a predicate candidate. */
-export interface PredicateCandidateSummary {
-  id: string;
-  predicate: string;
-  occurrences: number;
-  example_facts: string[] | null;
-  mapped_to: string | null;
-  promoted_to_pack: string | null;
-  created_at: string;
-  resolved_at: string | null;
-}
-
-/** Summary of a predicate pack. */
-export interface PackSummary {
-  pack: string;
-  description: string | null;
-  predicate_count: number;
-}
-
-/** Full detail of a predicate pack. */
-export interface PackDetail {
-  pack: string;
-  description: string | null;
-  predicates: PredicateInfo[];
-}
-
-/** Information about a single predicate. */
-export interface PredicateInfo {
-  predicate: string;
-  category: string;
-  inverse: string | null;
-  description: string | null;
-  usage_count: number;
-}
-
-/** Active predicates for a namespace. */
-export interface ActivePredicatesResponse {
-  namespace: string;
-  packs: string[];
-  predicates: PredicateInfo[];
-}
-
 // ---------------------------------------------------------------------------
 // Metrics types
 // ---------------------------------------------------------------------------
@@ -247,7 +196,6 @@ export interface ModelMetric {
 export interface ExtractionMetrics {
   by_model: ModelMetric[];
   resolution_distribution: CountByKey[];
-  custom_predicate_growth: DailyMetric[];
 }
 
 /** A confidence score bucket for distribution charts. */
@@ -367,26 +315,6 @@ export interface ResolveConflictResponse {
   };
 }
 
-/** Request body for resolving a predicate candidate. */
-export interface ResolvePredicateCandidateRequest {
-  action: string;
-  mapped_to?: string;
-  target_pack?: string;
-  category?: string;
-  description?: string;
-  inverse?: string;
-}
-
-/** Response after resolving a predicate candidate. */
-export interface ResolvePredicateCandidateResponse {
-  id: string;
-  predicate: string;
-  action: string;
-  mapped_to: string | null;
-  promoted_to_pack: string | null;
-  resolved_at: string;
-}
-
 /** Response after bulk-requeuing every episode in `failed` state. */
 export interface RequeueAllFailedResponse {
   /** Number of episodes transitioned from `failed` back to `pending`. */
@@ -426,8 +354,7 @@ export interface BenchmarkRun {
 /** Diagnostic blob returned in `BenchmarkTaskResult.details`.
  *
  * Every condition writes the original `query`. Conditions B and C add
- * retrieval-side metrics (`retrieval_precision`, `entity_recall`,
- * `predicate_recall`) and the LLM `answer`. A failed LLM call sets
+ * retrieval-side metrics (`retrieval_precision`) and the LLM `answer`. A failed LLM call sets
  * `error` instead of `answer`. Treat any field as optional — the engine
  * may add new diagnostics over time. */
 export interface BenchmarkTaskDetails {
@@ -439,12 +366,9 @@ export interface BenchmarkTaskDetails {
    * top-level `precision` field on the result row; duplicated here for
    * symmetry with the retrieval-side metrics. */
   answer_precision?: number;
-  /** Predicate-aware retrieval precision: average of entity recall and
-   * predicate recall over the items that survived the compilation budget.
+  /** Entity recall over the items that survived the compilation budget.
    * B and C only. */
   retrieval_precision?: number;
-  entity_recall?: number;
-  predicate_recall?: number;
   candidates_found?: number;
   candidates_selected?: number;
   candidates_considered?: number;
@@ -601,6 +525,7 @@ export type EpisodeStage =
   | 'resolve_entities'
   | 'extract_facts'
   | 'write_facts'
+  | 'supersede'
   | 'serving_state'
   | 'procedures'
   | 'finalize';

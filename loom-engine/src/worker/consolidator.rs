@@ -7,7 +7,7 @@
 use pgvector::Vector;
 use schemars::schema_for;
 use sqlx::PgPool;
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -38,11 +38,9 @@ pub enum ConsolidationError {
     /// Synthesis cited a fact label that is not in the cluster.
     #[error("summary cites unknown fact label: {0}")]
     HallucinatedFactReference(String),
-    /// Synthesis left cluster facts uncited. The summary would still suppress
-    /// them at recall (it stores the whole cluster as `source_facts`), so they
-    /// would vanish from packages without the summary saying anything about them.
-    #[error("summary leaves {count} cluster fact(s) uncited, first: {first}")]
-    UncitedClusterFacts { count: usize, first: String },
+    /// Synthesis cited no cluster fact, so there is nothing to store it against.
+    #[error("summary cites no cluster facts")]
+    NoCitedFacts,
 }
 
 /// A cluster of facts about a single entity ready for consolidation.
@@ -147,8 +145,8 @@ pub async fn run_consolidation_phase(
 /// Identify entities with fact clusters eligible for consolidation.
 ///
 /// Returns entities with >= min_cluster_size facts older than 48 hours whose
-/// eligible facts are not all covered by one active summary, largest first,
-/// at most 20 per run. A summarized entity drops out until it gains a fact or
+/// eligible facts were not all in the cluster of one active summary, at most
+/// 20 per run. A summarized entity drops out until it gains a fact or
 /// its summary is invalidated, so the cap rotates through every entity instead
 /// of re-synthesizing the same 20 each night. Never-attempted entities come
 /// first, then the least recently attempted, so failures go to the back.
@@ -174,7 +172,7 @@ pub async fn identify_clusters(
                WHERE s.subject_entity_id = e.id
                  AND s.deleted_at IS NULL
                  AND s.invalidated_at IS NULL
-                 AND s.source_facts @> array_agg(f.id)
+                 AND s.cluster_facts @> array_agg(f.id)
            )
         ORDER BY e.consolidation_attempted_at ASC NULLS FIRST, COUNT(f.id) DESC
         LIMIT 20
@@ -265,7 +263,21 @@ async fn synthesize_cluster(
 
     let synthesis: SynthesisResponse = serde_json::from_value(response)?;
 
-    validate_coverage(&synthesis.coverage, cluster.fact_ids.len())?;
+    // Only cited facts become the summary's sources: recall suppresses a
+    // summary's sources, and an uncited fact must stay visible on its own.
+    let source_facts: Vec<Uuid> = validate_coverage(&synthesis.coverage, cluster.fact_ids.len())?
+        .into_iter()
+        .map(|i| cluster.fact_ids[i])
+        .collect();
+    let uncited = cluster.fact_ids.len() - source_facts.len();
+    if uncited > 0 {
+        tracing::info!(
+            entity_id = %cluster.entity_id,
+            cited = source_facts.len(),
+            uncited,
+            "summary leaves cluster facts uncited; they stay out of its sources"
+        );
+    }
 
     let embedding = generate_embedding(
         llm,
@@ -295,7 +307,8 @@ async fn synthesize_cluster(
             namespace: cluster.namespace.clone(),
             subject_entity_id: cluster.entity_id,
             summary_text: synthesis.summary_text,
-            source_facts: cluster.fact_ids.clone(),
+            source_facts,
+            cluster_facts: cluster.fact_ids.clone(),
             // All summaries start as "extracted" regardless of sole-source flagging.
             evidence_status: "extracted".to_string(),
             contains_sole_source,
@@ -480,30 +493,26 @@ fn format_cluster_prompt(cluster: &FactCluster) -> String {
     )
 }
 
-/// Check that the coverage map cites only cluster facts, and cites all of them.
+/// Check that the coverage map cites only cluster facts and at least one of
+/// them; return the cited fact indices in cluster order.
 ///
 /// This checks citations, not the summary text: the model writes both, so a
 /// passing map does not prove the paragraph is faithful to its facts.
 fn validate_coverage(
     coverage: &[CoverageItem],
     fact_count: usize,
-) -> Result<(), ConsolidationError> {
-    let mut cited = HashSet::new();
+) -> Result<Vec<usize>, ConsolidationError> {
+    let mut cited = BTreeSet::new();
     for label in coverage.iter().flat_map(|item| &item.source_fact_ids) {
         let index = label_index(label, fact_count)
             .ok_or_else(|| ConsolidationError::HallucinatedFactReference(label.clone()))?;
         cited.insert(index);
     }
 
-    let uncited: Vec<usize> = (0..fact_count).filter(|i| !cited.contains(i)).collect();
-    if let Some(&first) = uncited.first() {
-        return Err(ConsolidationError::UncitedClusterFacts {
-            count: uncited.len(),
-            first: fact_label(first),
-        });
+    if cited.is_empty() {
+        return Err(ConsolidationError::NoCitedFacts);
     }
-
-    Ok(())
+    Ok(cited.into_iter().collect())
 }
 
 /// Estimate token count for text (simple heuristic: ~4 chars per token).
@@ -551,21 +560,15 @@ mod tests {
     }
 
     #[test]
-    fn uncited_cluster_fact_is_rejected() {
-        let err = validate_coverage(&[item(&["F1"])], 3).unwrap_err();
-        assert!(matches!(
-            err,
-            ConsolidationError::UncitedClusterFacts { count: 2, first } if first == "F2"
-        ));
+    fn partial_coverage_returns_only_cited_facts() {
+        let cited = validate_coverage(&[item(&["F3", "F1"]), item(&["F1"])], 4).unwrap();
+        assert_eq!(cited, [0, 2]);
     }
 
     #[test]
     fn empty_coverage_is_rejected() {
         let err = validate_coverage(&[], 1).unwrap_err();
-        assert!(matches!(
-            err,
-            ConsolidationError::UncitedClusterFacts { count: 1, .. }
-        ));
+        assert!(matches!(err, ConsolidationError::NoCitedFacts));
     }
 
     #[test]

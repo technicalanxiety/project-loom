@@ -614,7 +614,6 @@ mod tests {
             object: "Redis".to_string(),
             evidence_strength: Some("explicit".to_string()),
             temporal_markers: None,
-            custom: false,
         }];
         let patterns = detect_patterns(&facts);
         assert!(patterns.is_empty());
@@ -629,7 +628,6 @@ mod tests {
                 object: "Redis".to_string(),
                 evidence_strength: Some("explicit".to_string()),
                 temporal_markers: None,
-                custom: false,
             },
             ExtractedFact {
                 subject: "ServiceB".to_string(),
@@ -637,7 +635,6 @@ mod tests {
                 object: "PostgreSQL".to_string(),
                 evidence_strength: Some("explicit".to_string()),
                 temporal_markers: None,
-                custom: false,
             },
         ];
         let patterns = detect_patterns(&facts);
@@ -654,7 +651,6 @@ mod tests {
                 object: "ServiceB".to_string(),
                 evidence_strength: Some("explicit".to_string()),
                 temporal_markers: None,
-                custom: false,
             },
             ExtractedFact {
                 subject: "ServiceB".to_string(),
@@ -662,7 +658,6 @@ mod tests {
                 object: "ServiceC".to_string(),
                 evidence_strength: Some("explicit".to_string()),
                 temporal_markers: None,
-                custom: false,
             },
         ];
         let patterns = detect_patterns(&facts);
@@ -681,7 +676,6 @@ mod tests {
                 object: "Redis".to_string(),
                 evidence_strength: Some("explicit".to_string()),
                 temporal_markers: None,
-                custom: false,
             },
             ExtractedFact {
                 subject: "ServiceA".to_string(),
@@ -689,7 +683,6 @@ mod tests {
                 object: "Production".to_string(),
                 evidence_strength: Some("explicit".to_string()),
                 temporal_markers: None,
-                custom: false,
             },
         ];
         let patterns = detect_patterns(&facts);
@@ -706,7 +699,6 @@ mod tests {
                 object: "Redis".to_string(),
                 evidence_strength: Some("explicit".to_string()),
                 temporal_markers: None,
-                custom: false,
             },
             ExtractedFact {
                 subject: "ServiceB".to_string(),
@@ -714,7 +706,6 @@ mod tests {
                 object: "PostgreSQL".to_string(),
                 evidence_strength: Some("explicit".to_string()),
                 temporal_markers: None,
-                custom: false,
             },
             ExtractedFact {
                 subject: "ServiceC".to_string(),
@@ -722,7 +713,6 @@ mod tests {
                 object: "Kafka".to_string(),
                 evidence_strength: Some("explicit".to_string()),
                 temporal_markers: None,
-                custom: false,
             },
         ];
         let patterns = detect_patterns(&facts);
@@ -823,7 +813,6 @@ mod tests {
                 object: "Production".to_string(),
                 evidence_strength: Some("explicit".to_string()),
                 temporal_markers: None,
-                custom: false,
             },
             ExtractedFact {
                 subject: "ServiceB".to_string(),
@@ -831,7 +820,6 @@ mod tests {
                 object: "Staging".to_string(),
                 evidence_strength: Some("explicit".to_string()),
                 temporal_markers: None,
-                custom: false,
             },
         ];
         let patterns = detect_patterns(&facts);

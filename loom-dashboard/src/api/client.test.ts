@@ -15,12 +15,9 @@ import {
   getEntityDetail,
   getEntityGraph,
   getPipelineHealth,
-  getPredicateCandidates,
-  getPredicatePacks,
   getRetrievalMetrics,
   postJson,
   resolveConflict,
-  resolvePredicateCandidate,
 } from './client';
 
 /** Create a mock Response with JSON body. */
@@ -160,18 +157,6 @@ describe('API client', () => {
       expect(fetchSpy).toHaveBeenCalledWith('/dashboard/api/conflicts', undefined);
     });
 
-    it('getPredicateCandidates calls correct path', async () => {
-      fetchSpy.mockResolvedValueOnce(mockResponse([]));
-      await getPredicateCandidates();
-      expect(fetchSpy).toHaveBeenCalledWith('/dashboard/api/predicates/candidates', undefined);
-    });
-
-    it('getPredicatePacks calls correct path', async () => {
-      fetchSpy.mockResolvedValueOnce(mockResponse([]));
-      await getPredicatePacks();
-      expect(fetchSpy).toHaveBeenCalledWith('/dashboard/api/predicates/packs', undefined);
-    });
-
     it('getRetrievalMetrics calls correct path', async () => {
       fetchSpy.mockResolvedValueOnce(
         mockResponse({
@@ -202,24 +187,6 @@ describe('API client', () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ resolution: 'kept_separate' }),
       });
-    });
-
-    it('resolvePredicateCandidate sends promote request', async () => {
-      const response = {
-        id: 'p1',
-        predicate: 'custom_pred',
-        action: 'promote',
-        mapped_to: null,
-        promoted_to_pack: 'core',
-        resolved_at: '2025-01-01',
-      };
-      fetchSpy.mockResolvedValueOnce(mockResponse(response));
-      const result = await resolvePredicateCandidate('p1', {
-        action: 'promote',
-        target_pack: 'core',
-        category: 'structural',
-      });
-      expect(result.promoted_to_pack).toBe('core');
     });
   });
 });

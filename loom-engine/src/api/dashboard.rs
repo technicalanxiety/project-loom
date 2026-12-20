@@ -213,8 +213,6 @@ pub struct NamespaceInfo {
     pub hot_tier_budget: i32,
     /// Warm tier token budget.
     pub warm_tier_budget: i32,
-    /// Active predicate packs for this namespace.
-    pub predicate_packs: Vec<String>,
     /// Human-readable description.
     pub description: Option<String>,
 }
@@ -385,75 +383,6 @@ pub struct ConflictSummary {
     pub created_at: DateTime<Utc>,
 }
 
-/// Summary of a predicate candidate.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PredicateCandidateSummary {
-    /// Candidate identifier.
-    pub id: Uuid,
-    /// The custom predicate text.
-    pub predicate: String,
-    /// How many facts use this predicate.
-    pub occurrences: i32,
-    /// Sample fact IDs for review.
-    pub example_facts: Option<Vec<Uuid>>,
-    /// If mapped to an existing canonical predicate.
-    pub mapped_to: Option<String>,
-    /// Target pack when promoted.
-    pub promoted_to_pack: Option<String>,
-    /// When this candidate was created.
-    pub created_at: DateTime<Utc>,
-    /// When the operator resolved this candidate.
-    pub resolved_at: Option<DateTime<Utc>>,
-}
-
-/// Summary of a predicate pack.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PackSummary {
-    /// Pack name.
-    pub pack: String,
-    /// Human-readable description.
-    pub description: Option<String>,
-    /// Number of predicates in this pack.
-    pub predicate_count: i64,
-}
-
-/// Full detail of a predicate pack.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PackDetail {
-    /// Pack name.
-    pub pack: String,
-    /// Human-readable description.
-    pub description: Option<String>,
-    /// Predicates belonging to this pack.
-    pub predicates: Vec<PredicateInfo>,
-}
-
-/// Information about a single predicate.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PredicateInfo {
-    /// Predicate name.
-    pub predicate: String,
-    /// Category: structural, temporal, decisional, operational, or regulatory.
-    pub category: String,
-    /// Inverse predicate name.
-    pub inverse: Option<String>,
-    /// Human-readable description.
-    pub description: Option<String>,
-    /// Number of times used in facts.
-    pub usage_count: i32,
-}
-
-/// Active predicates for a namespace.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ActivePredicatesResponse {
-    /// Namespace identifier.
-    pub namespace: String,
-    /// Active predicate packs for this namespace.
-    pub packs: Vec<String>,
-    /// All predicates from the active packs.
-    pub predicates: Vec<PredicateInfo>,
-}
-
 /// A date-value metric data point.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DailyMetric {
@@ -496,8 +425,6 @@ pub struct ExtractionMetrics {
     pub by_model: Vec<ModelMetric>,
     /// Entity resolution method distribution.
     pub resolution_distribution: Vec<CountByKey>,
-    /// Daily growth of custom predicate candidates.
-    pub custom_predicate_growth: Vec<DailyMetric>,
 }
 
 /// A confidence score bucket for distribution charts.
@@ -611,7 +538,6 @@ struct NamespaceInfoRow {
     namespace: String,
     hot_tier_budget: Option<i32>,
     warm_tier_budget: Option<i32>,
-    predicate_packs: Option<Vec<String>>,
     description: Option<String>,
 }
 
@@ -703,34 +629,6 @@ struct ConflictRow {
     resolved: Option<bool>,
     resolution: Option<String>,
     created_at: Option<DateTime<Utc>>,
-}
-
-#[derive(Debug, sqlx::FromRow)]
-struct PredicateCandidateRow {
-    id: Uuid,
-    predicate: String,
-    occurrences: Option<i32>,
-    example_facts: Option<Vec<Uuid>>,
-    mapped_to: Option<String>,
-    promoted_to_pack: Option<String>,
-    created_at: Option<DateTime<Utc>>,
-    resolved_at: Option<DateTime<Utc>>,
-}
-
-#[derive(Debug, sqlx::FromRow)]
-struct PackSummaryRow {
-    pack: String,
-    description: Option<String>,
-    predicate_count: i64,
-}
-
-#[derive(Debug, sqlx::FromRow)]
-struct PredicateInfoRow {
-    predicate: String,
-    category: String,
-    inverse: Option<String>,
-    description: Option<String>,
-    usage_count: Option<i32>,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -865,7 +763,7 @@ pub async fn handle_dashboard_health(
 // GET /dashboard/api/namespaces
 // ---------------------------------------------------------------------------
 
-/// List all configured namespaces with their tier budgets and predicate packs.
+/// List all configured namespaces with their tier budgets.
 pub async fn handle_namespaces(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<NamespaceInfo>>, DashboardError> {
@@ -873,7 +771,7 @@ pub async fn handle_namespaces(
 
     let rows: Vec<NamespaceInfoRow> = sqlx::query_as(
         r#"
-        SELECT namespace, hot_tier_budget, warm_tier_budget, predicate_packs, description
+        SELECT namespace, hot_tier_budget, warm_tier_budget, description
         FROM loom_namespace_config
         ORDER BY namespace
         "#,
@@ -887,9 +785,6 @@ pub async fn handle_namespaces(
             namespace: r.namespace,
             hot_tier_budget: r.hot_tier_budget.unwrap_or(500),
             warm_tier_budget: r.warm_tier_budget.unwrap_or(3000),
-            predicate_packs: r
-                .predicate_packs
-                .unwrap_or_else(|| vec!["core".to_string()]),
             description: r.description,
         })
         .collect();
@@ -1293,183 +1188,6 @@ pub async fn handle_conflicts(
 }
 
 // ---------------------------------------------------------------------------
-// GET /dashboard/api/predicates/candidates
-// ---------------------------------------------------------------------------
-
-/// Custom predicate candidates with occurrence counts.
-pub async fn handle_predicate_candidates(
-    State(state): State<AppState>,
-) -> Result<Json<Vec<PredicateCandidateSummary>>, DashboardError> {
-    let pool = &state.pools.online;
-
-    let rows: Vec<PredicateCandidateRow> = sqlx::query_as(
-        r#"
-        SELECT id, predicate, occurrences, example_facts, mapped_to,
-               promoted_to_pack, created_at, resolved_at
-        FROM loom_predicate_candidates
-        ORDER BY occurrences DESC, created_at DESC
-        "#,
-    )
-    .fetch_all(pool)
-    .await?;
-
-    let candidates = rows
-        .into_iter()
-        .map(|r| PredicateCandidateSummary {
-            id: r.id,
-            predicate: r.predicate,
-            occurrences: r.occurrences.unwrap_or(0),
-            example_facts: r.example_facts,
-            mapped_to: r.mapped_to,
-            promoted_to_pack: r.promoted_to_pack,
-            created_at: r.created_at.unwrap_or_else(Utc::now),
-            resolved_at: r.resolved_at,
-        })
-        .collect();
-
-    Ok(Json(candidates))
-}
-
-// ---------------------------------------------------------------------------
-// GET /dashboard/api/predicates/packs
-// ---------------------------------------------------------------------------
-
-/// All predicate packs with predicate counts.
-pub async fn handle_predicate_packs(
-    State(state): State<AppState>,
-) -> Result<Json<Vec<PackSummary>>, DashboardError> {
-    let pool = &state.pools.online;
-
-    let rows: Vec<PackSummaryRow> = sqlx::query_as(
-        r#"
-        SELECT pp.pack, pp.description,
-               COUNT(p.predicate) AS predicate_count
-        FROM loom_predicate_packs pp
-        LEFT JOIN loom_predicates p ON p.pack = pp.pack
-        GROUP BY pp.pack, pp.description
-        ORDER BY pp.pack
-        "#,
-    )
-    .fetch_all(pool)
-    .await?;
-
-    let packs = rows
-        .into_iter()
-        .map(|r| PackSummary {
-            pack: r.pack,
-            description: r.description,
-            predicate_count: r.predicate_count,
-        })
-        .collect();
-
-    Ok(Json(packs))
-}
-
-// ---------------------------------------------------------------------------
-// GET /dashboard/api/predicates/packs/{pack}
-// ---------------------------------------------------------------------------
-
-/// Pack detail with all predicates, categories, and usage counts.
-pub async fn handle_pack_detail(
-    State(state): State<AppState>,
-    Path(pack): Path<String>,
-) -> Result<Json<PackDetail>, DashboardError> {
-    let pool = &state.pools.online;
-
-    // Fetch pack metadata
-    let pack_row: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT pack, description FROM loom_predicate_packs WHERE pack = $1")
-            .bind(&pack)
-            .fetch_optional(pool)
-            .await?;
-
-    let (pack_name, description) = pack_row.ok_or(DashboardError::NotFound)?;
-
-    // Fetch predicates for this pack
-    let predicate_rows: Vec<PredicateInfoRow> = sqlx::query_as(
-        r#"
-        SELECT predicate, category, inverse, description, usage_count
-        FROM loom_predicates
-        WHERE pack = $1
-        ORDER BY category, predicate
-        "#,
-    )
-    .bind(&pack_name)
-    .fetch_all(pool)
-    .await?;
-
-    let predicates = predicate_rows
-        .into_iter()
-        .map(|r| PredicateInfo {
-            predicate: r.predicate,
-            category: r.category,
-            inverse: r.inverse,
-            description: r.description,
-            usage_count: r.usage_count.unwrap_or(0),
-        })
-        .collect();
-
-    Ok(Json(PackDetail {
-        pack: pack_name,
-        description,
-        predicates,
-    }))
-}
-
-// ---------------------------------------------------------------------------
-// GET /dashboard/api/predicates/active/{namespace}
-// ---------------------------------------------------------------------------
-
-/// Active predicates for a namespace based on its configured predicate packs.
-pub async fn handle_active_predicates(
-    State(state): State<AppState>,
-    Path(namespace): Path<String>,
-) -> Result<Json<ActivePredicatesResponse>, DashboardError> {
-    let pool = &state.pools.online;
-
-    // Fetch the namespace's active packs
-    let packs: Option<Vec<String>> = sqlx::query_scalar(
-        "SELECT predicate_packs FROM loom_namespace_config WHERE namespace = $1",
-    )
-    .bind(&namespace)
-    .fetch_optional(pool)
-    .await?
-    .flatten();
-
-    let active_packs = packs.unwrap_or_else(|| vec!["core".to_string()]);
-
-    // Fetch all predicates from the active packs
-    let predicate_rows: Vec<PredicateInfoRow> = sqlx::query_as(
-        r#"
-        SELECT predicate, category, inverse, description, usage_count
-        FROM loom_predicates
-        WHERE pack = ANY($1)
-        ORDER BY category, predicate
-        "#,
-    )
-    .bind(&active_packs)
-    .fetch_all(pool)
-    .await?;
-
-    let predicates = predicate_rows
-        .into_iter()
-        .map(|r| PredicateInfo {
-            predicate: r.predicate,
-            category: r.category,
-            inverse: r.inverse,
-            description: r.description,
-            usage_count: r.usage_count.unwrap_or(0),
-        })
-        .collect();
-
-    Ok(Json(ActivePredicatesResponse {
-        namespace,
-        packs: active_packs,
-        predicates,
-    }))
-}
-
-// ---------------------------------------------------------------------------
 // GET /dashboard/api/metrics/retrieval
 // ---------------------------------------------------------------------------
 
@@ -1535,8 +1253,7 @@ pub async fn handle_metrics_retrieval(
 // GET /dashboard/api/metrics/extraction
 // ---------------------------------------------------------------------------
 
-/// Extraction pipeline metrics: model comparison, resolution distribution,
-/// and custom predicate growth.
+/// Extraction pipeline metrics: model comparison and resolution distribution.
 pub async fn handle_metrics_extraction(
     State(state): State<AppState>,
 ) -> Result<Json<ExtractionMetrics>, DashboardError> {
@@ -1588,20 +1305,6 @@ pub async fn handle_metrics_extraction(
     .fetch_all(pool)
     .await?;
 
-    // Custom predicate candidate growth over last 30 days
-    let growth_rows: Vec<DailyMetricRow> = sqlx::query_as(
-        r#"
-        SELECT DATE(created_at) AS date,
-               COUNT(*)::float AS value
-        FROM loom_predicate_candidates
-        WHERE created_at > NOW() - INTERVAL '30 days'
-        GROUP BY DATE(created_at)
-        ORDER BY DATE(created_at)
-        "#,
-    )
-    .fetch_all(pool)
-    .await?;
-
     let by_model = model_rows
         .into_iter()
         .map(|r| ModelMetric {
@@ -1620,20 +1323,9 @@ pub async fn handle_metrics_extraction(
         })
         .collect();
 
-    let custom_predicate_growth = growth_rows
-        .into_iter()
-        .filter_map(|r| {
-            Some(DailyMetric {
-                date: r.date?.to_string(),
-                value: r.value.unwrap_or(0.0),
-            })
-        })
-        .collect();
-
     Ok(Json(ExtractionMetrics {
         by_model,
         resolution_distribution,
-        custom_predicate_growth,
     }))
 }
 
@@ -1890,227 +1582,6 @@ pub async fn handle_resolve_conflict(
         resolved_at: r.resolved_at.unwrap_or_else(Utc::now),
         merge: None,
     }))
-}
-
-// ---------------------------------------------------------------------------
-// POST /dashboard/api/predicates/candidates/{id}/resolve
-// ---------------------------------------------------------------------------
-
-/// Request body for resolving a predicate candidate.
-#[derive(Debug, Deserialize)]
-pub struct ResolvePredicateCandidateRequest {
-    /// "map" to map to an existing canonical predicate, or "promote" to create a new canonical.
-    pub action: String,
-    /// For action="map": the canonical predicate to map to.
-    pub mapped_to: Option<String>,
-    /// For action="promote": the target predicate pack (required).
-    pub target_pack: Option<String>,
-    /// For action="promote": the category for the new canonical predicate (defaults to "structural").
-    pub category: Option<String>,
-    /// For action="promote": optional human-readable description.
-    pub description: Option<String>,
-    /// For action="promote": optional inverse predicate name.
-    pub inverse: Option<String>,
-}
-
-/// Response after resolving a predicate candidate.
-#[derive(Debug, Serialize)]
-pub struct ResolvePredicateCandidateResponse {
-    /// Candidate identifier.
-    pub id: uuid::Uuid,
-    /// The custom predicate text.
-    pub predicate: String,
-    /// The action taken: "map" or "promote".
-    pub action: String,
-    /// Canonical predicate this was mapped to (if action="map").
-    pub mapped_to: Option<String>,
-    /// Pack the predicate was promoted into (if action="promote").
-    pub promoted_to_pack: Option<String>,
-    /// When the resolution was recorded.
-    pub resolved_at: chrono::DateTime<chrono::Utc>,
-}
-
-/// Internal row for the candidate lookup.
-#[derive(Debug, sqlx::FromRow)]
-struct CandidateLookupRow {
-    id: uuid::Uuid,
-    predicate: String,
-}
-
-/// Valid predicate categories.
-const VALID_CATEGORIES: &[&str] = &[
-    "structural",
-    "temporal",
-    "decisional",
-    "operational",
-    "regulatory",
-];
-
-/// Resolve a predicate candidate by mapping it to an existing canonical predicate
-/// or promoting it to canonical status in a chosen predicate pack.
-///
-/// For "map": validates the target canonical predicate exists, then records the
-/// mapping. For "promote": validates the target pack exists, inserts the new
-/// canonical predicate (idempotent), and records the promotion. Returns 400 for
-/// invalid input, 404 if the candidate or referenced resources do not exist.
-pub async fn handle_resolve_predicate_candidate(
-    State(state): State<AppState>,
-    Path(id): Path<uuid::Uuid>,
-    Json(req): Json<ResolvePredicateCandidateRequest>,
-) -> Result<Json<ResolvePredicateCandidateResponse>, DashboardError> {
-    // Validate action.
-    if req.action != "map" && req.action != "promote" {
-        return Err(DashboardError::InvalidRequest(format!(
-            "invalid action \"{}\": must be \"map\" or \"promote\"",
-            req.action
-        )));
-    }
-
-    let pool = &state.pools.online;
-
-    // Fetch the candidate to get its predicate text.
-    let candidate: Option<CandidateLookupRow> =
-        sqlx::query_as("SELECT id, predicate FROM loom_predicate_candidates WHERE id = $1")
-            .bind(id)
-            .fetch_optional(pool)
-            .await?;
-
-    let candidate = candidate.ok_or(DashboardError::NotFound)?;
-
-    let resolved_at = Utc::now();
-
-    match req.action.as_str() {
-        "map" => {
-            let mapped_to = req.mapped_to.as_deref().ok_or_else(|| {
-                DashboardError::InvalidRequest(
-                    "mapped_to is required when action is \"map\"".into(),
-                )
-            })?;
-
-            // Validate the target canonical predicate exists.
-            let exists: Option<(String,)> =
-                sqlx::query_as("SELECT predicate FROM loom_predicates WHERE predicate = $1")
-                    .bind(mapped_to)
-                    .fetch_optional(pool)
-                    .await?;
-
-            if exists.is_none() {
-                return Err(DashboardError::InvalidRequest(format!(
-                    "canonical predicate \"{mapped_to}\" does not exist in loom_predicates"
-                )));
-            }
-
-            // Update candidate.
-            sqlx::query(
-                r#"
-                UPDATE loom_predicate_candidates
-                SET mapped_to = $2, resolved_at = $3
-                WHERE id = $1
-                "#,
-            )
-            .bind(id)
-            .bind(mapped_to)
-            .bind(resolved_at)
-            .execute(pool)
-            .await?;
-
-            tracing::info!(
-                candidate_id = %id,
-                predicate = %candidate.predicate,
-                mapped_to,
-                "dashboard: predicate candidate mapped"
-            );
-
-            Ok(Json(ResolvePredicateCandidateResponse {
-                id: candidate.id,
-                predicate: candidate.predicate,
-                action: "map".to_string(),
-                mapped_to: Some(mapped_to.to_string()),
-                promoted_to_pack: None,
-                resolved_at,
-            }))
-        }
-
-        "promote" => {
-            let target_pack = req.target_pack.as_deref().ok_or_else(|| {
-                DashboardError::InvalidRequest(
-                    "target_pack is required when action is \"promote\"".into(),
-                )
-            })?;
-
-            // Validate target_pack exists.
-            let pack_exists: Option<(String,)> =
-                sqlx::query_as("SELECT pack FROM loom_predicate_packs WHERE pack = $1")
-                    .bind(target_pack)
-                    .fetch_optional(pool)
-                    .await?;
-
-            if pack_exists.is_none() {
-                return Err(DashboardError::InvalidRequest(format!(
-                    "predicate pack \"{target_pack}\" does not exist in loom_predicate_packs"
-                )));
-            }
-
-            // Validate category if provided.
-            let category = req.category.as_deref().unwrap_or("structural");
-            if !VALID_CATEGORIES.contains(&category) {
-                return Err(DashboardError::InvalidRequest(format!(
-                    "invalid category \"{category}\": must be one of {}",
-                    VALID_CATEGORIES.join(", ")
-                )));
-            }
-
-            // Insert new canonical predicate (idempotent).
-            sqlx::query(
-                r#"
-                INSERT INTO loom_predicates (predicate, category, pack, inverse, description)
-                VALUES ($1, $2, $3, $4, $5)
-                ON CONFLICT (predicate) DO NOTHING
-                "#,
-            )
-            .bind(&candidate.predicate)
-            .bind(category)
-            .bind(target_pack)
-            .bind(req.inverse.as_deref())
-            .bind(req.description.as_deref())
-            .execute(pool)
-            .await?;
-
-            // Update candidate with promoted_to_pack.
-            sqlx::query(
-                r#"
-                UPDATE loom_predicate_candidates
-                SET promoted_to_pack = $2, resolved_at = $3
-                WHERE id = $1
-                "#,
-            )
-            .bind(id)
-            .bind(target_pack)
-            .bind(resolved_at)
-            .execute(pool)
-            .await?;
-
-            tracing::info!(
-                candidate_id = %id,
-                predicate = %candidate.predicate,
-                target_pack,
-                category,
-                "dashboard: predicate candidate promoted"
-            );
-
-            Ok(Json(ResolvePredicateCandidateResponse {
-                id: candidate.id,
-                predicate: candidate.predicate,
-                action: "promote".to_string(),
-                mapped_to: None,
-                promoted_to_pack: Some(target_pack.to_string()),
-                resolved_at,
-            }))
-        }
-
-        // Unreachable: validated above.
-        _ => unreachable!("action already validated"),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2882,16 +2353,6 @@ mod tests {
     // -- ResolveConflictRequest validation ----------------------------------
 
     #[test]
-    fn valid_categories_contains_all_five() {
-        assert_eq!(VALID_CATEGORIES.len(), 5);
-        assert!(VALID_CATEGORIES.contains(&"structural"));
-        assert!(VALID_CATEGORIES.contains(&"temporal"));
-        assert!(VALID_CATEGORIES.contains(&"decisional"));
-        assert!(VALID_CATEGORIES.contains(&"operational"));
-        assert!(VALID_CATEGORIES.contains(&"regulatory"));
-    }
-
-    #[test]
     fn resolve_conflict_response_serializes() {
         let resp = ResolveConflictResponse {
             id: uuid::Uuid::nil(),
@@ -2904,21 +2365,6 @@ mod tests {
         assert!(json.contains("kept_separate"));
         assert!(!json.contains("merge\""));
         assert!(json.contains("resolved"));
-    }
-
-    #[test]
-    fn resolve_predicate_candidate_response_serializes() {
-        let resp = ResolvePredicateCandidateResponse {
-            id: uuid::Uuid::nil(),
-            predicate: "custom_rel".to_string(),
-            action: "map".to_string(),
-            mapped_to: Some("knows".to_string()),
-            promoted_to_pack: None,
-            resolved_at: chrono::Utc::now(),
-        };
-        let json = serde_json::to_string(&resp).unwrap();
-        assert!(json.contains("custom_rel"));
-        assert!(json.contains("knows"));
     }
 
     #[test]
@@ -2936,14 +2382,5 @@ mod tests {
         let req: ResolveConflictRequest = serde_json::from_str(json).unwrap();
         assert_eq!(req.resolution, "kept_separate");
         assert!(req.merged_into.is_none());
-    }
-
-    #[test]
-    fn resolve_predicate_candidate_request_deserializes_promote() {
-        let json = r#"{"action":"promote","target_pack":"core","category":"temporal"}"#;
-        let req: ResolvePredicateCandidateRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.action, "promote");
-        assert_eq!(req.target_pack.as_deref(), Some("core"));
-        assert_eq!(req.category.as_deref(), Some("temporal"));
     }
 }

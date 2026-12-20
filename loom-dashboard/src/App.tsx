@@ -11,9 +11,7 @@ import { EntityDetailPage } from './pages/EntityDetailPage';
 import { HomePage } from './pages/HomePage';
 import { IngestionDistributionPage } from './pages/IngestionDistributionPage';
 import { MetricsPage } from './pages/MetricsPage';
-import { PackDetailPage } from './pages/PackDetailPage';
 import { ParserHealthPage } from './pages/ParserHealthPage';
-import { PredicatesPage } from './pages/PredicatesPage';
 import { RuntimePage } from './pages/RuntimePage';
 
 function App() {
@@ -43,7 +41,6 @@ function App() {
             <div className="nav-section">Operations</div>
             <NavLink to="/consolidation">Consolidation</NavLink>
             <NavLink to="/conflicts">Conflicts</NavLink>
-            <NavLink to="/predicates">Predicates</NavLink>
 
             <div className="nav-section">Insights</div>
             <NavLink to="/metrics">Metrics</NavLink>
@@ -66,8 +63,6 @@ function App() {
             <Route path="/entities/:id" element={<EntityDetailPage />} />
             <Route path="/consolidation" element={<ConsolidationPage />} />
             <Route path="/conflicts" element={<ConflictsPage />} />
-            <Route path="/predicates" element={<PredicatesPage />} />
-            <Route path="/predicates/packs/:pack" element={<PackDetailPage />} />
             <Route path="/metrics" element={<MetricsPage />} />
             <Route path="/benchmarks" element={<BenchmarkPage />} />
             <Route path="/ingestion/parsers" element={<ParserHealthPage />} />

@@ -30,8 +30,6 @@ pub struct NamespaceConfig {
     pub hot_tier_budget: i32,
     /// Warm tier token budget (default 3000).
     pub warm_tier_budget: i32,
-    /// Active predicate packs for this namespace.
-    pub predicate_packs: Vec<String>,
     /// Optional description.
     pub description: Option<String>,
 }
@@ -42,7 +40,6 @@ impl Default for NamespaceConfig {
             namespace: DEFAULT_NAMESPACE.to_string(),
             hot_tier_budget: 500,
             warm_tier_budget: 3000,
-            predicate_packs: vec!["core".to_string()],
             description: None,
         }
     }
@@ -54,7 +51,6 @@ struct NamespaceConfigRow {
     namespace: String,
     hot_tier_budget: Option<i32>,
     warm_tier_budget: Option<i32>,
-    predicate_packs: Option<Vec<String>>,
     description: Option<String>,
 }
 
@@ -62,15 +58,14 @@ struct NamespaceConfigRow {
 ///
 /// If no configuration row exists in `loom_namespace_config`, returns a
 /// default configuration with the provided namespace name, 500-token hot
-/// tier budget, 3000-token warm tier budget, and `["core"]` predicate packs.
+/// tier budget and 3000-token warm tier budget.
 pub async fn resolve_namespace(
     pool: &PgPool,
     namespace: &str,
 ) -> Result<NamespaceConfig, NamespaceError> {
     let row: Option<NamespaceConfigRow> = sqlx::query_as(
         r#"
-        SELECT namespace, hot_tier_budget, warm_tier_budget,
-               predicate_packs, description
+        SELECT namespace, hot_tier_budget, warm_tier_budget, description
         FROM loom_namespace_config
         WHERE namespace = $1
         "#,
@@ -80,21 +75,12 @@ pub async fn resolve_namespace(
     .await?;
 
     match row {
-        Some(r) => {
-            let mut packs = r.predicate_packs.unwrap_or_default();
-            // Ensure core pack is always present.
-            if !packs.iter().any(|p| p == "core") {
-                packs.insert(0, "core".to_string());
-            }
-
-            Ok(NamespaceConfig {
-                namespace: r.namespace,
-                hot_tier_budget: r.hot_tier_budget.unwrap_or(500),
-                warm_tier_budget: r.warm_tier_budget.unwrap_or(3000),
-                predicate_packs: packs,
-                description: r.description,
-            })
-        }
+        Some(r) => Ok(NamespaceConfig {
+            namespace: r.namespace,
+            hot_tier_budget: r.hot_tier_budget.unwrap_or(500),
+            warm_tier_budget: r.warm_tier_budget.unwrap_or(3000),
+            description: r.description,
+        }),
         None => {
             tracing::debug!(namespace, "no namespace config found, using defaults");
             Ok(NamespaceConfig {
@@ -103,18 +89,6 @@ pub async fn resolve_namespace(
             })
         }
     }
-}
-
-/// Get the active predicate packs for a namespace.
-///
-/// Convenience wrapper around [`resolve_namespace`] that returns just the
-/// pack list.
-pub async fn get_active_predicate_packs(
-    pool: &PgPool,
-    namespace: &str,
-) -> Result<Vec<String>, NamespaceError> {
-    let config = resolve_namespace(pool, namespace).await?;
-    Ok(config.predicate_packs)
 }
 
 /// Validate that a fact's subject, object, and the fact itself all belong
@@ -192,12 +166,6 @@ mod tests {
     #[test]
     fn default_namespace_is_default() {
         assert_eq!(DEFAULT_NAMESPACE, "default");
-    }
-
-    #[test]
-    fn default_config_has_core_pack() {
-        let config = NamespaceConfig::default();
-        assert!(config.predicate_packs.contains(&"core".to_string()));
     }
 
     #[test]

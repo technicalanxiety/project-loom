@@ -8,26 +8,19 @@ The following entities have been extracted from this episode. Subject and object
 
 {{ENTITY_NAMES}}
 
-## Available Predicates
-
-Use canonical predicates from the registry below when they fit. If no canonical predicate fits, you may use a custom predicate and mark it as custom.
-
-{{PREDICATE_BLOCK}}
-
 ## Extraction Rules
 
 1. **Subject/Object Validation**: Subject and object MUST reference entities from the extracted entities list above. Do not invent new entity names. If a relationship involves an entity not in the list, skip that fact.
-2. **Canonical Predicates**: Use canonical predicates from the registry when available. Set "custom" to false for canonical predicates. Prefer the most specific canonical predicate that fits the relationship.
-3. **Custom Predicates**: If no canonical predicate fits the relationship, use a descriptive snake_case predicate and set "custom" to true. Custom predicates will be reviewed by operators for potential promotion.
-4. **Evidence Strength**: Classify evidence strength for each fact:
+2. **Predicates**: Write the predicate as a short snake_case verb phrase that says what the text says, as specifically as the text says it. "We moved fact extraction to Qwen3.8" is `extracts_facts_with`, not `uses`; "the posts live in the blog repo" is `stored_in`, not `is_part_of`. Use a general verb (`uses`, `contains`, `depends_on`) only when the text is that general. Keep the same predicate for the same relationship within an episode.
+3. **Evidence Strength**: Classify evidence strength for each fact:
    - "explicit": The text directly states the relationship (e.g., "Service A uses PostgreSQL").
    - "implied": The text asserts the relationship in other words (e.g., "we moved the API's tables onto Postgres last week" implies the API uses Postgres). Two things appearing in the same paragraph, list or conversation is NOT a relationship: do not extract it at all.
-5. **Temporal Markers**: Extract temporal markers when the text mentions when a relationship started or ended:
+4. **Temporal Markers**: Extract temporal markers when the text mentions when a relationship started or ended:
    - "valid_from": When the relationship became valid (ISO 8601 format).
    - "valid_until": When the relationship stopped being valid (ISO 8601 format, e.g., for migrations or replacements).
    - Omit temporal_markers entirely if no time information is present.
-6. Each fact must have non-empty subject, predicate, and object fields.
-7. Do not extract duplicate facts. Each unique (subject, predicate, object) triple should appear only once.
+5. Each fact must have non-empty subject, predicate, and object fields.
+6. Do not extract duplicate facts. Each unique (subject, predicate, object) triple should appear only once.
 
 ## Only Extract What the Text Asserts
 
@@ -52,7 +45,7 @@ Direction: the subject performs the predicate on the object. Check that you have
 
 Return ONLY valid JSON with no preamble, no markdown fencing, and no explanation. Use exactly this structure:
 
-{"facts": [{"subject": "EntityA", "predicate": "uses", "object": "EntityB", "custom": false, "evidence_strength": "explicit", "temporal_markers": {"valid_from": "2025-01-15T00:00:00Z"}}]}
+{"facts": [{"subject": "EntityA", "predicate": "stores_data_in", "object": "EntityB", "evidence_strength": "explicit", "temporal_markers": {"valid_from": "2025-01-15T00:00:00Z"}}]}
 
 If no facts are found, return: {"facts": []}
 

@@ -93,7 +93,7 @@ graph TB
     end
 
     subgraph "loom-dashboard"
-        DashUI[React SPA — 14 pages<br/>Runtime · Pipeline Health · Compilations<br/>Entities · Predicates · Metrics · Benchmarks<br/>Conflicts · Parser Health · Distribution<br/>Consolidation]
+        DashUI[React SPA — 13 pages<br/>Runtime · Pipeline Health · Compilations<br/>Entities · Metrics · Benchmarks<br/>Conflicts · Parser Health · Distribution<br/>Consolidation]
     end
 
     subgraph "Ollama (native by default, docker opt-in)"
@@ -198,7 +198,7 @@ guide index and the checklist for wiring a new client.
 | **Engine** | Rust (tokio + axum 0.8 + sqlx 0.8) | Single binary serving all APIs. `ring` is the rustls crypto provider (keeps `aws-lc-sys` out of the build). |
 | **Database** | PostgreSQL 17 + pgvector (pgAudit optional) | Single system of record. Vector similarity, graph traversal, application-level audit logging via `loom_audit_log`. |
 | **LLM Inference** | Ollama (native by default) | Models chosen by bake-off ([ADR-009](docs/adr/009-extraction-model-for-igpu.md)): `gemma4:26b` for extraction and consolidation synthesis (thinking off), `gemma4:e4b-it-qat` for classification, `nomic-embed-text` for embeddings (768d), sized to stay loaded together ([ollama/](ollama/README.md)). `qwen2.5:14b` remains the recorded iGPU/APU tier. Extraction, classification and consolidation synthesis use `response_format: json_schema` for guaranteed-parseable output ([ADR-011](docs/adr/011-bounded-inputs-constrained-outputs.md)). |
-| **Dashboard** | React 19 + Vite 8 + TypeScript 6 + vitest 4 + biome 2 | 14 pages: Runtime (SSE-driven live status), Pipeline Health, Compilations + detail, Entities + detail, Predicates + Pack detail, Metrics, Benchmarks, Conflicts, Parser Health, Ingestion Distribution, Consolidation health. |
+| **Dashboard** | React 19 + Vite 8 + TypeScript 6 + vitest 4 + biome 2 | 13 pages: Runtime (SSE-driven live status), Pipeline Health, Compilations + detail, Entities + detail, Metrics, Benchmarks, Conflicts, Parser Health, Ingestion Distribution, Consolidation health. |
 | **Reverse Proxy** | Caddy | Automatic TLS, static file serving, API routing, bearer-token injection on `/dashboard/api/*`. |
 | **Auth** | Bearer token (tower middleware) | Constant-time comparison, applied at router level. External clients (MCP / REST) carry their own token; Caddy injects on behalf of the in-browser SPA. |
 
@@ -208,7 +208,7 @@ guide index and the checklist for wiring a new client.
 - **Memory consolidation and active forgetting**: Nightly consolidation synthesizes fact clusters into higher-order summaries; pruning removes stale procedures, old unresolved conflicts, and invalidated summaries
 - **Three memory types**: Episodic (raw interactions), semantic (extracted facts), procedural (behavioral patterns)
 - **Three-pass entity resolution**: Exact match → alias match → semantic similarity. An entity is identified by its name within a namespace, whatever type extraction gives it; only the fuzzy semantic pass stays within one type and prefers fragmentation over collision ([ADR-015](docs/adr/015-entity-identity-by-name.md))
-- **Pack-aware predicate system**: Canonical predicate registry with domain-specific packs (core, GRC, etc.)
+- **Open predicates, judged supersession**: The extractor writes its own specific predicates; after each episode, the extraction model decides which existing facts the new ones make no longer true ([ADR-019](docs/adr/019-open-predicates-and-judged-supersession.md))
 - **Four-dimension ranking**: Relevance (0.40), recency (0.25), stability (0.20), provenance (0.15)
 - **Intent classification**: Five task classes (debug, architecture, compliance, writing, chat) drive retrieval strategy. The classification model decides via schema-constrained output; keyword matching is only a fallback when the LLM call fails ([ADR-014](docs/adr/014-intent-classification-llm-first.md))
 - **Temporal fact tracking**: Facts have valid_from/valid_until with supersession chains
@@ -777,7 +777,6 @@ External clients calling `/mcp/*` or `/api/*` still carry their own bearer token
 | **Pipeline Health** | Episode counts by source/namespace, entity counts by type, pending queue depth, failed-episode count, model config |
 | **Compilations** | Paginated loom_think history with drill-down to per-candidate score breakdowns |
 | **Entities** | Entity search and detail view with 1-2 hop neighborhood graph, tier pills, salience bars |
-| **Predicates** | Custom predicate candidates (map to canonical / promote to pack drawers) plus a pack browser with usage heatmap |
 | **Conflicts** | Entity resolution conflict queue. **Merge** folds the separately created entity into the top candidate (facts repointed or folded, name kept as an alias, duplicate soft-deleted); **Keep separate** / **Split** record the decision and leave both entities; **Skip** defers it (the conflict stays open). |
 | **Metrics** | Retrieval precision over time, latency percentiles (p50/p95/p99), classification confidence, extraction quality, hot-tier utilization |
 | **Benchmarks** | A/B/C condition runs, per-task precision/latency, winner card |
@@ -800,10 +799,6 @@ All dashboard endpoints are under `/dashboard/api/`. Requests flow through Caddy
 | GET | `/dashboard/api/entities/{id}/graph` | Entity graph neighborhood |
 | GET | `/dashboard/api/facts` | Fact listing (filter by namespace, predicate, status) |
 | GET | `/dashboard/api/conflicts` | Entity conflict queue |
-| GET | `/dashboard/api/predicates/candidates` | Predicate candidate queue |
-| GET | `/dashboard/api/predicates/packs` | Predicate pack listing |
-| GET | `/dashboard/api/predicates/packs/{pack}` | Pack detail with predicates |
-| GET | `/dashboard/api/predicates/active/{namespace}` | Active predicates for namespace |
 | GET | `/dashboard/api/metrics/retrieval` | Retrieval quality metrics |
 | GET | `/dashboard/api/metrics/extraction` | Extraction pipeline metrics |
 | GET | `/dashboard/api/metrics/classification` | Classification confidence distribution |
@@ -811,7 +806,6 @@ All dashboard endpoints are under `/dashboard/api/`. Requests flow through Caddy
 | GET | `/dashboard/api/metrics/parser-health` | Per-bootstrap-parser rows: version, schema, episode count, last ingested |
 | GET | `/dashboard/api/metrics/ingestion-distribution` | Per-namespace Mode 1/2/3 counts + seed-only warning list |
 | POST | `/dashboard/api/conflicts/{id}/resolve` | Resolve entity conflict |
-| POST | `/dashboard/api/predicates/candidates/{id}/resolve` | Resolve predicate candidate |
 | GET | `/dashboard/api/episodes/failed` | List episodes that exhausted retries (operator triage queue) |
 | POST | `/dashboard/api/episodes/{id}/requeue` | Reset a single episode's processing state to `pending` (after fixing the root cause) |
 | DELETE | `/dashboard/api/episodes/{id}?namespace=&reason=` | Forget an episode (same cascade as `loom_forget`). Backs the Entity Detail page's per-episode "Forget" button. |
@@ -961,7 +955,6 @@ project-loom/
 │   │   │   ├── entity_merge.rs         # Conflict Merge via loom_merge_entities (ADR-015)
 │   │   │   ├── forget.rs               # loom_forget purges and cascades
 │   │   │   ├── facts.rs                # Fact CRUD + supersession
-│   │   │   ├── predicates.rs           # Predicate registry + packs
 │   │   │   ├── procedures.rs           # Procedure queries + stale-prune
 │   │   │   ├── consolidation.rs        # Consolidation log CRUD
 │   │   │   ├── audit.rs                # Audit log writes
@@ -979,7 +972,7 @@ project-loom/
 │   │   │   │   ├── ingest.rs           # Episode ingestion + dedup
 │   │   │   │   ├── extract.rs          # Extraction orchestration
 │   │   │   │   ├── resolve.rs          # Three-pass entity resolution
-│   │   │   │   ├── supersede.rs        # Fact supersession
+│   │   │   │   ├── supersede.rs        # LLM-judged fact supersession
 │   │   │   │   ├── state.rs            # Tier management
 │   │   │   │   └── procedures.rs       # Procedure flagging
 │   │   │   └── online/                 # Query serving
@@ -1008,7 +1001,6 @@ project-loom/
 │   │       ├── entity.rs
 │   │       ├── fact.rs
 │   │       ├── ingestion.rs
-│   │       ├── predicate.rs
 │   │       ├── classification.rs
 │   │       ├── compilation.rs
 │   │       ├── consolidation.rs        # ConsolidationLog, ConsolidationRun types

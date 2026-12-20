@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted. Amended 2026-12-20 (alias matching is case-insensitive).
 
 ## Context
 
@@ -33,7 +33,7 @@ with is kept, and later mentions typed differently resolve to it.
   entities. The old constraint also counted soft-deleted rows, so a
   forgotten entity could never be re-created under its own name.
 - **Resolution:** pass 1 (exact) and pass 2 (alias) match on name and
-  namespace, whatever the type. Pass 3 (semantic) still compares within one
+  namespace, case-insensitively, whatever the type. Pass 3 (semantic) still compares within one
   type. Names that are only similar are where type tells things apart
   ("Claude Desktop" the service vs "Claude Desktop template" the document),
   and there the resolver still prefers fragmentation.
@@ -72,3 +72,18 @@ with is kept, and later mentions typed differently resolve to it.
 
 - `loom_resolution_conflicts` still records `entity_type`; conflict merge
   finds the separately created entity by name alone.
+
+## Amendment 2026-12-20: alias matching ignores case
+
+Pass 2 looked aliases up with JSON containment (`aliases @> ["Loom"]`),
+which is case-sensitive. `Project Loom` carried the alias `loom`, so an
+extracted `Loom` missed it and became a second entity; `project-loom`
+did the same. The `project-loom` namespace ended up with `Loom`,
+`Project Loom` and `project-loom` as separate nodes, splitting the
+project's facts three ways.
+
+`query_entities_by_alias` now compares `lower(alias)` to the lowered name,
+as entity names already are compared. The GIN index on
+`properties->'aliases'` no longer serves this query; at this scale a scan of
+one namespace's entities is cheap. Duplicates created before the fix are
+merged with `loom_merge_entities`; they are not merged automatically.

@@ -194,14 +194,4 @@ mod namespace_isolation {
         assert_eq!(DEFAULT_NAMESPACE, "default");
         assert!(validate_namespace(DEFAULT_NAMESPACE).is_ok());
     }
-
-    /// Default namespace config always includes the core predicate pack.
-    #[test]
-    fn default_config_includes_core_pack() {
-        let config = NamespaceConfig::default();
-        assert!(
-            config.predicate_packs.contains(&"core".to_string()),
-            "Default config must include core pack"
-        );
-    }
 }

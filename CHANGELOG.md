@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Fact extraction writes its own predicates: the prompt asks for a short,
+  specific snake_case verb phrase instead of choosing from a registry
+  (ADR-019). Existing facts keep their predicates until the namespace is
+  re-extracted.
+- Supersession is judged by the extraction model after each episode: one
+  schema-constrained call (`prompts/supersession.txt`) decides which current
+  facts sharing an entity the new ones make no longer true. It replaces the
+  single-valued predicate rule, which never fired. Shown as the `supersede`
+  stage on the Runtime page.
+- Consolidation keeps a summary that leaves some cluster facts uncited
+  instead of rejecting it; only cited facts become its `source_facts` (and
+  are suppressed at recall), and the new `cluster_facts` column (migration
+  031) records the whole cluster for selection (ADR-012 amendment). Large
+  clusters failed every night under the old rule.
+- The worker claims pending episodes by `occurred_at` instead of
+  `ingested_at`, so re-extracts and late imports replay history in time
+  order for supersession (ADR-007 amendment).
+- Benchmark `details.retrieval_precision` is entity recall only; predicate
+  recall and `expected_facts` are gone. Not comparable with earlier runs.
+
+### Removed
+
+- The predicate registry: `loom_predicates`, `loom_predicate_packs` (with
+  the GRC pack), `loom_predicate_candidates` and
+  `loom_namespace_config.predicate_packs` (migration 032), the dashboard
+  Predicates and pack pages, their API endpoints, and the canonical/custom
+  predicate counts in extraction metrics.
+
+### Fixed
+
+- Entity alias resolution is case-insensitive, as names are (ADR-015
+  amendment). An extracted `Loom` no longer misses an alias `loom` and
+  becomes a duplicate entity.
+
 ### Added
 
 - `EXTRACTION_TIMEOUT_SECS` (default 300; 0 disables it) sets the timeout

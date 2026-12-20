@@ -99,13 +99,9 @@ pub struct ExtractionMetrics {
     /// Entities flagged due to resolution conflicts.
     pub conflict_flagged: i32,
 
-    // Fact counts by predicate type
+    // Fact counts
     /// Total facts extracted from the episode.
     pub facts_extracted: i32,
-    /// Facts using canonical predicates.
-    pub canonical_predicate: i32,
-    /// Facts using custom (non-canonical) predicates.
-    pub custom_predicate: i32,
 
     // Evidence counts
     /// Facts with explicit evidence strength.

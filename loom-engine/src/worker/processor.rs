@@ -776,7 +776,6 @@ mod tests {
 
     #[test]
     fn extraction_metrics_serializes_to_complete_jsonb() {
-        use crate::pipeline::offline::extract::PredicateValidationResult;
         use crate::pipeline::offline::state::compute_extraction_metrics;
         use crate::types::entity::ResolutionResult;
 
@@ -808,10 +807,6 @@ mod tests {
             skipped_count: 1,
             inserted_fact_ids: vec![Uuid::new_v4(); 3],
             created_fact_ids: vec![],
-            predicate_validation: Some(PredicateValidationResult {
-                canonical_count: 2,
-                custom_count: 1,
-            }),
             superseded_count: 0,
             model: "gemma4:26b".to_string(),
             valid_extracted_facts: vec![],
@@ -845,8 +840,6 @@ mod tests {
             "new",
             "conflict_flagged",
             "facts_extracted",
-            "canonical_predicate",
-            "custom_predicate",
             "explicit",
             "implied",
             "processing_time_ms",
@@ -864,8 +857,6 @@ mod tests {
         assert_eq!(json["new"], 1);
         assert_eq!(json["conflict_flagged"], 1);
         assert_eq!(json["facts_extracted"], 3);
-        assert_eq!(json["canonical_predicate"], 2);
-        assert_eq!(json["custom_predicate"], 1);
         assert_eq!(json["explicit"], 2);
         assert_eq!(json["implied"], 1);
         assert_eq!(json["processing_time_ms"], 750);
@@ -892,8 +883,8 @@ mod tests {
 
         // Still has all required fields.
         assert!(
-            obj.len() >= 13,
-            "should have at least 13 fields, got {}",
+            obj.len() >= 11,
+            "should have at least 11 fields, got {}",
             obj.len()
         );
     }

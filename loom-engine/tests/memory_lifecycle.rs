@@ -5,7 +5,8 @@
 //! against Postgres: pruning referenced a column `loom_procedures` does not
 //! have, and supersession retired facts for every predicate. These tests run
 //! the production functions end to end; do not replace them with simulated
-//! logic.
+//! logic. Supersession's LLM judgment is replaced by a hand-written response;
+//! candidate selection and the writes run for real.
 //!
 //! Requires the test database to be running:
 //! ```sh
@@ -20,7 +21,8 @@ use loom_engine::db::entities::{insert_entity, NewEntity};
 use loom_engine::db::facts::{get_fact_by_id, insert_fact, supersede_fact, NewFact};
 use loom_engine::db::procedures::{insert_procedure, NewProcedure};
 use loom_engine::pipeline::offline::supersede::{
-    new_fact_details_from, resolve_supersessions_batch,
+    apply_supersessions, load_judgement_input, supersessions_from_response, SupersessionPair,
+    SupersessionResponse,
 };
 use loom_engine::types::fact::Fact;
 use loom_engine::worker::consolidator::run_pruning_phase;
@@ -103,107 +105,163 @@ fn assert_current(f: &Fact) {
 mod supersession {
     use super::*;
 
-    #[tokio::test]
-    async fn cardinality_is_seeded() {
-        let pool = setup_test_pool().await;
-        let rows: Vec<(String, bool)> = sqlx::query_as(
-            "SELECT predicate, single_valued FROM loom_predicates
-             WHERE predicate IN ('uses', 'depends_on', 'owned_by', 'replaced_by', 'scoped_as')",
+    async fn age(pool: &PgPool, fact: Uuid, days: i32) {
+        // No source episode exists, so a fact is asserted at its valid_from.
+        sqlx::query(
+            "UPDATE loom_facts SET valid_from = now() + (INTERVAL '1 day' * $2) WHERE id = $1",
         )
-        .fetch_all(&pool)
+        .bind(fact)
+        .bind(days as i64)
+        .execute(pool)
         .await
-        .expect("query predicates");
+        .expect("age fact");
+    }
 
-        for (predicate, single) in rows {
-            let expected = matches!(predicate.as_str(), "owned_by" | "replaced_by" | "scoped_as");
-            assert_eq!(single, expected, "single_valued for {predicate}");
+    fn pair(old: usize, new: usize) -> SupersessionResponse {
+        SupersessionResponse {
+            superseded: vec![SupersessionPair {
+                old: format!("E{}", old + 1),
+                new: format!("N{}", new + 1),
+            }],
         }
     }
 
     #[tokio::test]
-    async fn many_valued_predicate_keeps_both_facts() {
+    async fn candidates_share_an_entity_and_exclude_the_batch() {
         let pool = setup_test_pool().await;
         let ns = unique_ns();
         let loom = entity(&pool, &ns, "Loom").await;
-        let postgres = entity(&pool, &ns, "PostgreSQL").await;
+        let gemma = entity(&pool, &ns, "gemma4").await;
+        let qwen = entity(&pool, &ns, "Qwen3.8").await;
+        let ollama = entity(&pool, &ns, "Ollama").await;
+        let postgres = entity(&pool, &ns, "Postgres").await;
+        let other = entity(&pool, &ns, "Other").await;
         let rust = entity(&pool, &ns, "Rust").await;
 
-        let old = fact(&pool, &ns, loom, "uses", postgres).await;
-        let new = fact(&pool, &ns, loom, "uses", rust).await;
+        let on_subject = fact(&pool, &ns, loom, "extracts_facts_with", gemma).await;
+        let on_object = fact(&pool, &ns, qwen, "served_by", ollama).await;
+        let unrelated = fact(&pool, &ns, other, "written_in", rust).await;
+        let retired = fact(&pool, &ns, loom, "stored_in", rust).await;
+        let later = fact(&pool, &ns, loom, "deployed_on", ollama).await;
+        for f in [&on_subject, &on_object, &unrelated, &retired, &later] {
+            age(&pool, f.id, -10).await;
+        }
+        age(&pool, later.id, 10).await;
 
-        let count = resolve_supersessions_batch(&pool, &[new_fact_details_from(&new)])
+        let new = fact(&pool, &ns, loom, "extracts_facts_with", qwen).await;
+        let sibling = fact(&pool, &ns, loom, "stores_data_in", postgres).await;
+        supersede_fact(&pool, retired.id, sibling.id)
             .await
-            .expect("resolve");
+            .expect("retire");
 
-        assert_eq!(count, 0);
-        assert_current(&reload(&pool, old.id).await);
-        assert_current(&reload(&pool, new.id).await);
+        let input = load_judgement_input(&pool, &ns, &[new.id, sibling.id])
+            .await
+            .expect("load")
+            .expect("has candidates");
+
+        let new_ids: Vec<Uuid> = input.new_facts.iter().map(|f| f.id).collect();
+        assert_eq!(new_ids, [new.id, sibling.id]);
+        let candidate_ids: Vec<Uuid> = input.candidates.iter().map(|f| f.id).collect();
+        // Shared subject first, then shared object.
+        assert_eq!(candidate_ids, [on_subject.id, on_object.id]);
     }
 
     #[tokio::test]
-    async fn custom_predicate_is_many_valued() {
+    async fn no_candidates_means_no_judgement() {
         let pool = setup_test_pool().await;
         let ns = unique_ns();
-        let s = entity(&pool, &ns, "Subject").await;
         let a = entity(&pool, &ns, "A").await;
         let b = entity(&pool, &ns, "B").await;
-        let predicate = format!("custom_{}", Uuid::new_v4().simple());
+        let new = fact(&pool, &ns, a, "uses", b).await;
 
-        let old = fact(&pool, &ns, s, &predicate, a).await;
-        let new = fact(&pool, &ns, s, &predicate, b).await;
-
-        resolve_supersessions_batch(&pool, &[new_fact_details_from(&new)])
+        assert!(load_judgement_input(&pool, &ns, &[new.id])
             .await
-            .expect("resolve");
+            .expect("load")
+            .is_none());
+    }
 
-        assert_current(&reload(&pool, old.id).await);
+    // A retry can return facts an earlier attempt saw superseded; they are
+    // not judged again.
+    #[tokio::test]
+    async fn non_current_new_facts_are_not_judged() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let loom = entity(&pool, &ns, "Loom").await;
+        let a = entity(&pool, &ns, "A").await;
+        let b = entity(&pool, &ns, "B").await;
+        let existing = fact(&pool, &ns, loom, "uses", a).await;
+        let new = fact(&pool, &ns, loom, "uses", b).await;
+        let newer = fact(&pool, &ns, loom, "relies_on", b).await;
+        supersede_fact(&pool, new.id, newer.id)
+            .await
+            .expect("retire new");
+
+        assert!(load_judgement_input(&pool, &ns, &[new.id])
+            .await
+            .expect("load")
+            .is_none());
+        assert_current(&reload(&pool, existing.id).await);
     }
 
     #[tokio::test]
-    async fn single_valued_predicate_supersedes_prior_fact() {
+    async fn judged_pair_supersedes_and_invalidates_summaries() {
         let pool = setup_test_pool().await;
         let ns = unique_ns();
-        let service = entity(&pool, &ns, "Service").await;
-        let alice = entity(&pool, &ns, "Alice").await;
-        let bob = entity(&pool, &ns, "Bob").await;
-
-        let old = fact(&pool, &ns, service, "owned_by", alice).await;
-        let new = fact(&pool, &ns, service, "owned_by", bob).await;
-
-        let count = resolve_supersessions_batch(&pool, &[new_fact_details_from(&new)])
-            .await
-            .expect("resolve");
-
-        assert_eq!(count, 1);
-        let old = reload(&pool, old.id).await;
-        assert_eq!(old.superseded_by, Some(new.id));
-        assert_eq!(old.evidence_status, "superseded");
-        assert!(old.valid_until.is_some());
-        assert_current(&reload(&pool, new.id).await);
-    }
-
-    #[tokio::test]
-    async fn same_batch_siblings_do_not_supersede_each_other() {
-        let pool = setup_test_pool().await;
-        let ns = unique_ns();
-        let service = entity(&pool, &ns, "Service").await;
-        let alice = entity(&pool, &ns, "Alice").await;
-        let bob = entity(&pool, &ns, "Bob").await;
-
-        // Both from one extraction, even on a single-valued predicate.
-        let a = fact(&pool, &ns, service, "owned_by", alice).await;
-        let b = fact(&pool, &ns, service, "owned_by", bob).await;
-
-        let count = resolve_supersessions_batch(
-            &pool,
-            &[new_fact_details_from(&a), new_fact_details_from(&b)],
+        let loom = entity(&pool, &ns, "Loom").await;
+        let gemma = entity(&pool, &ns, "gemma4").await;
+        let qwen = entity(&pool, &ns, "Qwen3.8").await;
+        let rust = entity(&pool, &ns, "Rust").await;
+        let old = fact(&pool, &ns, loom, "extracts_facts_with", gemma).await;
+        let kept = fact(&pool, &ns, loom, "written_in", rust).await;
+        age(&pool, old.id, -10).await;
+        age(&pool, kept.id, -10).await;
+        let summary: Uuid = sqlx::query_scalar(
+            "INSERT INTO loom_summaries
+               (namespace, subject_entity_id, summary_text, source_facts, cluster_facts,
+                fact_count, synthesis_model, synthesis_prompt_ver)
+             VALUES ($1, $2, 'summary', $3, $3, 1, 'test', 'test') RETURNING id",
         )
+        .bind(&ns)
+        .bind(loom)
+        .bind(vec![old.id])
+        .fetch_one(&pool)
         .await
-        .expect("resolve");
+        .expect("insert summary");
 
-        assert_eq!(count, 0);
-        assert_current(&reload(&pool, a.id).await);
-        assert_current(&reload(&pool, b.id).await);
+        let new = fact(&pool, &ns, loom, "extracts_facts_with", qwen).await;
+        let input = load_judgement_input(&pool, &ns, &[new.id])
+            .await
+            .expect("load")
+            .expect("has candidates");
+        let old_label = input
+            .candidates
+            .iter()
+            .position(|f| f.id == old.id)
+            .unwrap();
+
+        let supersessions = supersessions_from_response(&pair(old_label, 0), &input);
+        assert_eq!(
+            apply_supersessions(&pool, &supersessions)
+                .await
+                .expect("apply"),
+            1
+        );
+
+        let retired = reload(&pool, old.id).await;
+        assert_eq!(retired.superseded_by, Some(new.id));
+        assert_eq!(retired.evidence_status, "superseded");
+        assert_eq!(retired.valid_until, Some(new.valid_from));
+        assert_current(&reload(&pool, kept.id).await);
+        assert_current(&reload(&pool, new.id).await);
+
+        let invalidated: bool = sqlx::query_scalar(
+            "SELECT invalidated_at IS NOT NULL FROM loom_summaries WHERE id = $1",
+        )
+        .bind(summary)
+        .fetch_one(&pool)
+        .await
+        .expect("read summary");
+        assert!(invalidated);
     }
 }
 
@@ -1741,9 +1799,9 @@ mod cluster_selection {
     async fn summary(pool: &PgPool, ns: &str, subject: Uuid, source_facts: &[Uuid]) -> Uuid {
         sqlx::query_scalar(
             "INSERT INTO loom_summaries
-               (namespace, subject_entity_id, summary_text, source_facts, fact_count,
-                synthesis_model, synthesis_prompt_ver)
-             VALUES ($1, $2, 'summary', $3, $4, 'test', 'test')
+               (namespace, subject_entity_id, summary_text, source_facts, cluster_facts,
+                fact_count, synthesis_model, synthesis_prompt_ver)
+             VALUES ($1, $2, 'summary', $3, $3, $4, 'test', 'test')
              RETURNING id",
         )
         .bind(ns)
@@ -1796,6 +1854,33 @@ mod cluster_selection {
             vec![subject],
             "new fact not noticed"
         );
+    }
+
+    // Only cited facts are a summary's sources; the rest of its cluster is
+    // still covered, so the entity is not re-synthesized every night.
+    #[tokio::test]
+    async fn summary_citing_part_of_its_cluster_still_covers_it() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let subject = entity(&pool, &ns, "Loom").await;
+        let facts = old_facts(&pool, &ns, subject, 5).await;
+        sqlx::query(
+            "INSERT INTO loom_summaries
+               (namespace, subject_entity_id, summary_text, source_facts, cluster_facts,
+                fact_count, synthesis_model, synthesis_prompt_ver)
+             VALUES ($1, $2, 'summary', $3, $4, 2, 'test', 'test')",
+        )
+        .bind(&ns)
+        .bind(subject)
+        .bind(&facts[..2])
+        .bind(&facts)
+        .execute(&pool)
+        .await
+        .expect("insert summary");
+        assert!(selected(&pool, &ns).await.is_empty());
+
+        old_facts(&pool, &ns, subject, 1).await;
+        assert_eq!(selected(&pool, &ns).await, vec![subject]);
     }
 
     #[tokio::test]
@@ -1927,6 +2012,28 @@ mod entity_identity {
             .expect("pass 2")
             .expect("alias match");
         assert_eq!(alias.entity_id, claude);
+    }
+
+    // A stored alias "loom" must catch an extracted "Loom"; containment
+    // matching was case-sensitive and created a duplicate entity instead.
+    #[tokio::test]
+    async fn alias_pass_ignores_case() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let project = insert(&pool, &ns, "Project Loom", "project").await;
+        sqlx::query(
+            "UPDATE loom_entities SET properties = '{\"aliases\": [\"loom\"]}' WHERE id = $1",
+        )
+        .bind(project)
+        .execute(&pool)
+        .await
+        .expect("aliases");
+
+        let alias = pass2_alias_match(&pool, "Loom", &[], &ns)
+            .await
+            .expect("pass 2")
+            .expect("alias match");
+        assert_eq!(alias.entity_id, project);
     }
 
     #[tokio::test]

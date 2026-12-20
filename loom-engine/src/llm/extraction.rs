@@ -28,7 +28,7 @@ use crate::types::fact::ExtractedFact;
 const ENTITY_EXTRACTION_PROMPT: &str = include_str!("../../prompts/entity_extraction.txt");
 
 /// System prompt template for fact extraction, loaded from `prompts/fact_extraction.txt`.
-/// Contains `{{PREDICATE_BLOCK}}` and `{{ENTITY_NAMES}}` placeholders for dynamic injection.
+/// Contains an `{{ENTITY_NAMES}}` placeholder for dynamic injection.
 const FACT_EXTRACTION_TEMPLATE: &str = include_str!("../../prompts/fact_extraction.txt");
 
 // ---------------------------------------------------------------------------
@@ -190,7 +190,6 @@ fn normalize_entity_name(name: &str) -> String {
 /// * `config` — LLM configuration with model names.
 /// * `episode_content` — The raw episode text to extract facts from.
 /// * `entity_names` — Names of entities already extracted from this episode.
-/// * `predicate_block` — Formatted predicate registry block grouped by pack.
 ///
 /// # Errors
 ///
@@ -201,7 +200,6 @@ pub async fn extract_facts(
     config: &LlmConfig,
     episode_content: &str,
     entity_names: &[String],
-    predicate_block: &str,
 ) -> Result<FactExtractionResult, ExtractionError> {
     let model = &config.extraction_model;
 
@@ -212,7 +210,7 @@ pub async fn extract_facts(
         "starting fact extraction"
     );
 
-    let system_prompt = assemble_fact_prompt(predicate_block, entity_names);
+    let system_prompt = assemble_fact_prompt(entity_names);
 
     let mut schema = serde_json::to_value(schema_for!(FactExtractionResponse))
         .map_err(|e| ExtractionError::Deserialization(format!("fact schema build: {e}")))?;
@@ -266,12 +264,9 @@ pub async fn extract_facts(
 // Prompt assembly
 // ---------------------------------------------------------------------------
 
-/// Assemble the fact extraction system prompt by injecting the predicate
-/// block and entity names into the template.
-///
-/// Replaces `{{PREDICATE_BLOCK}}` with the formatted predicate registry
-/// and `{{ENTITY_NAMES}}` with a bullet list of entity names.
-pub fn assemble_fact_prompt(predicate_block: &str, entity_names: &[String]) -> String {
+/// Assemble the fact extraction system prompt by replacing `{{ENTITY_NAMES}}`
+/// in the template with a bullet list of entity names.
+pub fn assemble_fact_prompt(entity_names: &[String]) -> String {
     let entity_list = if entity_names.is_empty() {
         "(none)".to_string()
     } else {
@@ -282,9 +277,7 @@ pub fn assemble_fact_prompt(predicate_block: &str, entity_names: &[String]) -> S
             .join("\n")
     };
 
-    FACT_EXTRACTION_TEMPLATE
-        .replace("{{PREDICATE_BLOCK}}", predicate_block)
-        .replace("{{ENTITY_NAMES}}", &entity_list)
+    FACT_EXTRACTION_TEMPLATE.replace("{{ENTITY_NAMES}}", &entity_list)
 }
 
 // ---------------------------------------------------------------------------
@@ -631,7 +624,6 @@ mod tests {
                     "predicate": "uses",
                     "object": "Rust",
                     "evidence_strength": "explicit",
-                    "custom": false,
                     "temporal_markers": {
                         "valid_from": "2025-01-15T00:00:00Z",
                         "valid_until": null
@@ -646,7 +638,6 @@ mod tests {
         assert_eq!(result.facts[0].subject, "Project Sentinel");
         assert_eq!(result.facts[0].predicate, "uses");
         assert_eq!(result.facts[0].object, "Rust");
-        assert!(!result.facts[0].custom);
         assert_eq!(
             result.facts[0].evidence_strength.as_deref(),
             Some("explicit")
@@ -656,7 +647,7 @@ mod tests {
 
     #[test]
     fn deserialize_fact_response_with_defaults() {
-        // custom defaults to false, temporal_markers defaults to None.
+        // temporal_markers defaults to None.
         let value = json!({
             "facts": [
                 {
@@ -671,7 +662,6 @@ mod tests {
         let result: FactExtractionResponse =
             deserialize_response(&value, "test").expect("should deserialize");
         assert_eq!(result.facts.len(), 1);
-        assert!(!result.facts[0].custom);
         assert!(result.facts[0].temporal_markers.is_none());
     }
 
@@ -710,33 +700,21 @@ mod tests {
     // -- assemble_fact_prompt -----------------------------------------------
 
     #[test]
-    fn assemble_fact_prompt_injects_predicate_block() {
-        let predicate_block = "## core\n- uses\n- depends_on";
+    fn assemble_fact_prompt_injects_entity_names() {
         let entity_names = vec!["Rust".to_string(), "PostgreSQL".to_string()];
 
-        let prompt = assemble_fact_prompt(predicate_block, &entity_names);
+        let prompt = assemble_fact_prompt(&entity_names);
 
-        assert!(prompt.contains("## core\n- uses\n- depends_on"));
         assert!(prompt.contains("- Rust"));
         assert!(prompt.contains("- PostgreSQL"));
-        // Placeholders should be replaced.
-        assert!(!prompt.contains("{{PREDICATE_BLOCK}}"));
-        assert!(!prompt.contains("{{ENTITY_NAMES}}"));
+        assert!(!prompt.contains("{{"));
     }
 
     #[test]
     fn assemble_fact_prompt_handles_empty_entities() {
-        let prompt = assemble_fact_prompt("## core\n- uses", &[]);
+        let prompt = assemble_fact_prompt(&[]);
         assert!(prompt.contains("(none)"));
         assert!(!prompt.contains("{{ENTITY_NAMES}}"));
-    }
-
-    #[test]
-    fn assemble_fact_prompt_handles_empty_predicate_block() {
-        let entity_names = vec!["Rust".to_string()];
-        let prompt = assemble_fact_prompt("", &entity_names);
-        assert!(!prompt.contains("{{PREDICATE_BLOCK}}"));
-        assert!(prompt.contains("- Rust"));
     }
 
     // -- strip_code_fences --------------------------------------------------
@@ -913,7 +891,6 @@ mod tests {
                     "subject": "Project Sentinel",
                     "predicate": "uses",
                     "object": "Rust",
-                    "custom": false,
                     "evidence_strength": "explicit"
                 }
             ]
@@ -936,7 +913,6 @@ mod tests {
             &config,
             "Project Sentinel uses Rust",
             &["Project Sentinel".to_string(), "Rust".to_string()],
-            "## core\n- uses",
         )
         .await
         .expect("should extract facts");
@@ -945,7 +921,6 @@ mod tests {
         assert_eq!(result.facts[0].subject, "Project Sentinel");
         assert_eq!(result.facts[0].predicate, "uses");
         assert_eq!(result.facts[0].object, "Rust");
-        assert!(!result.facts[0].custom);
         assert_eq!(result.model, "test-model");
     }
 
@@ -962,7 +937,6 @@ mod tests {
                     "subject": "",
                     "predicate": "uses",
                     "object": "Rust",
-                    "custom": false,
                     "evidence_strength": "explicit"
                 }
             ]
@@ -980,15 +954,9 @@ mod tests {
             .await;
 
         let (client, config) = test_config(&server.uri());
-        let err = extract_facts(
-            &client,
-            &config,
-            "some content",
-            &["Rust".to_string()],
-            "## core\n- uses",
-        )
-        .await
-        .unwrap_err();
+        let err = extract_facts(&client, &config, "some content", &["Rust".to_string()])
+            .await
+            .unwrap_err();
 
         assert!(matches!(err, ExtractionError::Validation(_)));
         assert!(err.to_string().contains("empty subject"));
@@ -1007,7 +975,6 @@ mod tests {
                     "subject": "Alice",
                     "predicate": "  ",
                     "object": "Rust",
-                    "custom": false,
                     "evidence_strength": "explicit"
                 }
             ]
@@ -1030,7 +997,6 @@ mod tests {
             &config,
             "some content",
             &["Alice".to_string(), "Rust".to_string()],
-            "## core\n- uses",
         )
         .await
         .unwrap_err();
@@ -1075,7 +1041,6 @@ mod tests {
                     "subject": "Alice",
                     "predicate": "manages",
                     "object": "Platform Team",
-                    "custom": false,
                     "evidence_strength": "explicit",
                     "temporal_markers": {
                         "valid_from": "2025-01-15T00:00:00Z",
@@ -1086,14 +1051,12 @@ mod tests {
                     "subject": "Platform Team",
                     "predicate": "uses",
                     "object": "Rust",
-                    "custom": false,
                     "evidence_strength": "implied"
                 },
                 {
                     "subject": "Alice",
                     "predicate": "authored",
                     "object": "Design Doc",
-                    "custom": false,
                     "evidence_strength": "explicit",
                     "temporal_markers": {
                         "valid_from": "2025-02-01T00:00:00Z",
@@ -1125,7 +1088,6 @@ mod tests {
                 "Rust".to_string(),
                 "Design Doc".to_string(),
             ],
-            "## core\n- manages\n- uses\n- authored",
         )
         .await
         .expect("should extract multiple facts");
