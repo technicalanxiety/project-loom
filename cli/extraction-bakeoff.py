@@ -9,7 +9,7 @@ defaults apply, and the cap is 12,288 tokens. `--no-think` sends
 `reasoning_effort` with temperature 0.1 and a 4,096 cap, as classification,
 synthesis and the supersession judge do.
 
-A target is `label,url,model`, so one model can be compared across servers
+A target is `label,url,model[,KEY_ENV]`, so one model can be compared across servers
 (Ollama against oMLX) as well as several models on one server
 (`--models` is shorthand for targets on `--ollama`). Ollama targets are
 detected by `/api/version`; for them the harness loads the model alongside
@@ -22,6 +22,10 @@ JSONL with the parsed facts, ready for blind C/U/W labelling. Timestamps let
 you check for overlap with the live worker: a running engine competes for
 the GPU whenever it picks up an episode.
 
+KEY_ENV names an environment variable holding the server's API key (oMLX
+requires one), sent as a bearer token; the key never goes on the command
+line.
+
 `--smoke` checks one target's compatibility instead: reasoning appears with
 thinking on alongside a JSON schema, thinking off is honoured, the
 supersession judge gives the expected answers, a cap reports
@@ -29,12 +33,12 @@ supersession judge gives the expected answers, a cap reports
 
 Usage:
     cli/extraction-bakeoff.py --schemas schemas.json --smoke \\
-        --target omlx,http://localhost:8000,Qwen3.8-27B-4bit
+        --target omlx,http://localhost:8000,Qwen3.8-27B-oQ4e-mtp,OMLX_API_KEY
 
     cli/extraction-bakeoff.py --schemas schemas.json --per-bucket 3 \\
         --extra-episode d7ffab21-b752-4efb-b3ac-9e5d9ebd8d8d \\
         --target ollama,http://localhost:11434,qwen3.8-27b-24k \\
-        --target omlx,http://localhost:8000,Qwen3.8-27B-4bit --concurrency 2
+        --target omlx,http://localhost:8000,Qwen3.8-27B-oQ4e-mtp,OMLX_API_KEY --concurrency 2
 
 `--schemas` is the sanitized entity/fact/supersession schema set the engine
 sends; dump it with the ignored `dump_extraction_schemas` test (see
@@ -48,6 +52,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -260,11 +265,14 @@ def chat_body(model: str, system: str, user: str, schema_name: str, schema: dict
     return body
 
 
-def chat(url: str, body: dict, timeout: float | None) -> dict:
+def chat(target: dict, body: dict, timeout: float | None) -> dict:
     """One streamed chat call; never raises, returns a record."""
+    headers = {"Content-Type": "application/json"}
+    if target.get("api_key"):
+        headers["Authorization"] = f"Bearer {target['api_key']}"
     req = urllib.request.Request(
-        f"{url}/v1/chat/completions", data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json"})
+        f"{target['url']}/v1/chat/completions", data=json.dumps(body).encode(),
+        headers=headers)
     started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     start = time.monotonic()
     first_token = first_content = None
@@ -349,13 +357,13 @@ def fact_prompt_names(parsed: dict | None) -> list[str]:
 
 def run_episode(target: dict, ep: dict, schemas: dict, prompts: dict, args) -> dict:
     url, model = target["url"], target["model"]
-    ent = chat(url, chat_body(model, prompts["entity"], ep["content"], "entity_extraction",
+    ent = chat(target, chat_body(model, prompts["entity"], ep["content"], "entity_extraction",
                               schemas["entity"], args.think, args.reasoning_off), args.timeout)
     names = fact_prompt_names(ent.get("parsed"))
     if ent.get("ok"):
         system = prompts["fact"].replace(
             "{{ENTITY_NAMES}}", "\n".join(f"- {n}" for n in names) or "(none)")
-        fact = chat(url, chat_body(model, system, ep["content"], "fact_extraction",
+        fact = chat(target, chat_body(model, system, ep["content"], "fact_extraction",
                                    schemas["fact"], args.think, args.reasoning_off), args.timeout)
     else:
         fact = {"ok": False, "error": "skipped"}
@@ -454,7 +462,7 @@ def smoke(target: dict, episode: dict, schemas: dict, args) -> bool:
     url, model = target["url"], target["model"]
     checks: list[tuple[str, bool, str]] = []
 
-    ent = chat(url, chat_body(model, (PROMPTS / "entity_extraction.txt").read_text(),
+    ent = chat(target, chat_body(model, (PROMPTS / "entity_extraction.txt").read_text(),
                               episode["content"], "entity_extraction", schemas["entity"],
                               True, args.reasoning_off), args.timeout)
     checks.append(("thinking on + schema: reasoning and valid JSON",
@@ -467,7 +475,7 @@ def smoke(target: dict, episode: dict, schemas: dict, args) -> bool:
 
     judge_prompt = (PROMPTS / "supersession.txt").read_text()
     for name, user, expected in JUDGE_CASES:
-        r = chat(url, chat_body(model, judge_prompt, user, "supersession",
+        r = chat(target, chat_body(model, judge_prompt, user, "supersession",
                                 schemas["supersession"], False, args.reasoning_off), args.timeout)
         got = {(p.get("old"), p.get("new")) for p in (r.get("parsed") or {}).get("superseded", [])} \
             if isinstance(r.get("parsed"), dict) else None
@@ -477,7 +485,7 @@ def smoke(target: dict, episode: dict, schemas: dict, args) -> bool:
                        f"reasoning_chars={r.get('reasoning_chars')} secs={r.get('secs')} "
                        f"{r.get('error', '')}"))
 
-    cap = chat(url, chat_body(model, (PROMPTS / "entity_extraction.txt").read_text(),
+    cap = chat(target, chat_body(model, (PROMPTS / "entity_extraction.txt").read_text(),
                               episode["content"], "entity_extraction", schemas["entity"],
                               False, args.reasoning_off, max_tokens=64), args.timeout)
     checks.append(("cap reports finish_reason=length", cap.get("finish") == "length",
@@ -496,17 +504,24 @@ def smoke(target: dict, episode: dict, schemas: dict, args) -> bool:
 
 def parse_target(spec: str) -> dict:
     parts = spec.split(",")
-    if len(parts) != 3 or not all(parts):
-        sys.exit(f"--target must be label,url,model; got {spec!r}")
-    label, url, model = parts
+    if len(parts) not in (3, 4) or not all(parts):
+        sys.exit(f"--target must be label,url,model[,KEY_ENV]; got {spec!r}")
+    label, url, model = parts[:3]
+    api_key = None
+    if len(parts) == 4:
+        api_key = os.environ.get(parts[3])
+        if not api_key:
+            sys.exit(f"--target {label}: environment variable {parts[3]} is not set")
     url = url.rstrip("/")
-    return {"label": label, "url": url, "model": model, "ollama": is_ollama(url)}
+    return {"label": label, "url": url, "model": model, "api_key": api_key,
+            "ollama": is_ollama(url)}
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--target", action="append", default=[], metavar="LABEL,URL,MODEL",
-                    help="a model on a server; repeatable")
+    ap.add_argument("--target", action="append", default=[], metavar="LABEL,URL,MODEL[,KEY_ENV]",
+                    help="a model on a server, optionally with the env var holding its API key; "
+                         "repeatable")
     ap.add_argument("--models", nargs="+", default=[],
                     help="shorthand: one target per model on --ollama")
     ap.add_argument("--schemas", type=Path, required=True)
