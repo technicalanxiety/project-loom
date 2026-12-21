@@ -408,7 +408,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// Writes the sanitized entity/fact schemas the engine sends to
+    /// Writes the sanitized entity, fact and supersession schemas the engine sends to
     /// `$LOOM_SCHEMA_DUMP`, the input `cli/extraction-bakeoff.py` takes.
     #[test]
     #[ignore = "writes a file; run on demand for the bake-off"]
@@ -416,9 +416,14 @@ mod tests {
         let path = std::env::var("LOOM_SCHEMA_DUMP").expect("set LOOM_SCHEMA_DUMP");
         let mut entity = serde_json::to_value(schema_for!(ExtractionResponse)).unwrap();
         let mut fact = serde_json::to_value(schema_for!(FactExtractionResponse)).unwrap();
+        let mut supersession = serde_json::to_value(schema_for!(
+            crate::pipeline::offline::supersede::SupersessionResponse
+        ))
+        .unwrap();
         sanitize_schema_for_ollama(&mut entity);
         sanitize_schema_for_ollama(&mut fact);
-        let dump = json!({ "entity": entity, "fact": fact });
+        sanitize_schema_for_ollama(&mut supersession);
+        let dump = json!({ "entity": entity, "fact": fact, "supersession": supersession });
         std::fs::write(&path, serde_json::to_string_pretty(&dump).unwrap()).unwrap();
     }
 

@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `cli/extraction-bakeoff.py` sends what the engine sends today (thinking
+  on, no temperature, 12,288-token cap, no timeout), compares targets on
+  any OpenAI-compatible server (`--target label,url,model`), keeps several
+  episodes in flight (`--concurrency`), records time to first token,
+  reasoning and peak swap, and saves facts for labelling. `--smoke` checks
+  a server's compatibility with the engine's requests. The schema dump now
+  includes the supersession judge schema.
+
 - Fact extraction writes its own predicates: the prompt asks for a short,
   specific snake_case verb phrase instead of choosing from a registry
   (ADR-019). Existing facts keep their predicates until the namespace is

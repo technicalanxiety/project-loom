@@ -179,8 +179,11 @@ What to check:
 
 Measure on your own episodes before changing `EXTRACTION_MODEL`.
 `cli/extraction-bakeoff.py` replays real episodes against candidate
-models with the engine's prompts, schemas, output cap and timeout, and
-with the production classifier and embedder kept loaded.
+models with the engine's prompts, schemas and request settings (thinking
+on, no temperature, 12,288-token cap, no timeout by default), and with the
+production classifier and embedder kept loaded. A target is
+`label,url,model`, so it also compares one model across servers, such as
+Ollama against oMLX.
 
 1. Dump the schemas the engine sends (no database needed), from
    `loom-engine/`:
@@ -205,8 +208,17 @@ with the production classifier and embedder kept loaded.
    cli/extraction-bakeoff.py --schemas /tmp/loom-schemas.json --models gemma4-26b-24k qwen3.8:27b --per-bucket 2 --out bakeoff.jsonl
    ```
 
+   For another server, use `--target label,url,model` (repeatable) and
+   check it first with `--smoke`: reasoning appears with thinking on and a
+   schema, thinking off is honoured, the supersession judge cases come out
+   as expected, and a cap reports `finish_reason: "length"`.
+   `--concurrency N` keeps N episodes in flight, which only helps if the
+   server accepts that many at once (`OLLAMA_NUM_PARALLEL`).
+
 A model passes an episode if both stages end with `finish_reason = stop`
-and valid JSON within 300 s. Read the extracted entity names too: a model
+and valid JSON (add `--timeout 300` to hold it to the engine's default
+extraction timeout). The JSONL output keeps every fact for blind
+labelling. Read the extracted entity names too: a model
 that passes but extracts numbers and percentages as entities is worse
 than one that is a little slower.
 
