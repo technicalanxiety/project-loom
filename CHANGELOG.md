@@ -9,8 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The thinking (extraction) output cap is 20,480 tokens, up from 12,288,
+  and the trial extraction model is `qwen3.8-27b-32k`
+  (`ollama/Modelfile.qwen3.8-27b-32k`), replacing the 24K build so prompt
+  plus cap fit the context. Three dense episodes failed all five attempts
+  at the old cap: Qwen drafted and re-checked the whole fact list in its
+  reasoning and ran out before writing the JSON. `LlmError::OutputTruncated`
+  now reports reasoning and content character counts instead of guessing
+  at a generation loop.
 - `cli/extraction-bakeoff.py` sends what the engine sends today (thinking
-  on, no temperature, 12,288-token cap, no timeout), compares targets on
+  on, no temperature, 20,480-token cap, no timeout), compares targets on
   any OpenAI-compatible server (`--target label,url,model`), keeps several
   episodes in flight (`--concurrency`), records time to first token,
   reasoning and peak swap, and saves facts for labelling. `--smoke` checks

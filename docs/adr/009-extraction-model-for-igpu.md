@@ -329,3 +329,36 @@ buys nothing recall or the dashboard uses.
 **Open.** Transcripts label the human `Human:` and never name the
 namespace owner, so models drop or garble facts about them. Telling the
 extractor who the human speaker is should help every model.
+
+## Amendment — 2026-12-22: thinking cap 20,480, Qwen at 32K context
+
+**Context.** The full re-extract on Qwen (ADR-019) left three episodes
+`failed` after five attempts each, all on fact extraction at the
+12,288-token cap. They are dense: 24–32K characters and 37–56 entities.
+Replaying them showed no loop (12-gram repetition at most 0.11). Qwen
+numbers every candidate fact in its reasoning, re-checks each against the
+text, then writes the JSON, so the list is written twice. How long it
+reasons varies a lot by sample: one episode produced 70 facts after
+6,115 tokens and nothing after 12,288 on the next run. Entity calls on
+the same episodes reached 11,073 tokens.
+
+**Decision.**
+
+- `THINKING_MAX_OUTPUT_TOKENS` is 20,480.
+- Prompt plus cap must fit `num_ctx`. The largest episode (45K
+  characters) makes a prompt of about 13K tokens, so the trial model is
+  rebuilt as `qwen3.8-27b-32k` (`ollama/Modelfile.qwen3.8-27b-32k`).
+  Only 16 of Qwen3.8's 64 layers keep a KV cache, so 32K costs about
+  0.5 GiB more than 24K.
+- The `gemma4-26b-24k` default leaves about 11–15K tokens of output room
+  on large prompts. gemma4 reasons in ~7K tokens, so it stays at 24K; a
+  call that fills the context still ends as a named failure.
+- `LlmError::OutputTruncated` reports reasoning and content character
+  counts, replacing "likely a generation loop".
+
+**Consequence.** Calls that already finish early are unaffected. The
+higher cap did not remove the failure: on the requeue, 3 of the 6 fact
+attempts on these episodes still hit it, with 67–76K characters of
+reasoning and no content. All three episodes completed within three
+attempts, so the ADR-007 retry is what recovers them. A further raise is
+not the next step; each truncated attempt already costs 13–20 minutes.

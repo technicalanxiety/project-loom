@@ -19,20 +19,22 @@ has the bake-off numbers.
 
 ### Trial: Qwen3.8 27B for extraction
 
-`Modelfile.qwen3.8-27b-24k` builds the extraction model on trial since
+`Modelfile.qwen3.8-27b-32k` builds the extraction model on trial since
 2026-12-19 (ADR-009 amendment). It is more precise than gemma4 but about 3x
-slower, so it needs `EXTRACTION_TIMEOUT_SECS=0`:
+slower, so it needs `EXTRACTION_TIMEOUT_SECS=0`. It runs at 32K context so
+the 20,480-token thinking cap fits on top of the largest prompts (ADR-009
+amendment 2026-12-22):
 
 ```bash
 ollama pull qwen3.8:27b
 ```
 
 ```bash
-ollama create qwen3.8-27b-24k -f ollama/Modelfile.qwen3.8-27b-24k
+ollama create qwen3.8-27b-32k -f ollama/Modelfile.qwen3.8-27b-32k
 ```
 
 ```dotenv
-EXTRACTION_MODEL=qwen3.8-27b-24k
+EXTRACTION_MODEL=qwen3.8-27b-32k
 EXTRACTION_TIMEOUT_SECS=0
 ```
 
@@ -180,7 +182,7 @@ What to check:
 Measure on your own episodes before changing `EXTRACTION_MODEL`.
 `cli/extraction-bakeoff.py` replays real episodes against candidate
 models with the engine's prompts, schemas and request settings (thinking
-on, no temperature, 12,288-token cap, no timeout by default), and with the
+on, no temperature, 20,480-token cap, no timeout by default), and with the
 production classifier and embedder kept loaded. A target is
 `label,url,model`, so it also compares one model across servers, such as
 Ollama against oMLX.

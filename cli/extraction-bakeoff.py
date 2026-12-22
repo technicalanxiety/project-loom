@@ -5,7 +5,7 @@ Runs the engine's two extraction calls (entities, then facts) against each
 target through its OpenAI-compatible endpoint. Requests match the engine's
 `build_ollama_chat_body` (loom-engine/src/llm/client.rs): with thinking on,
 the extraction default, no temperature is sent, so the server's model
-defaults apply, and the cap is 12,288 tokens. `--no-think` sends
+defaults apply, and the cap is 20,480 tokens. `--no-think` sends
 `reasoning_effort` with temperature 0.1 and a 4,096 cap, as classification,
 synthesis and the supersession judge do.
 
@@ -37,7 +37,7 @@ Usage:
 
     cli/extraction-bakeoff.py --schemas schemas.json --per-bucket 3 \\
         --extra-episode d7ffab21-b752-4efb-b3ac-9e5d9ebd8d8d \\
-        --target ollama,http://localhost:11434,qwen3.8-27b-24k \\
+        --target ollama,http://localhost:11434,qwen3.8-27b-32k \\
         --target omlx,http://localhost:8000,Qwen3.8-27B-oQ4e-mtp,OMLX_API_KEY --concurrency 2
 
 `--schemas` is the sanitized entity/fact/supersession schema set the engine
@@ -69,7 +69,7 @@ PROMPTS = REPO / "loom-engine" / "prompts"
 
 # Mirrors loom-engine/src/llm/client.rs.
 MAX_OUTPUT_TOKENS = 4096
-THINKING_MAX_OUTPUT_TOKENS = 12_288
+THINKING_MAX_OUTPUT_TOKENS = 20_480
 NO_THINK_TEMPERATURE = 0.1
 
 # Content-length buckets (chars). Extraction time and failures track size,

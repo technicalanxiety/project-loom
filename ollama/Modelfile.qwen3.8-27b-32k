@@ -1,0 +1,20 @@
+# Extraction model on trial: qwen3.8:27b with a 32K context (ADR-009
+# amendments 2026-12-19 and 2026-12-22). Most precise in the bake-off, but a
+# dense 27B runs ~270 s per extraction call on a 32 GB Mac, so it runs with
+# EXTRACTION_TIMEOUT_SECS=0.
+#
+# 32K rather than 24K so a thinking call has room for the 20,480-token output
+# cap on top of a prompt of up to ~12K tokens. Dense episodes (50+ entities)
+# reason past 12K tokens before writing their facts. Only 16 of Qwen3.8's 64
+# layers keep a KV cache, so the extra 8K costs ~0.5 GiB.
+#
+# Sampling is Qwen's recommendation for thinking mode. The engine sends no
+# temperature on thinking (extraction) calls, so these apply there;
+# synthesis and classification send temperature 0.1 with thinking off.
+#
+#   ollama create qwen3.8-27b-32k -f ollama/Modelfile.qwen3.8-27b-32k
+FROM qwen3.8:27b
+PARAMETER num_ctx 32768
+PARAMETER temperature 0.6
+PARAMETER top_p 0.95
+PARAMETER top_k 20
