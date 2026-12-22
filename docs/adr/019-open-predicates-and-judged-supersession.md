@@ -107,7 +107,8 @@ decides which existing facts the new ones make no longer true.
   the safe error.
 - **Order.** The worker claims pending episodes by `occurred_at` (ADR-007
   amendment), so a namespace re-extract or a late vendor import replays
-  history in the order it happened. With the worker's 4 concurrent slots,
+  history in the order it happened. A retried episode still runs late, and
+  with the worker's 4 concurrent slots,
   episodes close together in time can still finish out of order; facts
   from those episodes don't see each other until written.
 - **Retries.** Re-entry stays idempotent (CLAUDE.md, ADR-007): facts

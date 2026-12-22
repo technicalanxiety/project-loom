@@ -33,7 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   clusters failed every night under the old rule.
 - The worker claims pending episodes by `occurred_at` instead of
   `ingested_at`, so re-extracts and late imports replay history in time
-  order for supersession (ADR-007 amendment).
+  order for supersession (ADR-007 amendment). The poll loop claims each
+  episode before spawning its task, one per free slot; tasks used to claim
+  for themselves and could start newest first.
 - Benchmark `details.retrieval_precision` is entity recall only; predicate
   recall and `expected_facts` are gone. Not comparable with earlier runs.
 

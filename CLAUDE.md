@@ -90,7 +90,9 @@ The worker:
    history replayed in time order, ADR-019).
 2. Atomically claims each row (pending → processing, increment attempts,
    stamp `last_attempt = NOW()`) via a conditional UPDATE, so two
-   workers cannot both pick up the same episode.
+   workers cannot both pick up the same episode. The poll loop does this
+   itself, one row per free slot, before spawning the task; claiming inside
+   the task loses the time order.
 3. On success: status → `completed`, `last_error` cleared.
 4. On failure: if `processing_attempts >= EPISODE_MAX_ATTEMPTS` (default
    5), status → `failed` and retries stop. Otherwise status → `pending`
