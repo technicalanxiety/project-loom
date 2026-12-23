@@ -63,6 +63,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Extracted facts are checked against their episode before they are stored
+  (ADR-020): one schema-constrained call per 50 facts
+  (`prompts/fact_check.txt`), and facts the text does not support are
+  dropped. They are listed as `rejected_facts` in the episode's
+  `extraction_metrics` until the episode is forgotten. A failed check keeps
+  the facts. Shown as the `check_facts` stage on the Runtime page. Existing
+  facts are not rechecked until their namespace is re-extracted.
 - `ollama/headless-mac.sh` runs Ollama as a LaunchDaemon, so a Mac can serve
   models with nobody logged in. It has a read-only `check`, a `--dry-run` and
   an `uninstall` that restores the previous settings.

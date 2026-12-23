@@ -286,6 +286,7 @@ mod extraction_metrics_completeness {
                 Some(FactOrchestrationResult {
                     inserted_count: fact_count,
                     skipped_count: 0,
+                    rejected_facts: vec![],
                     inserted_fact_ids: (0..fact_count).map(|_| Uuid::new_v4()).collect(),
                     created_fact_ids: vec![],
                     superseded_count: 0,

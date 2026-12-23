@@ -191,7 +191,7 @@ pub fn format_judgement_prompt(input: &JudgementInput) -> String {
 
 /// Index for a label like `E3` with the given prefix, if it is in range.
 /// Tolerates surrounding whitespace and a lowercase prefix.
-fn label_index(label: &str, prefix: char, len: usize) -> Option<usize> {
+pub(crate) fn label_index(label: &str, prefix: char, len: usize) -> Option<usize> {
     let rest = label
         .trim()
         .strip_prefix([prefix, prefix.to_ascii_lowercase()])?;

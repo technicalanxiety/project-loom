@@ -111,6 +111,7 @@ pub fn compute_extraction_metrics(
         implied,
         processing_time_ms,
         extraction_model: extraction_model.to_string(),
+        rejected_facts: fact_result.map_or_else(Vec::new, |fr| fr.rejected_facts.clone()),
     };
 
     tracing::info!(
@@ -1029,6 +1030,7 @@ mod tests {
         let fact_result = FactOrchestrationResult {
             inserted_count: 5,
             skipped_count: 1,
+            rejected_facts: vec![],
             inserted_fact_ids: vec![uuid::Uuid::new_v4(); 5],
             created_fact_ids: vec![],
             superseded_count: 1,

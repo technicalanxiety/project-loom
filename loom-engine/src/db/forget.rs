@@ -3,8 +3,9 @@
 //!
 //! Episodes keep a tombstone row (id, timestamps, `deletion_reason`) for
 //! audit, but every column that can carry the original words is cleared:
-//! `content`, `embedding`, `metadata`, `participants`, `tags`, and
-//! `processing_last_error`. See ADR-012.
+//! `content`, `embedding`, `metadata`, `participants`, `tags`,
+//! `processing_last_error`, and `rejected_facts` in `extraction_metrics`.
+//! See ADR-012.
 //!
 //! Hot-tier snapshots drop the forgotten items, and audit entries whose
 //! package surfaced them (hot or warm tier) lose their `query_text`. A forgotten fact that had
@@ -100,7 +101,8 @@ pub async fn forget_episode(
              metadata = '{}'::jsonb,
              participants = NULL,
              tags = NULL,
-             processing_last_error = NULL
+             processing_last_error = NULL,
+             extraction_metrics = extraction_metrics - 'rejected_facts'
          WHERE id = $1",
     )
     .bind(episode_id)

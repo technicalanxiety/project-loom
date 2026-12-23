@@ -28,6 +28,8 @@ pub enum Stage {
     ResolveEntities,
     /// LLM call extracting facts.
     ExtractFacts,
+    /// LLM call checking the facts against the episode text.
+    CheckFacts,
     /// Inserting facts.
     WriteFacts,
     /// LLM call judging which existing facts the new ones supersede.

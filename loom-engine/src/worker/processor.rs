@@ -399,9 +399,10 @@ async fn process_with_retry_bookkeeping(
 ///    nomic-embed-text through Ollama and store it.
 /// 2. Extract entities via Gemma 4 26B MoE.
 /// 3. Resolve each entity through the 3-pass algorithm.
-/// 4. Extract facts using pack-aware prompts.
-/// 5. Validate entity references and insert facts.
-/// 6. Validate and track predicates.
+/// 4. Extract facts.
+/// 5. Validate entity references and check the facts against the episode
+///    text (ADR-020).
+/// 6. Insert the supported facts.
 /// 7. Resolve fact supersessions.
 /// 8. Initialize fact serving state.
 /// 9. Compute extraction metrics and store as JSONB.
@@ -781,6 +782,7 @@ mod tests {
         let fact_result = crate::pipeline::offline::extract::FactOrchestrationResult {
             inserted_count: 3,
             skipped_count: 1,
+            rejected_facts: vec![],
             inserted_fact_ids: vec![Uuid::new_v4(); 3],
             created_fact_ids: vec![],
             superseded_count: 0,

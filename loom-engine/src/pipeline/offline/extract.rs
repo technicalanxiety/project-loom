@@ -20,12 +20,13 @@ use crate::db::facts::NewFact;
 use crate::llm::client::LlmClient;
 use crate::llm::embeddings::{self, EmbeddingError, EmbeddingRole};
 use crate::llm::extraction::{self, EntityExtractionResult, ExtractionError, FactExtractionResult};
+use crate::pipeline::offline::fact_check;
 use crate::pipeline::offline::resolve::{self, ResolveError};
 use crate::pipeline::offline::state;
 use crate::pipeline::offline::supersede;
 use crate::telemetry::active::{EpisodeProgress, Stage};
 use crate::types::entity::{EntityType, ExtractedEntity, ResolutionResult};
-use crate::types::episode::{Episode, ExtractionMetrics};
+use crate::types::episode::{Episode, ExtractionMetrics, RejectedFact};
 use crate::types::fact::ExtractedFact;
 
 // ---------------------------------------------------------------------------
@@ -287,9 +288,10 @@ pub struct FullPipelineResult {
 /// 2. Extract entities via Gemma 4 26B MoE.
 /// 3. Resolve each entity through the 3-pass algorithm, building an
 ///    entity map (name → UUID).
-/// 4. Assemble pack-aware fact extraction prompt and extract facts.
-/// 5. Validate entity references and insert facts.
-/// 6. Validate and track predicates (canonical vs custom).
+/// 4. Extract facts.
+/// 5. Validate entity references and check the facts against the episode
+///    text (ADR-020).
+/// 6. Insert the supported facts.
 /// 7. Resolve fact supersessions.
 /// 8. Initialize fact serving state (salience, tier).
 /// 9. Compute [`ExtractionMetrics`] and store as JSONB on the episode.
@@ -397,7 +399,7 @@ pub async fn run_full_extraction_pipeline(
         "entity resolution complete"
     );
 
-    // -- Steps 4-7: Fact extraction, validation, and supersession -----------
+    // -- Steps 4-7: Fact extraction, checking, and supersession -------------
     tracing::debug!(episode_id = %episode_id, "steps 4-7: extracting and processing facts");
     progress.stage(Stage::ExtractFacts);
 
@@ -417,6 +419,7 @@ pub async fn run_full_extraction_pipeline(
         episode_id = %episode_id,
         inserted = fact_result.inserted_count,
         skipped = fact_result.skipped_count,
+        rejected = fact_result.rejected_facts.len(),
         superseded = fact_result.superseded_count,
         "fact extraction and supersession complete"
     );
@@ -638,13 +641,15 @@ pub async fn extract_facts_from_episode(
 /// Result of the full fact extraction orchestration flow.
 ///
 /// Contains counts and details for inserted facts, skipped facts (invalid
-/// entity references), and supersession resolution.
+/// entity references), rejected facts, and supersession resolution.
 #[derive(Debug, Clone)]
 pub struct FactOrchestrationResult {
     /// Number of facts successfully inserted into `loom_facts`.
     pub inserted_count: usize,
     /// Number of facts skipped due to invalid entity references.
     pub skipped_count: usize,
+    /// Facts the episode text does not support, which were not inserted.
+    pub rejected_facts: Vec<RejectedFact>,
     /// UUIDs of the facts this episode asserted: newly created ones plus
     /// existing current facts it corroborated (merged into).
     pub inserted_fact_ids: Vec<Uuid>,
@@ -668,18 +673,18 @@ pub struct FactOrchestrationResult {
 /// 2. Validate entity references: for each fact, check that subject and
 ///    object names exist in the provided `entity_map`. Skip facts with
 ///    invalid references.
-/// 3. For each valid fact, look up `subject_id` and `object_id` from the
-///    entity map and insert the fact into `loom_facts` via
-///    [`facts_db::insert_fact`].
-/// 4. Call [`supersede::resolve_supersessions`] to judge which existing
+/// 3. Drop the facts [`fact_check::find_unsupported_facts`] finds no support
+///    for in the episode text (ADR-020).
+/// 4. Insert the rest into `loom_facts` via [`facts_db::insert_fact`].
+/// 5. Call [`supersede::resolve_supersessions`] to judge which existing
 ///    facts the inserted ones supersede.
-/// 5. Return a [`FactOrchestrationResult`] with counts and details.
+/// 6. Return a [`FactOrchestrationResult`] with counts and details.
 ///
 /// # Errors
 ///
 /// Returns [`FactExtractionPipelineError`] if the extraction call, database
-/// inserts, or supersession's database writes fail. A failed supersession
-/// judge call is logged, not returned.
+/// inserts, or supersession's database writes fail. A failed fact check or
+/// supersession judge call is logged, not returned.
 #[tracing::instrument(
     skip(client, config, pool, episode_content, entity_map, progress),
     fields(
@@ -709,7 +714,6 @@ pub async fn orchestrate_fact_extraction(
     let facts = extraction_result.facts;
     let total_extracted = facts.len();
     progress.facts_extracted(total_extracted);
-    progress.stage(Stage::WriteFacts);
 
     tracing::info!(
         total_extracted,
@@ -717,13 +721,11 @@ pub async fn orchestrate_fact_extraction(
         "raw fact extraction complete, validating entity references"
     );
 
-    // Step 2: Validate entity references and insert valid facts.
-    let mut inserted_fact_ids: Vec<Uuid> = Vec::new();
-    let mut created_fact_ids: Vec<Uuid> = Vec::new();
-    let mut valid_fact_indices: Vec<usize> = Vec::new();
+    // Step 2: Validate entity references.
+    let mut resolved: Vec<(&ExtractedFact, Uuid, Uuid)> = Vec::new();
     let mut skipped_count: usize = 0;
 
-    for (idx, fact) in facts.iter().enumerate() {
+    for fact in &facts {
         let subject_id = entity_map.get(&fact.subject);
         let object_id = entity_map.get(&fact.object);
 
@@ -757,39 +759,7 @@ pub async fn orchestrate_fact_extraction(
                     continue;
                 }
 
-                // Step 3: Insert the fact with provenance.
-                let new_fact = NewFact {
-                    subject_id: subj_id,
-                    predicate: fact.predicate.clone(),
-                    object_id: obj_id,
-                    namespace: namespace.to_string(),
-                    source_episodes: vec![episode_id],
-                    evidence_status: "extracted".to_string(),
-                    evidence_strength: fact.evidence_strength.clone(),
-                    properties: None,
-                };
-
-                let facts_db::InsertedFact {
-                    fact: inserted,
-                    created,
-                } = facts_db::insert_fact(pool, &new_fact)
-                    .await
-                    .map_err(|e| FactExtractionPipelineError::Database(e.to_string()))?;
-
-                tracing::debug!(
-                    fact_id = %inserted.id,
-                    subject = %fact.subject,
-                    predicate = %fact.predicate,
-                    object = %fact.object,
-                    created,
-                    "fact inserted"
-                );
-                if created {
-                    created_fact_ids.push(inserted.id);
-                }
-
-                inserted_fact_ids.push(inserted.id);
-                valid_fact_indices.push(idx);
+                resolved.push((fact, subj_id, obj_id));
             }
             _ => {
                 tracing::warn!(
@@ -806,19 +776,79 @@ pub async fn orchestrate_fact_extraction(
         }
     }
 
+    // Step 3: Drop facts the episode text does not support.
+    progress.stage(Stage::CheckFacts);
+    let to_check: Vec<&ExtractedFact> = resolved.iter().map(|(fact, _, _)| *fact).collect();
+    let unsupported =
+        fact_check::find_unsupported_facts(client, config, episode_content, &to_check).await;
+
+    // Step 4: Insert the supported facts with provenance.
+    progress.stage(Stage::WriteFacts);
+    let mut inserted_fact_ids: Vec<Uuid> = Vec::new();
+    let mut created_fact_ids: Vec<Uuid> = Vec::new();
+    let mut valid_facts: Vec<ExtractedFact> = Vec::new();
+    let mut rejected_facts: Vec<RejectedFact> = Vec::new();
+
+    for (idx, &(fact, subject_id, object_id)) in resolved.iter().enumerate() {
+        if unsupported.contains(&idx) {
+            tracing::info!(
+                subject = %fact.subject,
+                predicate = %fact.predicate,
+                object = %fact.object,
+                episode_id = %episode_id,
+                "fact rejected: not supported by the episode text"
+            );
+            rejected_facts.push(RejectedFact {
+                subject: fact.subject.clone(),
+                predicate: fact.predicate.clone(),
+                object: fact.object.clone(),
+            });
+            continue;
+        }
+
+        let new_fact = NewFact {
+            subject_id,
+            predicate: fact.predicate.clone(),
+            object_id,
+            namespace: namespace.to_string(),
+            source_episodes: vec![episode_id],
+            evidence_status: "extracted".to_string(),
+            evidence_strength: fact.evidence_strength.clone(),
+            properties: None,
+        };
+
+        let facts_db::InsertedFact {
+            fact: inserted,
+            created,
+        } = facts_db::insert_fact(pool, &new_fact)
+            .await
+            .map_err(|e| FactExtractionPipelineError::Database(e.to_string()))?;
+
+        tracing::debug!(
+            fact_id = %inserted.id,
+            subject = %fact.subject,
+            predicate = %fact.predicate,
+            object = %fact.object,
+            created,
+            "fact inserted"
+        );
+        if created {
+            created_fact_ids.push(inserted.id);
+        }
+
+        inserted_fact_ids.push(inserted.id);
+        valid_facts.push(fact.clone());
+    }
+
     tracing::info!(
         inserted = inserted_fact_ids.len(),
         skipped = skipped_count,
+        rejected = rejected_facts.len(),
         episode_id = %episode_id,
-        "entity reference validation complete"
+        "facts written"
     );
 
-    let valid_facts: Vec<ExtractedFact> = valid_fact_indices
-        .iter()
-        .map(|&idx| facts[idx].clone())
-        .collect();
-
-    // Step 4: Judge supersessions for the facts this episode asserted.
+    // Step 5: Judge supersessions for the facts this episode asserted.
     progress.stage(Stage::Supersede);
     let superseded_count =
         supersede::resolve_supersessions(pool, client, config, namespace, &inserted_fact_ids)
@@ -837,6 +867,7 @@ pub async fn orchestrate_fact_extraction(
     Ok(FactOrchestrationResult {
         inserted_count: inserted_fact_ids.len(),
         skipped_count,
+        rejected_facts,
         inserted_fact_ids,
         created_fact_ids,
         superseded_count,
@@ -1239,6 +1270,7 @@ mod tests {
         let result = FactOrchestrationResult {
             inserted_count: 0,
             skipped_count: 0,
+            rejected_facts: vec![],
             inserted_fact_ids: vec![],
             created_fact_ids: vec![],
             superseded_count: 0,
@@ -1258,6 +1290,7 @@ mod tests {
         let result = FactOrchestrationResult {
             inserted_count: 2,
             skipped_count: 1,
+            rejected_facts: vec![],
             inserted_fact_ids: vec![id1, id2],
             created_fact_ids: vec![],
             superseded_count: 1,
@@ -1276,6 +1309,7 @@ mod tests {
         let result = FactOrchestrationResult {
             inserted_count: 3,
             skipped_count: 0,
+            rejected_facts: vec![],
             inserted_fact_ids: vec![Uuid::new_v4()],
             created_fact_ids: vec![],
             superseded_count: 0,
@@ -1292,6 +1326,7 @@ mod tests {
         let result = FactOrchestrationResult {
             inserted_count: 1,
             skipped_count: 2,
+            rejected_facts: vec![],
             inserted_fact_ids: vec![Uuid::new_v4()],
             created_fact_ids: vec![],
             superseded_count: 0,
@@ -1418,6 +1453,7 @@ mod tests {
             implied: 1,
             processing_time_ms: 500,
             extraction_model: "test".to_string(),
+            rejected_facts: vec![],
         };
 
         let result = FullPipelineResult {
@@ -1449,6 +1485,7 @@ mod tests {
             implied: 0,
             processing_time_ms: 100,
             extraction_model: "test".to_string(),
+            rejected_facts: vec![],
         };
 
         let result = FullPipelineResult {

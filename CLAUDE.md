@@ -213,8 +213,9 @@ burned once by mocked tests passing while a prod migration was broken.
   `Thinking::On` — no temperature sent, so the Modelfile's sampling
   applies (gemma4 1.0/0.95, Qwen3.8 0.6/0.95; at 0.1 gemma4's reasoning
   loops), 20,480-token cap (prompt plus cap must fit the context, hence the
-  32K Qwen build); classification, synthesis and the supersession
-  judge run `Thinking::Off` (`reasoning_effort: "none"`, 0.1, 4,096), or the
+  32K Qwen build); classification, synthesis, the fact
+  check and the supersession judge run `Thinking::Off`
+  (`reasoning_effort: "none"`, 0.1, 4,096), or the
   thinking model spends the cap reasoning and returns no JSON.
   Doc comments on schema types become schema descriptions sent to the
   model; put rationale in `//` comments. Extraction calls time out after
@@ -247,6 +248,15 @@ burned once by mocked tests passing while a prod migration was broken.
   `occurred_at` (fact `valid_from` is insert time), and a fact is never
   retired by one asserted earlier. The judge is biased toward leaving facts
   alone, and its failure is logged without failing the episode.
+- **Touching the fact check?** Re-read
+  [ADR-020](docs/adr/020-fact-check-before-storage.md). Between extraction
+  and storage, one schema-constrained call per 50 facts
+  (`prompts/fact_check.txt`, `EXTRACTION_MODEL`, `Thinking::Off`) checks the
+  facts against the episode text. Only an explicit `unsupported` drops a
+  fact; a failed call keeps its facts and is logged without failing the
+  episode. Rejected facts are listed as `rejected_facts` in the episode's
+  `extraction_metrics`, and `forget_episode` removes them. Measure prompt
+  changes against labelled facts before shipping them.
 - **Touching the consolidation pipeline or summaries?** Re-read
   [ADR-012](docs/adr/012-consolidation-and-active-forgetting.md). Key
   invariants: summaries are derived artifacts (not episode content — ADR-005

@@ -113,4 +113,17 @@ pub struct ExtractionMetrics {
     pub processing_time_ms: i64,
     /// Model identifier used for extraction.
     pub extraction_model: String,
+
+    /// Extracted facts the fact check rejected, which were not stored
+    /// (ADR-020). Metrics written before the check existed lack the key.
+    #[serde(default)]
+    pub rejected_facts: Vec<RejectedFact>,
+}
+
+/// A fact the check found no support for in the episode text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejectedFact {
+    pub subject: String,
+    pub predicate: String,
+    pub object: String,
 }

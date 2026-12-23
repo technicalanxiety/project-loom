@@ -524,6 +524,7 @@ export type EpisodeStage =
   | 'extract_entities'
   | 'resolve_entities'
   | 'extract_facts'
+  | 'check_facts'
   | 'write_facts'
   | 'supersede'
   | 'serving_state'

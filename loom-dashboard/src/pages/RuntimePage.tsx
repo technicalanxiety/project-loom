@@ -226,6 +226,7 @@ const STAGES: { key: EpisodeStage; label: string }[] = [
   { key: 'extract_entities', label: 'extract entities' },
   { key: 'resolve_entities', label: 'resolve entities' },
   { key: 'extract_facts', label: 'extract facts' },
+  { key: 'check_facts', label: 'check facts' },
   { key: 'write_facts', label: 'write facts' },
   { key: 'supersede', label: 'supersede' },
   { key: 'serving_state', label: 'serving state' },
