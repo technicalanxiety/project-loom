@@ -239,7 +239,8 @@ class SwapSampler:
 # ---------------------------------------------------------------------------
 
 def chat_body(model: str, system: str, user: str, schema_name: str, schema: dict,
-              think: bool, reasoning_off: str, max_tokens: int | None = None) -> dict:
+              think: bool, reasoning_off: str, max_tokens: int | None = None,
+              thinking_budget: int | None = None, reasoning_on: str | None = None) -> dict:
     """Request body as the engine builds it for the given thinking mode."""
     body = {
         "model": model,
@@ -256,6 +257,10 @@ def chat_body(model: str, system: str, user: str, schema_name: str, schema: dict
     }
     if think:
         body["max_tokens"] = THINKING_MAX_OUTPUT_TOKENS
+        if thinking_budget is not None:
+            body["thinking_budget"] = thinking_budget
+        if reasoning_on is not None:
+            body["reasoning_effort"] = reasoning_on
     else:
         body["max_tokens"] = MAX_OUTPUT_TOKENS
         body["temperature"] = NO_THINK_TEMPERATURE
@@ -287,6 +292,9 @@ def chat(target: dict, body: dict, timeout: float | None) -> dict:
                 if data == "[DONE]":
                     break
                 chunk = json.loads(data)
+                if chunk.get("error"):  # the server gave up mid-stream
+                    return {"ok": False, "error": f"stream error: {str(chunk['error'])[:300]}",
+                            "started_at": started_at, "secs": round(time.monotonic() - start, 1)}
                 usage = chunk.get("usage") or usage
                 for choice in chunk.get("choices") or []:
                     delta = choice.get("delta") or {}
@@ -305,7 +313,11 @@ def chat(target: dict, body: dict, timeout: float | None) -> dict:
                 "started_at": started_at, "secs": round(time.monotonic() - start, 1)}
 
     secs = time.monotonic() - start
-    text = "".join(content)
+    text, reasoning_text = "".join(content), "".join(reasoning)
+    # A grammar that covers the whole output leaves no room to think, and oMLX
+    # then streams the JSON itself as reasoning before repeating it as content.
+    if reasoning_text.strip() == text.strip():
+        reasoning_text = ""
     completion = usage.get("completion_tokens")
     gen_secs = secs - (first_token or 0)
     record = {
@@ -317,7 +329,7 @@ def chat(target: dict, body: dict, timeout: float | None) -> dict:
         "prompt_tokens": usage.get("prompt_tokens"),
         "completion_tokens": completion,
         "tok_per_s": round(completion / gen_secs, 1) if completion and gen_secs > 0 else None,
-        "reasoning_chars": len("".join(reasoning)),
+        "reasoning_chars": len(reasoning_text),
         "content_head": text[:300],
         "content_tail": text[-300:],
     }
@@ -358,13 +370,17 @@ def fact_prompt_names(parsed: dict | None) -> list[str]:
 def run_episode(target: dict, ep: dict, schemas: dict, prompts: dict, args) -> dict:
     url, model = target["url"], target["model"]
     ent = chat(target, chat_body(model, prompts["entity"], ep["content"], "entity_extraction",
-                              schemas["entity"], args.think, args.reasoning_off), args.timeout)
+                              schemas["entity"], args.think, args.reasoning_off,
+                              thinking_budget=args.thinking_budget,
+                              reasoning_on=args.reasoning_on), args.timeout)
     names = fact_prompt_names(ent.get("parsed"))
     if ent.get("ok"):
         system = prompts["fact"].replace(
             "{{ENTITY_NAMES}}", "\n".join(f"- {n}" for n in names) or "(none)")
         fact = chat(target, chat_body(model, system, ep["content"], "fact_extraction",
-                                   schemas["fact"], args.think, args.reasoning_off), args.timeout)
+                                   schemas["fact"], args.think, args.reasoning_off,
+                                   thinking_budget=args.thinking_budget,
+                                   reasoning_on=args.reasoning_on), args.timeout)
     else:
         fact = {"ok": False, "error": "skipped"}
     facts = (fact.get("parsed") or {}).get("facts", []) if isinstance(fact.get("parsed"), dict) else []
@@ -464,7 +480,9 @@ def smoke(target: dict, episode: dict, schemas: dict, args) -> bool:
 
     ent = chat(target, chat_body(model, (PROMPTS / "entity_extraction.txt").read_text(),
                               episode["content"], "entity_extraction", schemas["entity"],
-                              True, args.reasoning_off), args.timeout)
+                              True, args.reasoning_off,
+                              thinking_budget=args.thinking_budget,
+                              reasoning_on=args.reasoning_on), args.timeout)
     checks.append(("thinking on + schema: reasoning and valid JSON",
                    bool(ent.get("ok") and ent.get("reasoning_chars", 0) > 0),
                    f"finish={ent.get('finish')} reasoning_chars={ent.get('reasoning_chars')} "
@@ -539,6 +557,12 @@ def main() -> None:
                     help="Ollama server for --models and residency management ('' to skip)")
     ap.add_argument("--no-think", dest="think", action="store_false",
                     help="thinking off on extraction calls (the engine runs them thinking on)")
+    ap.add_argument("--thinking-budget", type=int,
+                    help="thinking_budget sent with thinking on (oMLX; its default under a "
+                         "grammar is 4096 tokens)")
+    ap.add_argument("--reasoning-on",
+                    help="reasoning_effort sent with thinking on (engine: not sent; Ollama's "
+                         "Qwen3.8 defaults to medium, oMLX's to low)")
     ap.add_argument("--reasoning-off", default="none",
                     help="reasoning_effort value sent with thinking off (engine: none)")
     ap.add_argument("--concurrency", type=int, default=1,

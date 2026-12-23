@@ -3,8 +3,8 @@
 ## Status
 
 Accepted. Amended 2026-12 (Apple Silicon tier, measured bake-off,
-classifier build) — see the amendment at the end, which supersedes the
-classification default below.
+classifier build), which supersedes the classification default below, and
+2026-12-23 (Ollama kept over oMLX). See the amendments at the end.
 
 ## Context
 
@@ -362,3 +362,35 @@ attempts on these episodes still hit it, with 67–76K characters of
 reasoning and no content. All three episodes completed within three
 attempts, so the ADR-007 retry is what recovers them. A further raise is
 not the next step; each truncated attempt already costs 13–20 minutes.
+
+## Amendment — 2026-12-23: Ollama stays the server, oMLX rejected
+
+**Context.** oMLX 0.8.8 (a macOS-native MLX server) was compared with
+Ollama on this Mac, each running its own build of Qwen3.8-27B: oMLX's
+`oQ4e-mtp` and Ollama's `qwen3.8-27b-32k`. Twelve episodes completed on
+both. Fifty storable facts per server were labelled blind.
+
+| | Ollama | oMLX |
+|---|---|---|
+| Time for the 12 episodes | 92 min | 71 min |
+| Tokens per second | 29.0 | 23.8 |
+| Storable facts | 283 | 127 |
+| Correct / vague / wrong | 39 / 6 / 5 | 44 / 5 / 1 |
+| Correct facts, scaled up | ~221 | ~112 |
+
+oMLX finished sooner because it wrote fewer tokens, not because it
+generated them faster.
+
+**Decision.** Ollama stays. A wrong fact can be caught after extraction; a
+missed one cannot. The fact check (ADR-020) caught about three quarters of
+Ollama's wrong facts and kept nearly all of the correct ones, which leaves
+about twice oMLX's correct facts at close to its accuracy.
+
+**Also against oMLX.** On one supersession case (React added, so Vite
+retired) its build was wrong 10 times out of 10, where Ollama's was right
+every time. Extraction needs `reasoning_parser` set in oMLX's model
+settings, or a JSON schema silently turns thinking off.
+
+**Not tested.** Two requests at once, and one episode a live capture
+interrupted. Neither would close a gap of this size in facts found. This
+settles the server only; the Qwen3.8 trial above keeps its own exit test.
