@@ -247,7 +247,11 @@ burned once by mocked tests passing while a prod migration was broken.
   ones supersede; at most 80 candidates, dated by their source episodes'
   `occurred_at` (fact `valid_from` is insert time), and a fact is never
   retired by one asserted earlier. The judge is biased toward leaving facts
-  alone, and its failure is logged without failing the episode.
+  alone, and its failure is logged without failing the episode. The user has
+  the final say ([ADR-021](docs/adr/021-user-review-of-supersessions.md)):
+  calls apply at once, the dashboard's Supersessions page restores or keeps
+  them, and a restored pair must never be retired again by the judge, so
+  every judge-driven supersession goes through `apply_supersessions`.
 - **Touching the fact check?** Re-read
   [ADR-020](docs/adr/020-fact-check-before-storage.md). Between extraction
   and storage, one schema-constrained call per 50 facts

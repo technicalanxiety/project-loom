@@ -13,6 +13,7 @@ import { IngestionDistributionPage } from './pages/IngestionDistributionPage';
 import { MetricsPage } from './pages/MetricsPage';
 import { ParserHealthPage } from './pages/ParserHealthPage';
 import { RuntimePage } from './pages/RuntimePage';
+import { SupersessionsPage } from './pages/SupersessionsPage';
 
 function App() {
   return (
@@ -41,6 +42,7 @@ function App() {
             <div className="nav-section">Operations</div>
             <NavLink to="/consolidation">Consolidation</NavLink>
             <NavLink to="/conflicts">Conflicts</NavLink>
+            <NavLink to="/supersessions">Supersessions</NavLink>
 
             <div className="nav-section">Insights</div>
             <NavLink to="/metrics">Metrics</NavLink>
@@ -63,6 +65,7 @@ function App() {
             <Route path="/entities/:id" element={<EntityDetailPage />} />
             <Route path="/consolidation" element={<ConsolidationPage />} />
             <Route path="/conflicts" element={<ConflictsPage />} />
+            <Route path="/supersessions" element={<SupersessionsPage />} />
             <Route path="/metrics" element={<MetricsPage />} />
             <Route path="/benchmarks" element={<BenchmarkPage />} />
             <Route path="/ingestion/parsers" element={<ParserHealthPage />} />

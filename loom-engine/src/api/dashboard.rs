@@ -21,6 +21,7 @@ use tokio_stream::{wrappers::IntervalStream, StreamExt as _};
 use uuid::Uuid;
 
 use crate::api::mcp::AppState;
+use crate::db::supersession_review::{self, ReviewError, SupersessionReview};
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -1185,6 +1186,83 @@ pub async fn handle_conflicts(
         .collect();
 
     Ok(Json(conflicts))
+}
+
+// ---------------------------------------------------------------------------
+// GET /dashboard/api/supersessions, POST /dashboard/api/supersessions/decide
+// ---------------------------------------------------------------------------
+
+/// Supersessions for the user to review (ADR-021).
+pub async fn handle_supersessions(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<SupersessionReview>>, DashboardError> {
+    Ok(Json(
+        supersession_review::list_supersessions(&state.pools.online).await?,
+    ))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DecideSupersessionRequest {
+    pub namespace: String,
+    pub old_fact_id: Uuid,
+    pub new_fact_id: Uuid,
+    pub decision: supersession_review::Decision,
+}
+
+/// Restore a superseded fact, or confirm that it is superseded.
+pub async fn handle_decide_supersession(
+    State(state): State<AppState>,
+    Json(req): Json<DecideSupersessionRequest>,
+) -> Result<Json<DecideSupersessionRequest>, DashboardError> {
+    supersession_review::decide(
+        &state.pools.online,
+        &req.namespace,
+        req.old_fact_id,
+        req.new_fact_id,
+        req.decision,
+    )
+    .await
+    .map_err(|e| match e {
+        ReviewError::NotFound => DashboardError::NotFound,
+        ReviewError::Stale => DashboardError::Conflict(e.to_string()),
+        ReviewError::Sqlx(_) => DashboardError::Database(e.to_string()),
+    })?;
+    Ok(Json(req))
+}
+
+// ---------------------------------------------------------------------------
+// GET /dashboard/api/episodes/{id}
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct EpisodeText {
+    pub id: Uuid,
+    pub source: String,
+    pub occurred_at: DateTime<Utc>,
+    pub content: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EpisodeParams {
+    pub namespace: String,
+}
+
+/// An episode's verbatim text, to check a fact against its source.
+pub async fn handle_episode(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Query(params): Query<EpisodeParams>,
+) -> Result<Json<EpisodeText>, DashboardError> {
+    sqlx::query_as(
+        "SELECT id, source, occurred_at, content FROM loom_episodes
+         WHERE id = $1 AND namespace = $2 AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .bind(&params.namespace)
+    .fetch_optional(&state.pools.online)
+    .await?
+    .map(Json)
+    .ok_or(DashboardError::NotFound)
 }
 
 // ---------------------------------------------------------------------------

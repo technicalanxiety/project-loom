@@ -3,7 +3,8 @@
 ## Status
 
 Accepted (2026-12-20). Supersedes the predicate registry (migrations 003,
-004, 012, 013, 021) and the "Supersession" section of ADR-012.
+004, 012, 013, 021) and the "Supersession" section of ADR-012. The user can
+overrule the judge since ADR-021.
 
 ## Context
 

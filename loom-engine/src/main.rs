@@ -225,6 +225,14 @@ async fn main() {
         .route("/dashboard/api/facts", get(dashboard::handle_facts))
         .route("/dashboard/api/conflicts", get(dashboard::handle_conflicts))
         .route(
+            "/dashboard/api/supersessions",
+            get(dashboard::handle_supersessions),
+        )
+        .route(
+            "/dashboard/api/supersessions/decide",
+            post(dashboard::handle_decide_supersession),
+        )
+        .route(
             "/dashboard/api/metrics/retrieval",
             get(dashboard::handle_metrics_retrieval),
         )
@@ -270,7 +278,7 @@ async fn main() {
         )
         .route(
             "/dashboard/api/episodes/{id}",
-            delete(dashboard::handle_forget_episode),
+            get(dashboard::handle_episode).delete(dashboard::handle_forget_episode),
         )
         .route(
             "/dashboard/api/facts/{id}",

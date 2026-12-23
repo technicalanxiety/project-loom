@@ -14,4 +14,5 @@ pub mod procedures;
 pub mod reextract;
 pub mod scheduler_runs;
 pub mod snapshots;
+pub mod supersession_review;
 pub mod traverse;

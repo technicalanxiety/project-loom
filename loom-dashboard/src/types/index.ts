@@ -576,3 +576,41 @@ export interface TelemetrySnapshot {
   // In-flight episodes, oldest first
   active_episodes: ActiveEpisode[];
 }
+
+// ---------------------------------------------------------------------------
+// Supersession review (ADR-021)
+// ---------------------------------------------------------------------------
+
+export type SupersessionDecision = 'kept' | 'restored';
+
+/** A retired fact, the fact that retired it, and what the user decided. */
+export interface SupersessionReview {
+  namespace: string;
+  old_fact_id: string;
+  old_subject: string;
+  old_predicate: string;
+  old_object: string;
+  old_asserted_at: string;
+  old_episodes: string[];
+  new_fact_id: string;
+  new_subject: string;
+  new_predicate: string;
+  new_object: string;
+  new_asserted_at: string;
+  new_episodes: string[];
+  decision: SupersessionDecision | null;
+}
+
+export interface DecideSupersessionRequest {
+  namespace: string;
+  old_fact_id: string;
+  new_fact_id: string;
+  decision: SupersessionDecision;
+}
+
+export interface EpisodeText {
+  id: string;
+  source: string;
+  occurred_at: string;
+  content: string;
+}

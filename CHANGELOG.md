@@ -63,6 +63,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Supersessions page: review the facts Loom retired, with the source text
+  behind each, and restore the ones that are still true (ADR-021). The judge
+  can't retire a restored fact again for the same new fact, and decisions
+  survive a re-extract. Migration 033.
 - Extracted facts are checked against their episode before they are stored
   (ADR-020): one schema-constrained call per 50 facts
   (`prompts/fact_check.txt`), and facts the text does not support are

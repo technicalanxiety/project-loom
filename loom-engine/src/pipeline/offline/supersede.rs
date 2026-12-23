@@ -6,6 +6,8 @@
 //! `valid_from`, `superseded_by` points at the new fact, `evidence_status`
 //! becomes `'superseded'`, and summaries citing it are invalidated.
 //!
+//! The user has the final say (ADR-021): a pair they overruled is skipped.
+//!
 //! The judge errs toward leaving facts alone: a wrong supersession hides a
 //! fact that is still true, a missed one costs little. A failed call is
 //! logged and the episode carries on.
@@ -21,6 +23,7 @@ use uuid::Uuid;
 use crate::config::LlmConfig;
 use crate::db::entities;
 use crate::db::facts::{self, FactError};
+use crate::db::supersession_review;
 use crate::llm::client::{LlmClient, Thinking};
 use crate::llm::extraction::sanitize_schema_for_ollama;
 
@@ -245,12 +248,22 @@ pub fn supersessions_from_response(
     out
 }
 
-/// Retire each superseded fact and invalidate the summaries that cite it.
+/// Retire each superseded fact and invalidate the summaries that cite it,
+/// skipping pairs the user has overruled. Returns the number retired.
 pub async fn apply_supersessions(
     pool: &PgPool,
     supersessions: &[Supersession],
 ) -> Result<usize, SupersedeError> {
+    let mut applied = 0;
     for s in supersessions {
+        if supersession_review::is_overruled(pool, s.old_fact_id, s.new_fact_id).await? {
+            tracing::info!(
+                old_fact_id = %s.old_fact_id,
+                new_fact_id = %s.new_fact_id,
+                "supersession skipped: the user restored this fact before"
+            );
+            continue;
+        }
         facts::supersede_fact_at(pool, s.old_fact_id, s.new_fact_id, s.valid_until).await?;
         if let Err(e) = entities::invalidate_summaries_by_fact(pool, s.old_fact_id).await {
             tracing::warn!(
@@ -264,8 +277,9 @@ pub async fn apply_supersessions(
             new_fact_id = %s.new_fact_id,
             "fact superseded"
         );
+        applied += 1;
     }
-    Ok(supersessions.len())
+    Ok(applied)
 }
 
 /// Judge and apply supersessions for one episode's facts.

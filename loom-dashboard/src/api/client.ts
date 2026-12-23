@@ -14,8 +14,10 @@ import type {
   CompilationSummary,
   ConflictSummary,
   ConsolidationHealthResponse,
+  DecideSupersessionRequest,
   EntityDetail,
   EntitySummary,
+  EpisodeText,
   ExtractionMetrics,
   FactSummary,
   ForgetReport,
@@ -30,6 +32,7 @@ import type {
   ResolveConflictResponse,
   RetrievalMetrics,
   SeedSummary,
+  SupersessionReview,
 } from '../types';
 
 const BASE_URL = '/dashboard/api';
@@ -161,6 +164,16 @@ export async function getConflicts(): Promise<ConflictSummary[]> {
   return fetchJson<ConflictSummary[]>('/conflicts');
 }
 
+/** Fetch supersessions for review, newest first. */
+export async function getSupersessions(): Promise<SupersessionReview[]> {
+  return fetchJson<SupersessionReview[]>('/supersessions');
+}
+
+/** Fetch an episode's verbatim text. */
+export async function getEpisode(id: string, namespace: string): Promise<EpisodeText> {
+  return fetchJson<EpisodeText>(`/episodes/${encodeURIComponent(id)}${qs({ namespace })}`);
+}
+
 /** Fetch retrieval quality metrics. */
 export async function getRetrievalMetrics(): Promise<RetrievalMetrics> {
   return fetchJson<RetrievalMetrics>('/metrics/retrieval');
@@ -201,6 +214,13 @@ export async function resolveConflict(
   request: ResolveConflictRequest,
 ): Promise<ResolveConflictResponse> {
   return postJson<ResolveConflictResponse>(`/conflicts/${encodeURIComponent(id)}/resolve`, request);
+}
+
+/** Restore a superseded fact, or confirm that it is superseded. */
+export async function decideSupersession(
+  request: DecideSupersessionRequest,
+): Promise<DecideSupersessionRequest> {
+  return postJson<DecideSupersessionRequest>('/supersessions/decide', request);
 }
 
 /**
