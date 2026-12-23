@@ -138,6 +138,67 @@ If Ollama opens at login before the agent has run, it starts without the
 variable. Quit and reopen it once after login, or remove Ollama from Login
 Items and start it after the agent.
 
+## Headless Mac
+
+`ollama/headless-mac.sh` runs Ollama as a system service, so a Mac can serve
+models with nobody logged in. It also lets external drives mount before login
+and keeps the Mac awake on AC power. It replaces the keep-alive setup above:
+the service sets `OLLAMA_KEEP_ALIVE` itself, and login agents don't run
+without a login.
+
+See what the Mac is missing (read-only):
+
+```bash
+ollama/headless-mac.sh check
+```
+
+Preview the changes, using the model folder Ollama uses today:
+
+```bash
+ollama/headless-mac.sh install --models /path/to/ollama/models --dry-run
+```
+
+Then turn off Ollama's launch at login, quit the app, and install:
+
+```bash
+sudo ollama/headless-mac.sh install --models /path/to/ollama/models
+```
+
+`sudo ollama/headless-mac.sh uninstall` removes the service and restores the
+previous settings.
+
+- **FileVault.** With FileVault on, nothing starts after a reboot until the
+  disk is unlocked. On macOS 26 and later, `ssh user@mac` with the account
+  password unlocks it (`man apple_ssh_and_filevault`); SSH keys don't work
+  until then. For a planned reboot, `sudo fdesetup authrestart` skips the
+  unlock once. After a power cut, someone has to unlock it.
+- **External model drive.** macOS may block a service from an external drive.
+  If the log (`~/.ollama/logs/headless.log`) says "operation not permitted",
+  give the `ollama` binary Full Disk Access.
+- **Updates.** The desktop app no longer runs, so it no longer updates
+  itself. Update the app by hand, then rerun `install`.
+
+### Loom on another host
+
+Ollama has no authentication, so the service listens on 127.0.0.1 only. A
+Loom host reaches it through an SSH tunnel, which also encrypts the traffic.
+On the Mac, limit that host's key to this one port in
+`~/.ssh/authorized_keys`:
+
+```text
+restrict,port-forwarding,permitopen="127.0.0.1:11434" ssh-ed25519 AAAA... loom-host
+```
+
+On a Linux Loom host, bind the tunnel to Docker's bridge address, so
+`OLLAMA_URL=http://host.docker.internal:11434` works unchanged:
+
+```bash
+ssh -N -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes -L 172.17.0.1:11434:127.0.0.1:11434 user@mac
+```
+
+Run it as a systemd service with `Restart=always`. The tunnel setup has not
+been tested yet.
+
 ## Verify
 
 Run `ollama ps` after a few episodes have been processed and a query has

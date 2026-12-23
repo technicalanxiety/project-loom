@@ -63,6 +63,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `ollama/headless-mac.sh` runs Ollama as a LaunchDaemon, so a Mac can serve
+  models with nobody logged in. It has a read-only `check`, a `--dry-run` and
+  an `uninstall` that restores the previous settings.
 - `EXTRACTION_TIMEOUT_SECS` (default 300; 0 disables it) sets the timeout
   of extraction (thinking) calls; other LLM calls keep the fixed 300 s.
   Extraction calls no longer send temperature or top_p, so each model's
