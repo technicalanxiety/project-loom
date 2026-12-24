@@ -15,6 +15,8 @@ A fact is unsupported when:
 - the relationship runs the other way round;
 - the relationship is real but belongs to a different subject or object;
 - the predicate claims something else than the text says, such as owning, containing, creating or using;
+- the object only fills the field: the predicate already says everything the text says, and the text does not say it about that object. When the text says "Qwen can't finish within the 300 s timeout on hard episodes", then "Qwen | cannot_finish_within_300s_timeout_on_hard_episodes | Gemma" is unsupported, even though the quote matches the predicate, and "Qwen | times_out_on_hard_episodes_under | 300 s timeout" is supported;
+- the text limits the statement to certain cases, times or versions, and the fact leaves the limit out, so that it claims more than the text does;
 - the text presents it as hypothetical, rejected, an example or a figure of speech, or as something that used to be true, while the fact states it as current.
 
 Judge only from the text, not from what you know. Wording does not have to match: a loose or uninteresting predicate is still supported if the relationship is real.

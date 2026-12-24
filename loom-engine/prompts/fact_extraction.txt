@@ -19,8 +19,15 @@ The following entities have been extracted from this episode. Subject and object
    - "valid_from": When the relationship became valid (ISO 8601 format).
    - "valid_until": When the relationship stopped being valid (ISO 8601 format, e.g., for migrations or replacements).
    - Omit temporal_markers entirely if no time information is present.
-5. Each fact must have non-empty subject, predicate, and object fields.
-6. Do not extract duplicate facts. Each unique (subject, predicate, object) triple should appear only once.
+5. **Object**: The object is the specific, named thing the predicate acts on, and the text must say so. Read the fact as a sentence: subject, predicate, object. It must state what the text states, and it must need the object to do so. If the statement is about the subject alone, or its only candidate object is a vague group ("hard episodes", "some users", "large files"), there is no fact: skip it. Never add an entity just to fill the field.
+6. **Conditions**: If the text limits a statement to certain cases, times or versions, keep the limit in the predicate. If it does not fit there, skip the fact rather than state it as always true.
+7. Do not extract duplicate facts. Each unique (subject, predicate, object) triple should appear only once.
+
+Example for rules 5 and 6. The text says "Qwen can't finish within the 300 s timeout on hard episodes", in a comparison of Qwen and Gemma:
+- Right: `Qwen | times_out_on_hard_episodes_under | 300 s timeout`
+- Wrong: `Qwen | cannot_finish_within_300s_timeout_on_hard_episodes | Gemma` (the text says nothing about Gemma here; it only fills the field)
+- Wrong: `Qwen | times_out_under | 300 s timeout` (reads as always true)
+- Wrong: `Qwen | times_out_under_300s_timeout_on | hard episodes` (a vague group, not a named thing)
 
 ## Only Extract What the Text Asserts
 

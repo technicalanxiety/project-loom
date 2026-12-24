@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Facts need a real object: the extraction prompt skips statements about one
+  entity instead of filling the object with an unrelated one, and keeps the
+  text's conditions in the predicate. The fact check drops facts whose object
+  is filler or whose condition is missing (ADR-019 and ADR-020 amendments).
+  Existing facts are unchanged until re-extracted.
 - The thinking (extraction) output cap is 20,480 tokens, up from 12,288,
   and the trial extraction model is `qwen3.8-27b-32k`
   (`ollama/Modelfile.qwen3.8-27b-32k`), replacing the 24K build so prompt

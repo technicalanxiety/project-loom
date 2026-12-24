@@ -241,7 +241,10 @@ burned once by mocked tests passing while a prod migration was broken.
   [ADR-019](docs/adr/019-open-predicates-and-judged-supersession.md).
   There is no predicate registry: the extractor writes its own specific
   snake_case predicates, and nothing may validate or map them against a
-  vocabulary. After each episode's facts are written, one
+  vocabulary. The object must be one the fact needs: a statement with no
+  clear object is skipped, never padded, and conditions stay in the
+  predicate. Padding comes in bursts, so judge prompt changes on repeated
+  runs with shuffled entity names. After each episode's facts are written, one
   schema-constrained call (`prompts/supersession.txt`, `EXTRACTION_MODEL`,
   `Thinking::Off`) judges which current facts sharing an entity the new
   ones supersede; at most 80 candidates, dated by their source episodes'

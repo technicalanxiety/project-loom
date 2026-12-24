@@ -4,7 +4,8 @@
 
 Accepted (2026-12-20). Supersedes the predicate registry (migrations 003,
 004, 012, 013, 021) and the "Supersession" section of ADR-012. The user can
-overrule the judge since ADR-021.
+overrule the judge since ADR-021. Amended 2026-12-24: the object must be
+needed (see the end).
 
 ## Context
 
@@ -156,3 +157,43 @@ headline `precision` column (answer mentions) is unaffected.
 - Entity duplicates within a namespace (`Loom`, `Project Loom`) are not a
   predicate problem; they are merged with `loom_merge_entities` under
   ADR-015.
+
+## Amendment 2026-12-24: no filler objects
+
+With open predicates, a statement about one entity could be written whole
+into the predicate, and the required object filled with whatever was near:
+`Qwen3.8 | cannot_finish_within_300s_timeout_on_hard_episodes | gemma4`.
+True up to the last word, and in the graph an edge between two things the
+text never related. That fact retired a correct one before the user
+restored it.
+
+An optional object was considered and rejected. A statement without a clear
+object has no relationship to record; its text stays searchable as a passage
+(ADR-017). The fact prompt now says:
+
+- **Object.** The specific, named thing the predicate acts on. The fact must
+  need it to say what the text says. A statement about the subject alone, or
+  about a vague group ("hard episodes"), is skipped.
+- **Conditions.** A limit in the text stays in the predicate; if it does not
+  fit, the fact is skipped rather than stated as always true:
+  `Qwen3.8 | times_out_on_hard_episodes_under | 300 s timeout`.
+
+Three episodes that had padded heavily, three runs per prompt, entity names
+shuffled as the engine's `HashMap` does, labelled blind by one judge
+(Claude):
+
+| Facts | Old prompt | New prompt |
+|---|---|---|
+| Good | 78 | 68 |
+| Padded | 20 | 1 |
+| Wrong otherwise | 10 | 2 |
+| Arguable | 16 | 4 |
+
+Padding comes in bursts: all 20 came from 3 of the 9 old-prompt runs, so a
+single run per prompt cannot measure it. The condition rule is less proven:
+facts missing their condition went from 11 to 5 over six episodes run once,
+mostly in one episode. ADR-020 has the matching fact-check rules.
+
+Not addressed: facts credited to the wrong person because a transcript only
+says "Human". Existing padded facts stay until their episode is
+re-extracted.

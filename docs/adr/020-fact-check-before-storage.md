@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted (2026-12-23).
+Accepted (2026-12-23). Amended 2026-12-24: filler objects and dropped
+conditions (see the end).
 
 ## Context
 
@@ -103,3 +104,21 @@ FROM loom_episodes e, jsonb_array_elements(e.extraction_metrics->'rejected_facts
 WHERE e.deleted_at IS NULL
 ORDER BY e.processing_last_attempt DESC;
 ```
+
+## Amendment 2026-12-24: filler objects and dropped conditions
+
+The check passed facts whose object only filled the field (ADR-019
+amendment), because the quote matched the predicate. `prompts/fact_check.txt`
+gains two reasons for `unsupported`: the text does not say the predicate
+about that object, and the fact leaves out a limit the text states.
+
+| Facts dropped | Old check | New check |
+|---|---|---|
+| Padded, stored facts of 7 episodes | 11 of 25 | 20 of 25 |
+| Padded, repeat runs of the old extraction prompt | 0 of 20 | 14 of 20 |
+| Good, stored facts of the same 7 episodes | 0 of 71 | 1 of 71 |
+| Good, on the 98 bake-off facts labelled correct | 2 of 98 | 3 of 98 |
+
+The condition rule has not been seen to work here: the check dropped neither
+of the 2 stored facts missing a condition, nor any of 5 from the new
+extraction prompt. The extraction prompt is what reduces those.
