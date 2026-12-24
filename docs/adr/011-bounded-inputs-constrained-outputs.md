@@ -264,15 +264,18 @@ showed up as 300 s timeouts (ADR-009 amendment has the measurements):
   budget on reasoning before any JSON. `build_ollama_chat_body` sends
   `reasoning_effort: "none"` for `Thinking::Off` calls. Azure requests
   are unchanged. Extraction has since moved to `Thinking::On` with a
-  12,288-token cap (ADR-009 amendment, 2026-12-18).
+  12,288-token cap (ADR-009 amendment, 2026-12-18), raised to 20,480
+  on 2026-12-22.
 
 Two bounds turn what is left into fast, named failures:
 
-- **Output cap.** Chat requests send `max_tokens: 4096` (12,288 with
+- **Output cap.** Chat requests send `max_tokens: 4096` (20,480 with
   thinking on). A
   response that stops with `finish_reason = "length"` fails with
-  `LlmError::OutputTruncated` ("likely a generation loop") instead of
-  passing truncated JSON to the parser or running into the timeout.
+  `LlmError::OutputTruncated` instead of passing truncated JSON to the
+  parser or running into the timeout. The error reports how many
+  characters of reasoning and of content came back, which tells a loop
+  (repeated content) from reasoning that never reached the answer.
 - **Timeouts are not retried in-client.** The same prompt on the same
   model times out again; retrying tripled the time a poison episode
   held the worker. ADR-007's backoff owns the retry. `LlmError::Http`

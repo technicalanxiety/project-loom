@@ -85,17 +85,7 @@ pub fn compute_extraction_metrics(
     let extracted = resolution_results.len() as i32;
 
     // Fact counts from the orchestration result.
-    let (facts_extracted, canonical_predicate, custom_predicate) = match fact_result {
-        Some(fr) => {
-            let pv = fr.predicate_validation.as_ref();
-            (
-                fr.inserted_count as i32,
-                pv.map_or(0, |v| v.canonical_count as i32),
-                pv.map_or(0, |v| v.custom_count as i32),
-            )
-        }
-        None => (0, 0, 0),
-    };
+    let facts_extracted = fact_result.map_or(0, |fr| fr.inserted_count as i32);
 
     // Evidence strength counts.
     let mut explicit: i32 = 0;
@@ -117,12 +107,11 @@ pub fn compute_extraction_metrics(
         new,
         conflict_flagged: conflict_count,
         facts_extracted,
-        canonical_predicate,
-        custom_predicate,
         explicit,
         implied,
         processing_time_ms,
         extraction_model: extraction_model.to_string(),
+        rejected_facts: fact_result.map_or_else(Vec::new, |fr| fr.rejected_facts.clone()),
     };
 
     tracing::info!(
@@ -133,8 +122,6 @@ pub fn compute_extraction_metrics(
         new_entities = new,
         conflict_flagged = conflict_count,
         facts_extracted,
-        canonical_predicates = canonical_predicate,
-        custom_predicates = custom_predicate,
         explicit_evidence = explicit,
         implied_evidence = implied,
         processing_time_ms,
@@ -964,7 +951,6 @@ pub async fn archive_stale_facts(pool: &PgPool) -> Result<u64, StateError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::offline::extract::PredicateValidationResult;
     use crate::types::entity::ResolutionResult;
 
     #[test]
@@ -992,8 +978,6 @@ mod tests {
         assert_eq!(metrics.new, 0);
         assert_eq!(metrics.conflict_flagged, 0);
         assert_eq!(metrics.facts_extracted, 0);
-        assert_eq!(metrics.canonical_predicate, 0);
-        assert_eq!(metrics.custom_predicate, 0);
         assert_eq!(metrics.explicit, 0);
         assert_eq!(metrics.implied, 0);
         assert_eq!(metrics.processing_time_ms, 100);
@@ -1046,12 +1030,9 @@ mod tests {
         let fact_result = FactOrchestrationResult {
             inserted_count: 5,
             skipped_count: 1,
+            rejected_facts: vec![],
             inserted_fact_ids: vec![uuid::Uuid::new_v4(); 5],
             created_fact_ids: vec![],
-            predicate_validation: Some(PredicateValidationResult {
-                canonical_count: 3,
-                custom_count: 2,
-            }),
             superseded_count: 1,
             model: "gemma4:26b".to_string(),
             valid_extracted_facts: vec![],
@@ -1069,8 +1050,6 @@ mod tests {
             compute_extraction_metrics(&[], 0, Some(&fact_result), &evidence, 500, "gemma4:26b");
 
         assert_eq!(metrics.facts_extracted, 5);
-        assert_eq!(metrics.canonical_predicate, 3);
-        assert_eq!(metrics.custom_predicate, 2);
         assert_eq!(metrics.explicit, 3);
         assert_eq!(metrics.implied, 1);
         assert_eq!(metrics.processing_time_ms, 500);

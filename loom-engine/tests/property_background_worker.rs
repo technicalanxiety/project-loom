@@ -11,7 +11,6 @@
 use proptest::prelude::*;
 use uuid::Uuid;
 
-use loom_engine::pipeline::offline::extract::PredicateValidationResult;
 use loom_engine::pipeline::offline::state::compute_extraction_metrics;
 use loom_engine::types::entity::ResolutionResult;
 use loom_engine::types::mcp::{LearnResponse, ThinkResponse};
@@ -231,7 +230,7 @@ mod async_ingestion_pipeline_separation {
 /// For any processed episode, the extraction_metrics JSONB must contain
 /// all required fields: extracted, resolved_exact, resolved_alias,
 /// resolved_semantic, new, conflict_flagged, facts_extracted,
-/// canonical_predicate, custom_predicate, explicit, implied,
+/// explicit, implied,
 /// processing_time_ms, extraction_model.
 mod extraction_metrics_completeness {
     use super::*;
@@ -246,8 +245,6 @@ mod extraction_metrics_completeness {
         "new",
         "conflict_flagged",
         "facts_extracted",
-        "canonical_predicate",
-        "custom_predicate",
         "explicit",
         "implied",
         "processing_time_ms",
@@ -264,8 +261,6 @@ mod extraction_metrics_completeness {
             entity_count in 0usize..=20,
             conflict_count in 0i32..=5,
             fact_count in 0usize..=30,
-            canonical in 0usize..=15,
-            custom in 0usize..=15,
             evidence_values in prop::collection::vec(evidence_strength(), 0..=30),
             processing_time_ms in 0i64..=60_000,
             model in model_name(),
@@ -291,12 +286,9 @@ mod extraction_metrics_completeness {
                 Some(FactOrchestrationResult {
                     inserted_count: fact_count,
                     skipped_count: 0,
+                    rejected_facts: vec![],
                     inserted_fact_ids: (0..fact_count).map(|_| Uuid::new_v4()).collect(),
                     created_fact_ids: vec![],
-                    predicate_validation: Some(PredicateValidationResult {
-                        canonical_count: canonical,
-                        custom_count: custom,
-                    }),
                     superseded_count: 0,
                     model: model.clone(),
                     valid_extracted_facts: vec![],

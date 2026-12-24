@@ -44,10 +44,19 @@ pub enum LlmError {
 
     /// Generation stopped at the output cap (`finish_reason: length`):
     /// [`MAX_OUTPUT_TOKENS`], or [`THINKING_MAX_OUTPUT_TOKENS`] with
-    /// thinking on. The JSON is cut off, and no call legitimately needs this
-    /// much output, so the model was almost certainly looping.
-    #[error("output hit the token cap — likely a generation loop")]
-    OutputTruncated,
+    /// thinking on. The JSON is cut off. The counts tell a loop apart from
+    /// reasoning that ran long: all reasoning and no content means the model
+    /// never got to the answer.
+    #[error(
+        "output hit the token cap ({reasoning_chars} reasoning chars, \
+         {content_chars} content chars)"
+    )]
+    OutputTruncated {
+        /// Characters of reasoning returned before the cap.
+        reasoning_chars: usize,
+        /// Characters of answer content returned before the cap.
+        content_chars: usize,
+    },
 
     /// All retry attempts (including fallback) were exhausted.
     #[error("all retries exhausted: {0}")]
@@ -81,10 +90,13 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_OUTPUT_TOKENS: u32 = 4096;
 
 /// Output cap for calls with [`Thinking::On`], where the reasoning counts
-/// toward it. Extraction with thinking used up to ~7.2K tokens on gemma4
-/// and ~8.4K on Qwen3.8 in testing; the cap ends a runaway with a named
+/// toward it. Qwen3.8 typically uses 6–10K tokens, but on episodes with 50+
+/// entities it drafts and re-checks the whole fact list in its reasoning,
+/// and some samples need more than 12K before the JSON starts. Prompt plus
+/// cap must fit the model's context: the 32K Qwen build leaves room for this
+/// on top of a ~12K-token prompt. The cap still ends a runaway with a named
 /// error whether or not a timeout is set.
-const THINKING_MAX_OUTPUT_TOKENS: u32 = 12_288;
+const THINKING_MAX_OUTPUT_TOKENS: u32 = 20_480;
 
 /// Whether a thinking model (gemma4, Qwen3.x) reasons before answering an
 /// Ollama chat call. Models that don't think ignore it, and the Azure
@@ -639,7 +651,15 @@ fn parse_chat_response(resp: &serde_json::Value) -> Result<serde_json::Value, Ll
         .and_then(|r| r.as_str())
         == Some("length")
     {
-        return Err(LlmError::OutputTruncated);
+        let chars = |field: &str| {
+            resp.pointer(&format!("/choices/0/message/{field}"))
+                .and_then(|v| v.as_str())
+                .map_or(0, |s| s.chars().count())
+        };
+        return Err(LlmError::OutputTruncated {
+            reasoning_chars: chars("reasoning").max(chars("reasoning_content")),
+            content_chars: chars("content"),
+        });
     }
 
     let content = resp
@@ -808,11 +828,20 @@ mod tests {
         let resp = json!({
             "choices": [{
                 "finish_reason": "length",
-                "message": { "content": "{\"entities\": [{\"name\": \"Jarvis\", \"aliases\": [\"a\", \"a\"," }
+                "message": {
+                    "reasoning": "Let me list the entities.",
+                    "content": "{\"entities\": [{\"name\": \"Jarvis\","
+                }
             }]
         });
         let err = parse_chat_response(&resp).unwrap_err();
-        assert!(matches!(err, LlmError::OutputTruncated));
+        assert!(matches!(
+            err,
+            LlmError::OutputTruncated {
+                reasoning_chars: 25,
+                content_chars: 32
+            }
+        ));
     }
 
     #[test]

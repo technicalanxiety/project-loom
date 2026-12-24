@@ -3,7 +3,8 @@
 ## Status
 
 Accepted. Amended 2026-12 (scheduling, synthesis model, cluster rotation,
-labelled citations, schema-constrained synthesis).
+labelled citations, schema-constrained synthesis) and 2026-12-20 (a summary's
+sources are the facts it cites; supersession moved to ADR-019).
 
 ## Context
 
@@ -38,8 +39,8 @@ configurable schedule (default: nightly at 02:00 per namespace).
 
 1. **Cluster identification.** For each namespace, query entities with
    ≥ `consolidation_min_cluster` stable, non-superseded facts older than 48
-   hours. An entity whose eligible facts are all cited by one active summary
-   is skipped; it returns when it gains a fact or that summary is invalidated.
+   hours. An entity whose eligible facts were all in the cluster of one active
+   summary is skipped; it returns when it gains a fact or that summary is invalidated.
    Cap at 20 entities per run to bound LLM load; because summarized entities
    drop out, the cap rotates through the backlog instead of re-synthesizing
    the same 20 each night. Entities never attempted come first, then the
@@ -62,11 +63,14 @@ configurable schedule (default: nightly at 02:00 per namespace).
 3. **Hallucination guard.** After synthesis, every fact label cited in the
    coverage map is checked against the cluster's labels. Any label not in the
    cluster causes the summary to be rejected with
-   `ConsolidationError::HallucinatedFactReference`. The map must also cite
-   every fact in the cluster; any left out cause rejection with
-   `ConsolidationError::UncitedClusterFacts`, because the stored summary's
-   `source_facts` is the whole cluster and recall suppresses all of them when
-   the summary is admitted. Either way the run moves to the next cluster, and
+   `ConsolidationError::HallucinatedFactReference`, and a map that cites no
+   fact with `ConsolidationError::NoCitedFacts`. Facts the map leaves out do
+   not reject the summary: only cited facts become its `source_facts`, the
+   set recall suppresses when the summary is admitted, so an uncited fact
+   stays visible on its own. Until 2026-12-20 any uncited fact rejected the
+   whole summary, and large clusters (32 and 106 facts) failed every night
+   because the model dropped one or five citations. On rejection the run
+   moves to the next cluster, and
    its `loom_consolidation_log` row records the number of failed clusters and
    the first failure's reason in `error_detail` (status `failed`), shown on
    the dashboard's Consolidation page. The guard checks citations, not the paragraph: the model
@@ -76,16 +80,18 @@ configurable schedule (default: nightly at 02:00 per namespace).
 4. **Storage.** Accepted summaries are inserted into `loom_summaries`
    after the entity's previous active summary, if any, is invalidated, so an
    entity has at most one active summary. They are stored
-   (migration 018) with full provenance: `source_facts` UUID array,
+   (migration 018) with full provenance: `source_facts` UUID array (the
+   cited facts), `cluster_facts` (every fact in the cluster, migration 031;
+   cluster selection treats an entity as covered while its eligible facts
+   are all in one active summary's `cluster_facts`),
    `synthesis_model`, `synthesis_prompt_ver`, `contains_sole_source` flag, and
    `invalidated_at` (null until a source fact is superseded). A companion
    `loom_summary_state` table carries the 768-dimensional embedding (from the
    configured embedding model, computed before anything is written) and
    access tracking for warm-tier retrieval.
 
-5. **Invalidation.** When a source fact is superseded during online
-   extraction (only facts on single-valued predicates are ever superseded;
-   see "Supersession" below), any `loom_summaries` row that references that fact's UUID in
+5. **Invalidation.** When a source fact is superseded during offline
+   extraction (see "Supersession" below), any `loom_summaries` row that references that fact's UUID in
    its `source_facts` array has `invalidated_at` stamped. Invalidated summaries
    are excluded from retrieval but retained for the TTL window (default 30
    days) before pruning phase soft-deletes them.
@@ -118,14 +124,13 @@ exercised against real Postgres in `tests/memory_lifecycle.rs`.
 
 ### Supersession
 
-A new fact retires an existing current fact with the same subject and
-predicate only when the predicate is single-valued
-(`loom_predicates.single_valued`, migration 021). The column defaults to
-`false`, and predicates outside the registry (extractor-invented custom
-predicates) are treated as many-valued. A missed supersession can be
-corrected later; a wrong one hides a fact that is still true. Facts produced
-by the same extraction never supersede each other. Migration 021 also
-restored facts that the earlier any-predicate rule had retired.
+Superseded by ADR-019 (2026-12-20): after each episode, the extraction
+model judges which existing facts the new ones make no longer true. The
+single-valued predicate rule this section described (migration 021) never
+fired on live data and went with the predicate registry. What carries over:
+a missed supersession can be corrected later, a wrong one hides a fact that
+is still true, and facts produced by the same extraction never supersede
+each other.
 
 ### Entity and fact identity
 
@@ -325,7 +330,7 @@ model also keeps a single model resident (ADR-009 amendment).
 - Stale procedures and ancient unresolved conflicts are automatically removed,
   keeping the hot tier free of useless weight.
 - The hallucination guard ensures every citation in a summary points at a fact
-  in its cluster and that no cluster fact goes uncited. It does not verify the
+  in its cluster, and only cited facts are suppressed by it. It does not verify the
   paragraph against those facts.
 - All consolidation activity is auditable: `loom_consolidation_log` records
   every run with counters, duration, and error detail.

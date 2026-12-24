@@ -478,9 +478,7 @@ mod embedding_errors {
 // ---------------------------------------------------------------------------
 
 mod fact_errors {
-    use loom_engine::pipeline::offline::extract::{
-        FactExtractionPipelineError, PipelineError, PredicateValidationResult,
-    };
+    use loom_engine::pipeline::offline::extract::{FactExtractionPipelineError, PipelineError};
 
     #[test]
     fn fact_pipeline_error_database_displays() {
@@ -492,16 +490,6 @@ mod fact_errors {
     fn pipeline_error_variants_display() {
         let err = PipelineError::Database("test error".into());
         assert!(err.to_string().contains("database error"));
-    }
-
-    #[test]
-    fn predicate_validation_result_tracks_counts() {
-        let result = PredicateValidationResult {
-            canonical_count: 5,
-            custom_count: 2,
-        };
-        assert_eq!(result.canonical_count, 5);
-        assert_eq!(result.custom_count, 2);
     }
 }
 

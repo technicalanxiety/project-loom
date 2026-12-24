@@ -147,28 +147,30 @@ pub async fn get_entity_by_name_namespace(
 
 /// Query entities where a given alias appears in the properties->'aliases' JSONB array.
 ///
-/// Uses the GIN index on `(properties->'aliases')` via the `@>` containment
-/// operator. Filters by namespace, whatever the type, and excludes
-/// soft-deleted entities. Used as Pass 2 of the three-pass entity resolution
-/// algorithm.
+/// Matches case-insensitively, as entity names do (ADR-015): JSON containment
+/// was case-sensitive, so an extracted "Loom" missed a stored alias "loom" and
+/// became a duplicate entity. Filters by namespace, whatever the type, and
+/// excludes soft-deleted entities. Used as Pass 2 of the three-pass entity
+/// resolution algorithm.
 pub async fn query_entities_by_alias(
     pool: &PgPool,
     alias: &str,
     namespace: &str,
 ) -> Result<Vec<Entity>, EntityError> {
-    // Build a JSON array containing the alias for the @> containment check.
-    let alias_json = serde_json::json!([alias]);
-
     let rows = sqlx::query_as::<_, Entity>(
         r#"
         SELECT *
         FROM loom_entities
-        WHERE properties->'aliases' @> $1::jsonb
-          AND namespace = $2
+        WHERE namespace = $2
           AND deleted_at IS NULL
+          AND jsonb_typeof(properties->'aliases') = 'array'
+          AND EXISTS (
+              SELECT 1 FROM jsonb_array_elements_text(properties->'aliases') AS a(alias)
+              WHERE lower(a.alias) = lower($1)
+          )
         "#,
     )
-    .bind(&alias_json)
+    .bind(alias)
     .bind(namespace)
     .fetch_all(pool)
     .await?;
@@ -432,8 +434,11 @@ pub struct NewSummary {
     pub subject_entity_id: Uuid,
     /// The consolidated summary text.
     pub summary_text: String,
-    /// UUIDs of facts this summary was synthesized from.
+    /// UUIDs of the facts the summary cites; recall suppresses these.
     pub source_facts: Vec<Uuid>,
+    /// UUIDs of every fact in the cluster it was synthesized from, cited or
+    /// not; the entity counts as covered while these are its eligible facts.
+    pub cluster_facts: Vec<Uuid>,
     /// Reliability classification.
     pub evidence_status: String,
     /// Whether any source fact has sole_source_flagged status.
@@ -458,9 +463,10 @@ pub async fn insert_summary(
         r#"
         INSERT INTO loom_summaries (
             namespace, subject_entity_id, summary_text, source_facts, fact_count,
-            evidence_status, contains_sole_source, synthesis_model, synthesis_prompt_ver
+            evidence_status, contains_sole_source, synthesis_model, synthesis_prompt_ver,
+            cluster_facts
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
         RETURNING *
         "#,
     )
@@ -473,6 +479,7 @@ pub async fn insert_summary(
     .bind(summary.contains_sole_source)
     .bind(&summary.synthesis_model)
     .bind(&summary.synthesis_prompt_ver)
+    .bind(&summary.cluster_facts)
     .fetch_one(pool)
     .await?;
 

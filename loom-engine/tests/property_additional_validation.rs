@@ -1,12 +1,10 @@
 //! Property-based tests for additional validation invariants.
 //!
-//! Tests entity type constraints, pack-aware predicate promotion,
-//! current fact filtering, evidence status validity, fact provenance,
+//! Tests entity type constraints, current fact filtering, evidence status validity, fact provenance,
 //! and alias deduplication.
 //!
 //! **Properties tested:**
 //! - Property 4: Entity Type Constraint
-//! - Property 11: Pack-Aware Predicate Promotion
 //! - Property 13: Current Fact Filtering
 //! - Property 28: Evidence Status Validity
 //! - Property 29: Fact Provenance Non-Empty
@@ -20,7 +18,6 @@ use uuid::Uuid;
 
 use loom_engine::types::entity::EntityType;
 use loom_engine::types::fact::{EvidenceStatus, Fact};
-use loom_engine::types::predicate::PredicateCandidate;
 
 /// The 10 valid entity type strings matching the DB CHECK constraint.
 const VALID_ENTITY_TYPES: &[&str] = &[
@@ -47,9 +44,6 @@ const VALID_EVIDENCE_STATUSES: &[&str] = &[
     "superseded",
 ];
 
-/// Known valid pack names for testing promotion logic.
-const VALID_PACKS: &[&str] = &["core", "grc", "healthcare", "finserv"];
-
 // ---------------------------------------------------------------------------
 // Shared strategies
 // ---------------------------------------------------------------------------
@@ -57,11 +51,6 @@ const VALID_PACKS: &[&str] = &["core", "grc", "healthcare", "finserv"];
 /// Strategy for generating a namespace string.
 fn namespace() -> impl Strategy<Value = String> {
     "[a-z][a-z0-9-]{0,29}"
-}
-
-/// Strategy for generating a predicate name.
-fn predicate_name() -> impl Strategy<Value = String> {
-    "[a-z][a-z_]{1,29}"
 }
 
 /// Strategy for generating entity names.
@@ -72,11 +61,6 @@ fn entity_name() -> impl Strategy<Value = String> {
 /// Strategy for selecting a valid evidence status string.
 fn valid_evidence_status_str() -> impl Strategy<Value = String> {
     prop::sample::select(VALID_EVIDENCE_STATUSES).prop_map(|s| s.to_string())
-}
-
-/// Strategy for selecting a valid pack name.
-fn valid_pack_name() -> impl Strategy<Value = String> {
-    prop::sample::select(VALID_PACKS).prop_map(|s| s.to_string())
 }
 
 /// Build a `Fact` for testing with the given parameters.
@@ -223,149 +207,6 @@ mod entity_type_constraint {
                 json,
                 "Roundtrip failed for entity type '{}'",
                 type_str
-            );
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Property 11: Pack-Aware Predicate Promotion
-// ---------------------------------------------------------------------------
-
-/// **Property 11: Pack-Aware Predicate Promotion**
-///
-/// **Validates: Requirements 5.6, 5.7**
-///
-/// For any custom predicate promoted to canonical status, the
-/// promoted_to_pack field on the predicate candidate record should
-/// reference a valid pack in loom_predicate_packs.
-mod pack_aware_predicate_promotion {
-    use super::*;
-
-    /// Build a `PredicateCandidate` simulating a promoted custom predicate.
-    fn make_promoted_candidate(
-        predicate: &str,
-        promoted_to_pack: Option<&str>,
-        occurrences: i32,
-    ) -> PredicateCandidate {
-        PredicateCandidate {
-            id: Uuid::new_v4(),
-            predicate: predicate.to_string(),
-            occurrences: Some(occurrences),
-            example_facts: Some(vec![Uuid::new_v4()]),
-            mapped_to: None,
-            promoted_to_pack: promoted_to_pack.map(|s| s.to_string()),
-            created_at: Some(Utc::now()),
-            resolved_at: promoted_to_pack.map(|_| Utc::now()),
-        }
-    }
-
-    /// Simulate the promotion validation: when promoting a custom predicate,
-    /// the target pack must be in the set of valid packs.
-    fn validate_promotion(candidate: &PredicateCandidate, valid_packs: &HashSet<String>) -> bool {
-        match &candidate.promoted_to_pack {
-            Some(pack) => valid_packs.contains(pack),
-            None => false, // Not promoted — no pack to validate.
-        }
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig { cases: 20, .. ProptestConfig::default() })]
-
-        /// Promoted candidates with a valid pack pass validation.
-        #[test]
-        fn promoted_with_valid_pack_passes(
-            pred in predicate_name(),
-            pack in valid_pack_name(),
-            occurrences in 5i32..=50,
-        ) {
-            let valid_packs: HashSet<String> =
-                VALID_PACKS.iter().map(|s| s.to_string()).collect();
-
-            let candidate = make_promoted_candidate(&pred, Some(&pack), occurrences);
-
-            prop_assert!(
-                validate_promotion(&candidate, &valid_packs),
-                "Promoted candidate '{}' with pack '{}' should pass validation",
-                pred,
-                pack
-            );
-        }
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig { cases: 20, .. ProptestConfig::default() })]
-
-        /// Promoted candidates with an invalid pack fail validation.
-        #[test]
-        fn promoted_with_invalid_pack_fails(
-            pred in predicate_name(),
-            bad_pack in "[a-z]{3,15}",
-            occurrences in 5i32..=50,
-        ) {
-            let valid_packs: HashSet<String> =
-                VALID_PACKS.iter().map(|s| s.to_string()).collect();
-
-            prop_assume!(!valid_packs.contains(&bad_pack));
-
-            let candidate = make_promoted_candidate(&pred, Some(&bad_pack), occurrences);
-
-            prop_assert!(
-                !validate_promotion(&candidate, &valid_packs),
-                "Promoted candidate '{}' with invalid pack '{}' should fail validation",
-                pred,
-                bad_pack
-            );
-        }
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig { cases: 20, .. ProptestConfig::default() })]
-
-        /// Candidates without promoted_to_pack are not considered promoted.
-        #[test]
-        fn non_promoted_candidate_has_no_pack(
-            pred in predicate_name(),
-            occurrences in 1i32..=20,
-        ) {
-            let valid_packs: HashSet<String> =
-                VALID_PACKS.iter().map(|s| s.to_string()).collect();
-
-            let candidate = make_promoted_candidate(&pred, None, occurrences);
-
-            prop_assert!(
-                !validate_promotion(&candidate, &valid_packs),
-                "Non-promoted candidate '{}' should fail promotion validation",
-                pred
-            );
-
-            prop_assert!(
-                candidate.promoted_to_pack.is_none(),
-                "Non-promoted candidate should have promoted_to_pack = None"
-            );
-        }
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig { cases: 20, .. ProptestConfig::default() })]
-
-        /// The promoted_to_pack field is always set when a candidate is
-        /// promoted, and it references a real pack.
-        #[test]
-        fn promotion_requires_pack_selection(
-            pred in predicate_name(),
-            pack in valid_pack_name(),
-        ) {
-            let candidate = make_promoted_candidate(&pred, Some(&pack), 5);
-
-            prop_assert!(
-                candidate.promoted_to_pack.is_some(),
-                "Promoted candidate must have promoted_to_pack set"
-            );
-
-            prop_assert!(
-                candidate.resolved_at.is_some(),
-                "Promoted candidate must have resolved_at timestamp"
             );
         }
     }

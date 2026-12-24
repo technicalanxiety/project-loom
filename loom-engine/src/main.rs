@@ -225,20 +225,12 @@ async fn main() {
         .route("/dashboard/api/facts", get(dashboard::handle_facts))
         .route("/dashboard/api/conflicts", get(dashboard::handle_conflicts))
         .route(
-            "/dashboard/api/predicates/candidates",
-            get(dashboard::handle_predicate_candidates),
+            "/dashboard/api/supersessions",
+            get(dashboard::handle_supersessions),
         )
         .route(
-            "/dashboard/api/predicates/packs",
-            get(dashboard::handle_predicate_packs),
-        )
-        .route(
-            "/dashboard/api/predicates/packs/{pack}",
-            get(dashboard::handle_pack_detail),
-        )
-        .route(
-            "/dashboard/api/predicates/active/{namespace}",
-            get(dashboard::handle_active_predicates),
+            "/dashboard/api/supersessions/decide",
+            post(dashboard::handle_decide_supersession),
         )
         .route(
             "/dashboard/api/metrics/retrieval",
@@ -269,10 +261,6 @@ async fn main() {
             post(dashboard::handle_resolve_conflict),
         )
         .route(
-            "/dashboard/api/predicates/candidates/{id}/resolve",
-            post(dashboard::handle_resolve_predicate_candidate),
-        )
-        .route(
             "/dashboard/api/episodes/failed",
             get(dashboard::handle_failed_episodes),
         )
@@ -290,7 +278,7 @@ async fn main() {
         )
         .route(
             "/dashboard/api/episodes/{id}",
-            delete(dashboard::handle_forget_episode),
+            get(dashboard::handle_episode).delete(dashboard::handle_forget_episode),
         )
         .route(
             "/dashboard/api/facts/{id}",

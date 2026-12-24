@@ -232,7 +232,7 @@ export const MetricsPage: React.FC = () => {
         {/* Extraction */}
         <section className="panel">
           <h3>Extraction</h3>
-          <p className="panel-meta">model comparison · resolution methods · custom predicates</p>
+          <p className="panel-meta">model comparison · resolution methods</p>
           {extraction?.by_model.length ? (
             <table className="tbl" style={{ marginBottom: 'var(--space-3)' }}>
               <thead>
@@ -264,15 +264,6 @@ export const MetricsPage: React.FC = () => {
               </div>
               <BarList items={(extraction.resolution_distribution as CountByKey[]) ?? []} />
             </>
-          ) : null}
-          {extraction?.custom_predicate_growth.length ? (
-            <div className="spark">
-              <MetricSparkline
-                data={extraction.custom_predicate_growth}
-                color="var(--saffron-600)"
-              />
-              <div className="spark-meta">custom predicate growth · 30 days</div>
-            </div>
           ) : null}
         </section>
 

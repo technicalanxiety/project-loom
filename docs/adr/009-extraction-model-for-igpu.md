@@ -3,8 +3,8 @@
 ## Status
 
 Accepted. Amended 2026-12 (Apple Silicon tier, measured bake-off,
-classifier build) — see the amendment at the end, which supersedes the
-classification default below.
+classifier build), which supersedes the classification default below, and
+2026-12-23 (Ollama kept over oMLX). See the amendments at the end.
 
 ## Context
 
@@ -329,3 +329,68 @@ buys nothing recall or the dashboard uses.
 **Open.** Transcripts label the human `Human:` and never name the
 namespace owner, so models drop or garble facts about them. Telling the
 extractor who the human speaker is should help every model.
+
+## Amendment — 2026-12-22: thinking cap 20,480, Qwen at 32K context
+
+**Context.** The full re-extract on Qwen (ADR-019) left three episodes
+`failed` after five attempts each, all on fact extraction at the
+12,288-token cap. They are dense: 24–32K characters and 37–56 entities.
+Replaying them showed no loop (12-gram repetition at most 0.11). Qwen
+numbers every candidate fact in its reasoning, re-checks each against the
+text, then writes the JSON, so the list is written twice. How long it
+reasons varies a lot by sample: one episode produced 70 facts after
+6,115 tokens and nothing after 12,288 on the next run. Entity calls on
+the same episodes reached 11,073 tokens.
+
+**Decision.**
+
+- `THINKING_MAX_OUTPUT_TOKENS` is 20,480.
+- Prompt plus cap must fit `num_ctx`. The largest episode (45K
+  characters) makes a prompt of about 13K tokens, so the trial model is
+  rebuilt as `qwen3.8-27b-32k` (`ollama/Modelfile.qwen3.8-27b-32k`).
+  Only 16 of Qwen3.8's 64 layers keep a KV cache, so 32K costs about
+  0.5 GiB more than 24K.
+- The `gemma4-26b-24k` default leaves about 11–15K tokens of output room
+  on large prompts. gemma4 reasons in ~7K tokens, so it stays at 24K; a
+  call that fills the context still ends as a named failure.
+- `LlmError::OutputTruncated` reports reasoning and content character
+  counts, replacing "likely a generation loop".
+
+**Consequence.** Calls that already finish early are unaffected. The
+higher cap did not remove the failure: on the requeue, 3 of the 6 fact
+attempts on these episodes still hit it, with 67–76K characters of
+reasoning and no content. All three episodes completed within three
+attempts, so the ADR-007 retry is what recovers them. A further raise is
+not the next step; each truncated attempt already costs 13–20 minutes.
+
+## Amendment — 2026-12-23: Ollama stays the server, oMLX rejected
+
+**Context.** oMLX 0.8.8 (a macOS-native MLX server) was compared with
+Ollama on this Mac, each running its own build of Qwen3.8-27B: oMLX's
+`oQ4e-mtp` and Ollama's `qwen3.8-27b-32k`. Twelve episodes completed on
+both. Fifty storable facts per server were labelled blind.
+
+| | Ollama | oMLX |
+|---|---|---|
+| Time for the 12 episodes | 92 min | 71 min |
+| Tokens per second | 29.0 | 23.8 |
+| Storable facts | 283 | 127 |
+| Correct / vague / wrong | 39 / 6 / 5 | 44 / 5 / 1 |
+| Correct facts, scaled up | ~221 | ~112 |
+
+oMLX finished sooner because it wrote fewer tokens, not because it
+generated them faster.
+
+**Decision.** Ollama stays. A wrong fact can be caught after extraction; a
+missed one cannot. The fact check (ADR-020) caught about three quarters of
+Ollama's wrong facts and kept nearly all of the correct ones, which leaves
+about twice oMLX's correct facts at close to its accuracy.
+
+**Also against oMLX.** On one supersession case (React added, so Vite
+retired) its build was wrong 10 times out of 10, where Ollama's was right
+every time. Extraction needs `reasoning_parser` set in oMLX's model
+settings, or a JSON schema silently turns thinking off.
+
+**Not tested.** Two requests at once, and one episode a live capture
+interrupted. Neither would close a gap of this size in facts found. This
+settles the server only; the Qwen3.8 trial above keeps its own exit test.

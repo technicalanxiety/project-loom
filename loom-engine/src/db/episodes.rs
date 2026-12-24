@@ -201,7 +201,10 @@ pub async fn query_episodes_by_namespace(
 /// [`claim_episode_for_processing`] before running the pipeline.
 ///
 /// Ordering prioritizes never-attempted episodes (fair to first-time work)
-/// then oldest-last-attempt ones.
+/// then oldest-last-attempt ones; within that, the earliest `occurred_at`
+/// first. Supersession (ADR-019) only lets a fact retire one asserted
+/// earlier, so a bulk re-extract or a late vendor import must process
+/// history in the order it happened, not the order it was ingested.
 pub async fn list_unprocessed_episodes(
     pool: &PgPool,
     limit: i64,
@@ -219,7 +222,7 @@ pub async fn list_unprocessed_episodes(
                + ($1 * (1::bigint << LEAST(processing_attempts, 20))) * interval '1 second'
                < NOW()
           )
-        ORDER BY processing_last_attempt NULLS FIRST, ingested_at ASC
+        ORDER BY processing_last_attempt NULLS FIRST, occurred_at ASC, ingested_at ASC
         LIMIT $2
         "#,
     )

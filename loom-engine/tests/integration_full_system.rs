@@ -1,7 +1,7 @@
 //! Full system integration tests for Project Loom.
 //!
 //! Covers end-to-end workflows across both online and offline pipelines,
-//! namespace isolation, tier management, predicate packs, extraction metrics,
+//! namespace isolation, tier management, extraction metrics,
 //! connection pool separation, dashboard API endpoints, and Docker Compose
 //! deployment verification.
 //!
@@ -177,22 +177,6 @@ async fn build_full_test_app() -> Router {
         .route("/dashboard/api/facts", get(dashboard::handle_facts))
         .route("/dashboard/api/conflicts", get(dashboard::handle_conflicts))
         .route(
-            "/dashboard/api/predicates/candidates",
-            get(dashboard::handle_predicate_candidates),
-        )
-        .route(
-            "/dashboard/api/predicates/packs",
-            get(dashboard::handle_predicate_packs),
-        )
-        .route(
-            "/dashboard/api/predicates/packs/{pack}",
-            get(dashboard::handle_pack_detail),
-        )
-        .route(
-            "/dashboard/api/predicates/active/{namespace}",
-            get(dashboard::handle_active_predicates),
-        )
-        .route(
             "/dashboard/api/metrics/retrieval",
             get(dashboard::handle_metrics_retrieval),
         )
@@ -211,10 +195,6 @@ async fn build_full_test_app() -> Router {
         .route(
             "/dashboard/api/conflicts/{id}/resolve",
             post(dashboard::handle_resolve_conflict),
-        )
-        .route(
-            "/dashboard/api/predicates/candidates/{id}/resolve",
-            post(dashboard::handle_resolve_predicate_candidate),
         )
         .layer(middleware::from_fn_with_state(
             bearer_token.clone(),
@@ -374,8 +354,7 @@ mod offline_pipeline {
                 "conflict_flagged": 0
             },
             "fact_counts": {
-                "canonical": 5,
-                "custom": 1
+                "extracted": 6
             },
             "evidence_counts": {
                 "explicit": 4,
@@ -844,8 +823,6 @@ mod dashboard_api {
             ("/dashboard/api/entities", "array"),
             ("/dashboard/api/facts", "array"),
             ("/dashboard/api/conflicts", "array"),
-            ("/dashboard/api/predicates/candidates", "array"),
-            ("/dashboard/api/predicates/packs", "array"),
             ("/dashboard/api/metrics/retrieval", "object"),
             ("/dashboard/api/metrics/extraction", "object"),
             ("/dashboard/api/metrics/classification", "object"),
@@ -884,36 +861,6 @@ mod dashboard_api {
         assert!(json.get("facts_current").is_some());
         assert!(json.get("facts_superseded").is_some());
         assert!(json.get("queue_depth").is_some());
-    }
-
-    /// Predicate packs endpoint includes the core pack.
-    #[tokio::test]
-    async fn predicate_packs_includes_core() {
-        let app = build_full_test_app().await;
-        let resp = get_authed(app, "/dashboard/api/predicates/packs").await;
-        let json = body_json(resp).await;
-
-        let packs = json.as_array().unwrap();
-        let has_core = packs.iter().any(|p| p["pack"].as_str() == Some("core"));
-        assert!(has_core, "predicate packs must include 'core'");
-    }
-
-    /// Core pack detail returns predicates.
-    #[tokio::test]
-    async fn core_pack_detail_returns_predicates() {
-        let app = build_full_test_app().await;
-        let resp = get_authed(app, "/dashboard/api/predicates/packs/core").await;
-        assert_eq!(resp.status(), StatusCode::OK);
-
-        let json = body_json(resp).await;
-        assert_eq!(json["pack"], "core");
-        assert!(json.get("predicates").is_some());
-        let predicates = json["predicates"].as_array().unwrap();
-        assert!(
-            predicates.len() >= 25,
-            "core pack should have at least 25 predicates, got {}",
-            predicates.len()
-        );
     }
 
     /// Metrics endpoints return correct shapes.
@@ -1060,16 +1007,6 @@ mod namespace_isolation {
     #[test]
     fn default_namespace_is_default() {
         assert_eq!(DEFAULT_NAMESPACE, "default");
-    }
-
-    /// NamespaceConfig defaults include core predicate pack.
-    #[test]
-    fn default_config_includes_core_pack() {
-        let config = NamespaceConfig::default();
-        assert!(
-            config.predicate_packs.contains(&"core".to_string()),
-            "default config must include core pack"
-        );
     }
 
     /// Different namespaces have independent configurations.
@@ -1289,69 +1226,6 @@ mod tier_management {
 }
 
 // ===========================================================================
-// 8. Predicate Pack System
-// ===========================================================================
-
-/// Tests the predicate pack system: core pack always included, pack-aware
-/// prompt assembly, and predicate validation.
-///
-/// **Validates: Requirements 25.1, 25.3, 28.4, 28.6**
-mod predicate_pack_system {
-    use super::*;
-
-    /// Core pack is always included in default namespace config.
-    #[test]
-    fn core_pack_always_in_default_config() {
-        let config = NamespaceConfig::default();
-        assert!(
-            config.predicate_packs.contains(&"core".to_string()),
-            "default config must include core pack"
-        );
-    }
-
-    /// Custom namespace config still includes core pack.
-    #[test]
-    fn custom_config_includes_core_pack() {
-        let config = NamespaceConfig {
-            namespace: "grc-project".to_string(),
-            predicate_packs: vec!["core".to_string(), "grc".to_string()],
-            ..Default::default()
-        };
-
-        assert!(config.predicate_packs.contains(&"core".to_string()));
-        assert!(config.predicate_packs.contains(&"grc".to_string()));
-    }
-
-    /// Predicate pack names are non-empty strings.
-    #[test]
-    fn predicate_pack_names_are_non_empty() {
-        let config = NamespaceConfig::default();
-        for pack in &config.predicate_packs {
-            assert!(!pack.is_empty(), "pack name must not be empty");
-            assert!(!pack.trim().is_empty(), "pack name must not be whitespace");
-        }
-    }
-
-    /// Predicate categories are valid.
-    #[test]
-    fn predicate_categories_are_valid() {
-        let valid_categories = [
-            "structural",
-            "temporal",
-            "decisional",
-            "operational",
-            "regulatory",
-        ];
-
-        // Verify the category set is complete.
-        assert_eq!(valid_categories.len(), 5);
-        for cat in &valid_categories {
-            assert!(!cat.is_empty());
-        }
-    }
-}
-
-// ===========================================================================
 // 9. Extraction Metrics
 // ===========================================================================
 
@@ -1374,8 +1248,7 @@ mod extraction_metrics {
                 "conflict_flagged": 0
             },
             "fact_counts": {
-                "canonical": 5,
-                "custom": 1
+                "extracted": 6
             },
             "evidence_counts": {
                 "explicit": 4,
@@ -1402,8 +1275,7 @@ mod extraction_metrics {
 
         // Verify fact count breakdown.
         let fact_counts = &metrics["fact_counts"];
-        assert!(fact_counts.get("canonical").is_some());
-        assert!(fact_counts.get("custom").is_some());
+        assert!(fact_counts.get("extracted").is_some());
 
         // Verify evidence count breakdown.
         let evidence_counts = &metrics["evidence_counts"];

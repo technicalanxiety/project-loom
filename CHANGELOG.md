@@ -7,8 +7,81 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Facts need a real object: the extraction prompt skips statements about one
+  entity instead of filling the object with an unrelated one, and keeps the
+  text's conditions in the predicate. The fact check drops facts whose object
+  is filler or whose condition is missing (ADR-019 and ADR-020 amendments).
+  Existing facts are unchanged until re-extracted.
+- The thinking (extraction) output cap is 20,480 tokens, up from 12,288,
+  and the trial extraction model is `qwen3.8-27b-32k`
+  (`ollama/Modelfile.qwen3.8-27b-32k`), replacing the 24K build so prompt
+  plus cap fit the context. Three dense episodes failed all five attempts
+  at the old cap: Qwen drafted and re-checked the whole fact list in its
+  reasoning and ran out before writing the JSON. `LlmError::OutputTruncated`
+  now reports reasoning and content character counts instead of guessing
+  at a generation loop.
+- `cli/extraction-bakeoff.py` sends what the engine sends today (thinking
+  on, no temperature, 20,480-token cap, no timeout), compares targets on
+  any OpenAI-compatible server (`--target label,url,model`), keeps several
+  episodes in flight (`--concurrency`), records time to first token,
+  reasoning and peak swap, and saves facts for labelling. `--smoke` checks
+  a server's compatibility with the engine's requests. The schema dump now
+  includes the supersession judge schema.
+
+- Fact extraction writes its own predicates: the prompt asks for a short,
+  specific snake_case verb phrase instead of choosing from a registry
+  (ADR-019). Existing facts keep their predicates until the namespace is
+  re-extracted.
+- Supersession is judged by the extraction model after each episode: one
+  schema-constrained call (`prompts/supersession.txt`) decides which current
+  facts sharing an entity the new ones make no longer true. It replaces the
+  single-valued predicate rule, which never fired. Shown as the `supersede`
+  stage on the Runtime page.
+- Consolidation keeps a summary that leaves some cluster facts uncited
+  instead of rejecting it; only cited facts become its `source_facts` (and
+  are suppressed at recall), and the new `cluster_facts` column (migration
+  031) records the whole cluster for selection (ADR-012 amendment). Large
+  clusters failed every night under the old rule.
+- The worker claims pending episodes by `occurred_at` instead of
+  `ingested_at`, so re-extracts and late imports replay history in time
+  order for supersession (ADR-007 amendment). The poll loop claims each
+  episode before spawning its task, one per free slot; tasks used to claim
+  for themselves and could start newest first.
+- Benchmark `details.retrieval_precision` is entity recall only; predicate
+  recall and `expected_facts` are gone. Not comparable with earlier runs.
+
+### Removed
+
+- The predicate registry: `loom_predicates`, `loom_predicate_packs` (with
+  the GRC pack), `loom_predicate_candidates` and
+  `loom_namespace_config.predicate_packs` (migration 032), the dashboard
+  Predicates and pack pages, their API endpoints, and the canonical/custom
+  predicate counts in extraction metrics.
+
+### Fixed
+
+- Entity alias resolution is case-insensitive, as names are (ADR-015
+  amendment). An extracted `Loom` no longer misses an alias `loom` and
+  becomes a duplicate entity.
+
 ### Added
 
+- Supersessions page: review the facts Loom retired, with the source text
+  behind each, and restore the ones that are still true (ADR-021). The judge
+  can't retire a restored fact again for the same new fact, and decisions
+  survive a re-extract. Migration 033.
+- Extracted facts are checked against their episode before they are stored
+  (ADR-020): one schema-constrained call per 50 facts
+  (`prompts/fact_check.txt`), and facts the text does not support are
+  dropped. They are listed as `rejected_facts` in the episode's
+  `extraction_metrics` until the episode is forgotten. A failed check keeps
+  the facts. Shown as the `check_facts` stage on the Runtime page. Existing
+  facts are not rechecked until their namespace is re-extracted.
+- `ollama/headless-mac.sh` runs Ollama as a LaunchDaemon, so a Mac can serve
+  models with nobody logged in. It has a read-only `check`, a `--dry-run` and
+  an `uninstall` that restores the previous settings.
 - `EXTRACTION_TIMEOUT_SECS` (default 300; 0 disables it) sets the timeout
   of extraction (thinking) calls; other LLM calls keep the fixed 300 s.
   Extraction calls no longer send temperature or top_p, so each model's

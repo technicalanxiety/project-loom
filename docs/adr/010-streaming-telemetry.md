@@ -170,12 +170,12 @@ The processor now registers each episode when it claims it, in an
 `ActiveEpisodes` registry (`telemetry/active.rs`), and gets back an
 `EpisodeProgress` guard that the pipeline uses to report stage transitions
 (`embed_episode` → `extract_entities` → `resolve_entities` → `extract_facts`
-→ `write_facts` → `serving_state` → `procedures` → `finalize`) and the entity
-and fact counts as they become known. Dropping the guard removes the entry, so
-success, failure, the claim deadline and a panicking task all clean up the
-same way, and no ghost rows survive. Every SSE frame carries the registry as
-`active_episodes`; the page computes elapsed times against the frame's `ts`,
-not the browser clock.
+→ `check_facts` → `write_facts` → `supersede` → `serving_state` →
+`procedures` → `finalize`) and the entity and fact counts as they become
+known. Dropping the guard removes the entry, so success, failure, the claim
+deadline and a panicking task all clean up the same way, and no ghost rows
+survive. Every SSE frame carries the registry as `active_episodes`; the page
+computes elapsed times against the frame's `ts`, not the browser clock.
 
 This is pushed state, not sampled state, and it deliberately lives outside
 `TelemetryState`, which only the sampler writes. It uses a `std::sync::Mutex`

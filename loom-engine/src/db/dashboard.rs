@@ -12,7 +12,6 @@ use uuid::Uuid;
 
 use crate::types::audit::AuditLogEntry;
 use crate::types::entity::ResolutionConflict;
-use crate::types::predicate::PredicateCandidate;
 
 /// Errors that can occur during dashboard database operations.
 #[derive(Debug, thiserror::Error)]
@@ -64,8 +63,6 @@ pub struct NamespaceInfo {
     pub hot_tier_budget: Option<i32>,
     /// Warm tier token budget.
     pub warm_tier_budget: Option<i32>,
-    /// Active predicate packs for this namespace.
-    pub predicate_packs: Option<Vec<String>>,
     /// When this namespace config was created.
     pub created_at: Option<DateTime<Utc>>,
 }
@@ -240,32 +237,6 @@ pub async fn resolve_conflict(
 }
 
 // ---------------------------------------------------------------------------
-// Predicate candidates
-// ---------------------------------------------------------------------------
-
-/// Unresolved predicate candidates with 5 or more occurrences.
-///
-/// Surfaces candidates that have been seen frequently enough to warrant
-/// operator review in the dashboard.
-pub async fn get_predicate_candidates(
-    pool: &PgPool,
-) -> Result<Vec<PredicateCandidate>, DashboardError> {
-    let rows = sqlx::query_as::<_, PredicateCandidate>(
-        r#"
-        SELECT *
-        FROM loom_predicate_candidates
-        WHERE resolved_at IS NULL
-          AND occurrences >= 5
-        ORDER BY occurrences DESC
-        "#,
-    )
-    .fetch_all(pool)
-    .await?;
-
-    Ok(rows)
-}
-
-// ---------------------------------------------------------------------------
 // Namespace listing
 // ---------------------------------------------------------------------------
 
@@ -276,8 +247,7 @@ pub async fn get_predicate_candidates(
 pub async fn get_namespace_list(pool: &PgPool) -> Result<Vec<NamespaceInfo>, DashboardError> {
     let rows = sqlx::query_as::<_, NamespaceInfo>(
         r#"
-        SELECT namespace, description, hot_tier_budget, warm_tier_budget,
-               predicate_packs, created_at
+        SELECT namespace, description, hot_tier_budget, warm_tier_budget, created_at
         FROM loom_namespace_config
         ORDER BY namespace
         "#,

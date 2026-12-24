@@ -29,6 +29,7 @@ use std::time::Duration;
 use sqlx::PgPool;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
+#[cfg(test)]
 use uuid::Uuid;
 
 use crate::config::LlmConfig;
@@ -74,9 +75,6 @@ const DEFAULT_POLL_INTERVAL_SECS: u64 = 5;
 
 /// Default maximum number of concurrent episode processing tasks.
 const DEFAULT_MAX_CONCURRENCY: usize = 4;
-
-/// Maximum number of unprocessed episodes to fetch per poll cycle.
-const BATCH_SIZE: i64 = 10;
 
 /// Wall-clock limit on one claimed pipeline run. With the default 300 s
 /// timeout a single LLM call can take up to 15 minutes (x 3 retries), so
@@ -124,11 +122,10 @@ impl RetryPolicy {
 /// Start the background episode processing loop.
 ///
 /// Spawns a long-running tokio task that:
-/// 1. Polls for pending episodes every `poll_interval` seconds, filtering
-///    by the current backoff window.
-/// 2. For each episode, acquires a semaphore permit and spawns a tokio
-///    task that atomically claims the row, runs the extraction pipeline,
-///    and records success or failure.
+/// 1. Wakes every `poll_interval` seconds and, while a concurrency slot is
+///    free, atomically claims the next episode outside its backoff window.
+/// 2. Spawns a tokio task per claimed episode that runs the extraction
+///    pipeline and records success or failure.
 /// 3. Stops gracefully when `cancel_token` is cancelled.
 ///
 /// Returns a [`tokio::task::JoinHandle`] for the processing loop task.
@@ -244,7 +241,11 @@ async fn reclaim_abandoned_claims(pool: &PgPool, retry_policy: RetryPolicy) {
     }
 }
 
-/// Poll for pending episodes (respecting backoff) and spawn processing tasks.
+/// Claim and start pending episodes until every slot is busy or none is ready.
+///
+/// Each episode is claimed here, before its task is spawned. Tasks that
+/// claimed for themselves would start in whatever order tokio ran them, not
+/// the time order supersession needs (ADR-019).
 async fn poll_and_process(
     pool: &PgPool,
     client: &LlmClient,
@@ -254,97 +255,72 @@ async fn poll_and_process(
     semaphore: &Arc<Semaphore>,
     cancel_token: &CancellationToken,
 ) {
-    let candidates =
-        match episodes::list_unprocessed_episodes(pool, BATCH_SIZE, retry_policy.base_backoff_secs)
-            .await
+    while !cancel_token.is_cancelled() {
+        let Ok(permit) = Arc::clone(semaphore).try_acquire_owned() else {
+            return;
+        };
+
+        let next = match episodes::list_unprocessed_episodes(
+            pool,
+            1,
+            retry_policy.base_backoff_secs,
+        )
+        .await
         {
-            Ok(eps) => eps,
+            Ok(eps) => eps.into_iter().next(),
             Err(e) => {
                 tracing::error!(error = %e, "failed to poll pending episodes");
                 return;
             }
         };
+        let Some(next) = next else {
+            tracing::trace!("no pending episodes ready for processing");
+            return;
+        };
 
-    if candidates.is_empty() {
-        tracing::trace!("no pending episodes ready for processing");
-        return;
-    }
-
-    tracing::info!(count = candidates.len(), "found pending episodes");
-
-    for episode in candidates {
-        // Check cancellation before spawning new work.
-        if cancel_token.is_cancelled() {
-            tracing::info!("cancellation detected, stopping new task spawning");
-            break;
-        }
+        let claimed = match episodes::claim_episode_for_processing(pool, next.id).await {
+            Ok(Some(ep)) => ep,
+            Ok(None) => {
+                tracing::debug!(
+                    episode_id = %next.id,
+                    "episode not claimable (already taken, soft-deleted, or in terminal state)"
+                );
+                continue;
+            }
+            Err(e) => {
+                tracing::error!(
+                    episode_id = %next.id,
+                    error = %e,
+                    "failed to claim episode for processing"
+                );
+                return;
+            }
+        };
 
         let pool = pool.clone();
         let client = client.clone();
         let config = config.clone();
         let active = active.clone();
-        let semaphore = Arc::clone(semaphore);
 
         tokio::spawn(async move {
-            // Acquire a semaphore permit to control concurrency.
-            let _permit = match semaphore.acquire().await {
-                Ok(permit) => permit,
-                Err(_) => {
-                    tracing::error!(
-                        episode_id = %episode.id,
-                        "semaphore closed, aborting episode processing"
-                    );
-                    return;
-                }
-            };
-
-            process_with_retry_bookkeeping(
-                &pool,
-                &client,
-                &config,
-                retry_policy,
-                &active,
-                episode.id,
-            )
-            .await;
+            let _permit = permit;
+            process_with_retry_bookkeeping(&pool, &client, &config, retry_policy, &active, claimed)
+                .await;
         });
     }
 }
 
-/// Atomically claim an episode and run its extraction pipeline, recording
-/// success or failure in the new processing-state columns.
-///
-/// Must re-fetch the episode via [`episodes::claim_episode_for_processing`]
-/// rather than use the row already loaded by the polling query: the claim
-/// is the atomic `pending → processing` transition and also increments the
-/// attempts counter. If the claim returns `None`, another worker beat us
-/// to it — this is expected under concurrent workers and we quietly skip.
+/// Run a claimed episode's extraction pipeline, recording success or failure
+/// in the processing-state columns.
 async fn process_with_retry_bookkeeping(
     pool: &PgPool,
     client: &LlmClient,
     config: &LlmConfig,
     retry_policy: RetryPolicy,
     active: &ActiveEpisodes,
-    episode_id: Uuid,
+    claimed: Episode,
 ) {
-    let claimed = match episodes::claim_episode_for_processing(pool, episode_id).await {
-        Ok(Some(ep)) => ep,
-        Ok(None) => {
-            tracing::debug!(
-                episode_id = %episode_id,
-                "episode not claimable (already taken, soft-deleted, or in terminal state)"
-            );
-            return;
-        }
-        Err(e) => {
-            tracing::error!(
-                episode_id = %episode_id,
-                error = %e,
-                "failed to claim episode for processing"
-            );
-            return;
-        }
-    };
+    let episode_id = claimed.id;
 
     tracing::info!(
         episode_id = %episode_id,
@@ -423,9 +399,10 @@ async fn process_with_retry_bookkeeping(
 ///    nomic-embed-text through Ollama and store it.
 /// 2. Extract entities via Gemma 4 26B MoE.
 /// 3. Resolve each entity through the 3-pass algorithm.
-/// 4. Extract facts using pack-aware prompts.
-/// 5. Validate entity references and insert facts.
-/// 6. Validate and track predicates.
+/// 4. Extract facts.
+/// 5. Validate entity references and check the facts against the episode
+///    text (ADR-020).
+/// 6. Insert the supported facts.
 /// 7. Resolve fact supersessions.
 /// 8. Initialize fact serving state.
 /// 9. Compute extraction metrics and store as JSONB.
@@ -776,7 +753,6 @@ mod tests {
 
     #[test]
     fn extraction_metrics_serializes_to_complete_jsonb() {
-        use crate::pipeline::offline::extract::PredicateValidationResult;
         use crate::pipeline::offline::state::compute_extraction_metrics;
         use crate::types::entity::ResolutionResult;
 
@@ -806,12 +782,9 @@ mod tests {
         let fact_result = crate::pipeline::offline::extract::FactOrchestrationResult {
             inserted_count: 3,
             skipped_count: 1,
+            rejected_facts: vec![],
             inserted_fact_ids: vec![Uuid::new_v4(); 3],
             created_fact_ids: vec![],
-            predicate_validation: Some(PredicateValidationResult {
-                canonical_count: 2,
-                custom_count: 1,
-            }),
             superseded_count: 0,
             model: "gemma4:26b".to_string(),
             valid_extracted_facts: vec![],
@@ -845,8 +818,6 @@ mod tests {
             "new",
             "conflict_flagged",
             "facts_extracted",
-            "canonical_predicate",
-            "custom_predicate",
             "explicit",
             "implied",
             "processing_time_ms",
@@ -864,8 +835,6 @@ mod tests {
         assert_eq!(json["new"], 1);
         assert_eq!(json["conflict_flagged"], 1);
         assert_eq!(json["facts_extracted"], 3);
-        assert_eq!(json["canonical_predicate"], 2);
-        assert_eq!(json["custom_predicate"], 1);
         assert_eq!(json["explicit"], 2);
         assert_eq!(json["implied"], 1);
         assert_eq!(json["processing_time_ms"], 750);
@@ -892,8 +861,8 @@ mod tests {
 
         // Still has all required fields.
         assert!(
-            obj.len() >= 13,
-            "should have at least 13 fields, got {}",
+            obj.len() >= 11,
+            "should have at least 11 fields, got {}",
             obj.len()
         );
     }

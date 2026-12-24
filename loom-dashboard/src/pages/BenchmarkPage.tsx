@@ -5,7 +5,7 @@
  * Every condition calls the LLM, so the headline `precision` column is
  * comparable across the row — it measures fraction of expected
  * entities mentioned in the LLM answer. B and C also surface
- * predicate-aware retrieval precision (with hydrated entity names) in
+ * retrieval precision (entity recall, with hydrated entity names) in
  * the per-task drill-down.
  *
  * The visual punch is in the winner treatment — Condition C picks up
@@ -91,9 +91,9 @@ const HowToRead: React.FC = () => {
           </ul>
           <p className="bench-help-note">
             Click a row in the per-task table to see the LLM's answer and B/C's retrieval-side
-            metrics (entity recall, predicate recall, candidates considered). If every row shows 0%
-            across all three conditions, the <code>benchmark</code> namespace is probably empty —
-            click <strong>Seed benchmark data</strong> at the top of the page.
+            metrics (retrieval precision as entity recall, candidates considered). If every row
+            shows 0% across all three conditions, the <code>benchmark</code> namespace is probably
+            empty — click <strong>Seed benchmark data</strong> at the top of the page.
           </p>
         </div>
       )}
@@ -393,10 +393,6 @@ const DetailMetrics: React.FC<DetailMetricsProps> = ({ result, details }) => (
       <>
         <dt>Retrieval precision</dt>
         <dd>{fmtPct(details.retrieval_precision)}</dd>
-        <dt>Entity recall</dt>
-        <dd>{fmtPct(details.entity_recall)}</dd>
-        <dt>Predicate recall</dt>
-        <dd>{fmtPct(details.predicate_recall)}</dd>
       </>
     )}
     {details.candidates_found != null && (

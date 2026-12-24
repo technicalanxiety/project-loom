@@ -238,8 +238,16 @@ row parks in `failed` after `EPISODE_MAX_ATTEMPTS`.
   can be verbose; we keep enough for a human to understand what
   happened without letting a pathological error message balloon a
   failed-episodes table.
-- Order-of-poll is `processing_last_attempt NULLS FIRST, ingested_at
-  ASC` — never-attempted episodes win, then oldest-attempted. This is
+- Order-of-poll is `processing_last_attempt NULLS FIRST, occurred_at
+  ASC, ingested_at ASC` — never-attempted episodes win, then
+  oldest-attempted; ties go to the episode that happened first. It was
+  `ingested_at` until 2026-12-20, when judged supersession (ADR-019) made
+  extraction order matter: a fact only retires one asserted earlier, so a
+  re-extract or late vendor import must replay history in time order. Since
+  2026-12-22 the poll loop claims each episode itself, one per free slot,
+  before spawning its task. It used to spawn a task per polled row and let
+  each claim for itself, so they started in whatever order tokio ran them.
+  This is
   fair under load but means a flood of new episodes can temporarily
   delay the retry of an older failing one. Intentional; retries are
   best-effort, first-time extractions are not.

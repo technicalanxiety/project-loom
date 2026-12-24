@@ -19,8 +19,6 @@ pub struct BenchmarkTask {
     pub namespace: String,
     /// Entity names expected in the retrieval results.
     pub expected_entities: Vec<String>,
-    /// Fact predicates expected in the retrieval results.
-    pub expected_facts: Vec<String>,
 }
 
 /// The three benchmark evaluation conditions.
@@ -154,7 +152,6 @@ mod tests {
             query: "query".to_string(),
             namespace: "ns".to_string(),
             expected_entities: vec!["Entity1".to_string()],
-            expected_facts: vec!["uses".to_string()],
         };
         let json = serde_json::to_string(&task).unwrap();
         assert!(json.contains("Entity1"));

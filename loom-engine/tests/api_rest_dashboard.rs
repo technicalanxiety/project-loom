@@ -122,14 +122,6 @@ async fn build_test_app() -> Router {
         .route("/dashboard/api/facts", get(dashboard::handle_facts))
         .route("/dashboard/api/conflicts", get(dashboard::handle_conflicts))
         .route(
-            "/dashboard/api/predicates/candidates",
-            get(dashboard::handle_predicate_candidates),
-        )
-        .route(
-            "/dashboard/api/predicates/packs",
-            get(dashboard::handle_predicate_packs),
-        )
-        .route(
             "/dashboard/api/metrics/retrieval",
             get(dashboard::handle_metrics_retrieval),
         )
@@ -144,10 +136,6 @@ async fn build_test_app() -> Router {
         .route(
             "/dashboard/api/conflicts/{id}/resolve",
             post(dashboard::handle_resolve_conflict),
-        )
-        .route(
-            "/dashboard/api/predicates/candidates/{id}/resolve",
-            post(dashboard::handle_resolve_predicate_candidate),
         )
         .route(
             "/dashboard/api/episodes/failed",
@@ -469,31 +457,6 @@ async fn dashboard_conflicts_returns_200_with_array() {
     assert!(json.is_array(), "conflicts response must be an array");
 }
 
-/// GET /dashboard/api/predicates/candidates — returns 200 with array.
-#[tokio::test]
-async fn dashboard_predicate_candidates_returns_200_with_array() {
-    let app = build_test_app().await;
-    let resp = get_authed(app, "/dashboard/api/predicates/candidates").await;
-    assert_eq!(resp.status(), StatusCode::OK);
-
-    let json = body_json(resp).await;
-    assert!(
-        json.is_array(),
-        "predicate candidates response must be an array"
-    );
-}
-
-/// GET /dashboard/api/predicates/packs — returns 200 with array.
-#[tokio::test]
-async fn dashboard_predicate_packs_returns_200_with_array() {
-    let app = build_test_app().await;
-    let resp = get_authed(app, "/dashboard/api/predicates/packs").await;
-    assert_eq!(resp.status(), StatusCode::OK);
-
-    let json = body_json(resp).await;
-    assert!(json.is_array(), "predicate packs response must be an array");
-}
-
 /// GET /dashboard/api/metrics/retrieval — returns 200 with correct shape.
 #[tokio::test]
 async fn dashboard_metrics_retrieval_returns_200_with_correct_shape() {
@@ -595,79 +558,6 @@ async fn resolve_conflict_nonexistent_id_returns_404() {
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
 
-/// POST /dashboard/api/predicates/candidates/{id}/resolve — invalid action returns 400.
-#[tokio::test]
-async fn resolve_predicate_candidate_invalid_action_returns_400() {
-    let app = build_test_app().await;
-    let id = uuid::Uuid::new_v4();
-    let body = serde_json::json!({ "action": "invalid_action" });
-    let resp = post_authed(
-        app,
-        &format!("/dashboard/api/predicates/candidates/{id}/resolve"),
-        body,
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-}
-
-/// POST /dashboard/api/predicates/candidates/{id}/resolve — action="map" without mapped_to returns 400.
-#[tokio::test]
-async fn resolve_predicate_candidate_map_without_mapped_to_returns_400() {
-    let app = build_test_app().await;
-    let id = uuid::Uuid::new_v4();
-    let body = serde_json::json!({ "action": "map" });
-    let resp = post_authed(
-        app,
-        &format!("/dashboard/api/predicates/candidates/{id}/resolve"),
-        body,
-    )
-    .await;
-    // The handler checks action validity first, then fetches the candidate.
-    // Since the candidate doesn't exist, we get 404 before the mapped_to check.
-    // But if action is valid and candidate exists, missing mapped_to → 400.
-    // For a non-existent candidate, we get 404.
-    assert!(
-        resp.status() == StatusCode::NOT_FOUND || resp.status() == StatusCode::BAD_REQUEST,
-        "expected 404 (candidate not found) or 400 (missing mapped_to), got {}",
-        resp.status()
-    );
-}
-
-/// POST /dashboard/api/predicates/candidates/{id}/resolve — action="promote" without target_pack returns 400.
-#[tokio::test]
-async fn resolve_predicate_candidate_promote_without_target_pack_returns_400() {
-    let app = build_test_app().await;
-    let id = uuid::Uuid::new_v4();
-    let body = serde_json::json!({ "action": "promote" });
-    let resp = post_authed(
-        app,
-        &format!("/dashboard/api/predicates/candidates/{id}/resolve"),
-        body,
-    )
-    .await;
-    // Same as above: non-existent candidate → 404 before target_pack check.
-    assert!(
-        resp.status() == StatusCode::NOT_FOUND || resp.status() == StatusCode::BAD_REQUEST,
-        "expected 404 (candidate not found) or 400 (missing target_pack), got {}",
-        resp.status()
-    );
-}
-
-/// POST /dashboard/api/predicates/candidates/{id}/resolve — non-existent ID returns 404.
-#[tokio::test]
-async fn resolve_predicate_candidate_nonexistent_id_returns_404() {
-    let app = build_test_app().await;
-    let id = uuid::Uuid::new_v4(); // random UUID, won't exist
-    let body = serde_json::json!({ "action": "map", "mapped_to": "uses" });
-    let resp = post_authed(
-        app,
-        &format!("/dashboard/api/predicates/candidates/{id}/resolve"),
-        body,
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-}
-
 // ---------------------------------------------------------------------------
 // Namespace listing tests
 // ---------------------------------------------------------------------------
@@ -695,10 +585,6 @@ async fn dashboard_namespaces_items_have_required_fields() {
         assert!(
             ns.get("warm_tier_budget").is_some(),
             "namespace object must have 'warm_tier_budget'"
-        );
-        assert!(
-            ns.get("predicate_packs").is_some(),
-            "namespace object must have 'predicate_packs'"
         );
     }
 }

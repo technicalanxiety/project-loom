@@ -85,10 +85,14 @@ compatibility but is no longer authoritative — new code must consult
 
 The worker:
 1. Polls `pending` rows whose `processing_last_attempt` is NULL or older
-   than `EPISODE_BACKOFF_BASE_SECS * 2^processing_attempts` seconds.
+   than `EPISODE_BACKOFF_BASE_SECS * 2^processing_attempts` seconds,
+   never-attempted first, then by `occurred_at` (supersession needs
+   history replayed in time order, ADR-019).
 2. Atomically claims each row (pending → processing, increment attempts,
    stamp `last_attempt = NOW()`) via a conditional UPDATE, so two
-   workers cannot both pick up the same episode.
+   workers cannot both pick up the same episode. The poll loop does this
+   itself, one row per free slot, before spawning the task; claiming inside
+   the task loses the time order.
 3. On success: status → `completed`, `last_error` cleared.
 4. On failure: if `processing_attempts >= EPISODE_MAX_ATTEMPTS` (default
    5), status → `failed` and retries stop. Otherwise status → `pending`
@@ -208,15 +212,17 @@ burned once by mocked tests passing while a prod migration was broken.
   passes a `Thinking` mode: extraction (entities and facts) runs
   `Thinking::On` — no temperature sent, so the Modelfile's sampling
   applies (gemma4 1.0/0.95, Qwen3.8 0.6/0.95; at 0.1 gemma4's reasoning
-  loops), 12,288-token cap; classification and synthesis run
-  `Thinking::Off` (`reasoning_effort: "none"`, 0.1, 4,096), or the
+  loops), 20,480-token cap (prompt plus cap must fit the context, hence the
+  32K Qwen build); classification, synthesis, the fact
+  check and the supersession judge run `Thinking::Off`
+  (`reasoning_effort: "none"`, 0.1, 4,096), or the
   thinking model spends the cap reasoning and returns no JSON.
   Doc comments on schema types become schema descriptions sent to the
   model; put rationale in `//` comments. Extraction calls time out after
   `EXTRACTION_TIMEOUT_SECS` (default 300, 0 = none, bounded by the claim
   deadline); every other call keeps the fixed 300 s `REQUEST_TIMEOUT`.
-  Timeouts are not retried in-client. `qwen3.8-27b-24k` is on trial as
-  the extraction model (ADR-009 amendment 2026-12-19). Before
+  Timeouts are not retried in-client. `qwen3.8-27b-32k` is on trial as
+  the extraction model (ADR-009 amendments 2026-12-19 and 2026-12-22). Before
   changing `EXTRACTION_MODEL`, run `cli/extraction-bakeoff.py` on real
   episodes rather than choosing by reputation.
 - **Touching the MCP wire protocol?** Re-read [ADR-008](docs/adr/008-mcp-wire-protocol.md).
@@ -231,6 +237,33 @@ burned once by mocked tests passing while a prod migration was broken.
   the processor through an `EpisodeProgress` guard that unregisters on drop;
   report new pipeline stages through that guard. Prompt/response capture is
   proposed in [ADR-016](docs/adr/016-llm-call-inspection.md), not built.
+- **Touching predicates or supersession?** Re-read
+  [ADR-019](docs/adr/019-open-predicates-and-judged-supersession.md).
+  There is no predicate registry: the extractor writes its own specific
+  snake_case predicates, and nothing may validate or map them against a
+  vocabulary. The object must be one the fact needs: a statement with no
+  clear object is skipped, never padded, and conditions stay in the
+  predicate. Padding comes in bursts, so judge prompt changes on repeated
+  runs with shuffled entity names. After each episode's facts are written, one
+  schema-constrained call (`prompts/supersession.txt`, `EXTRACTION_MODEL`,
+  `Thinking::Off`) judges which current facts sharing an entity the new
+  ones supersede; at most 80 candidates, dated by their source episodes'
+  `occurred_at` (fact `valid_from` is insert time), and a fact is never
+  retired by one asserted earlier. The judge is biased toward leaving facts
+  alone, and its failure is logged without failing the episode. The user has
+  the final say ([ADR-021](docs/adr/021-user-review-of-supersessions.md)):
+  calls apply at once, the dashboard's Supersessions page restores or keeps
+  them, and a restored pair must never be retired again by the judge, so
+  every judge-driven supersession goes through `apply_supersessions`.
+- **Touching the fact check?** Re-read
+  [ADR-020](docs/adr/020-fact-check-before-storage.md). Between extraction
+  and storage, one schema-constrained call per 50 facts
+  (`prompts/fact_check.txt`, `EXTRACTION_MODEL`, `Thinking::Off`) checks the
+  facts against the episode text. Only an explicit `unsupported` drops a
+  fact; a failed call keeps its facts and is logged without failing the
+  episode. Rejected facts are listed as `rejected_facts` in the episode's
+  `extraction_metrics`, and `forget_episode` removes them. Measure prompt
+  changes against labelled facts before shipping them.
 - **Touching the consolidation pipeline or summaries?** Re-read
   [ADR-012](docs/adr/012-consolidation-and-active-forgetting.md). Key
   invariants: summaries are derived artifacts (not episode content — ADR-005
@@ -238,9 +271,11 @@ burned once by mocked tests passing while a prod migration was broken.
   cluster by its prompt label (`F1`…`Fn`, mapped back to UUIDs in code; the
   hallucination guard rejects unknown labels); invalidated summaries
   are soft-deleted after `summary_invalidation_ttl_days` (default 30), not
-  immediately. The guard also rejects a summary that leaves any cluster
-  fact uncited, because recall suppresses all of a summary's source facts
-  once it is admitted. Synthesis is schema-constrained like extraction, summaries
+  immediately. Recall suppresses all of a summary's source facts once it
+  is admitted, so `source_facts` holds only the facts the summary cites;
+  uncited cluster facts stay visible on their own, and `cluster_facts`
+  records the whole cluster so selection still treats the entity as
+  covered. Synthesis is schema-constrained like extraction, summaries
   are embedded with the embedding model, and an entity's previous summary is
   invalidated when a new one is stored. Selection skips covered entities and
   puts the least recently attempted first, so failures don't hold the
@@ -274,8 +309,9 @@ burned once by mocked tests passing while a prod migration was broken.
 - **Touching the benchmark?** All three conditions (A/B/C) call the
   chat LLM so the `precision` column is comparable across the row —
   it measures fraction of expected entities mentioned in the answer.
-  B and C also record `details.retrieval_precision` (predicate-aware,
-  with hydrated entity names so warm-tier facts contribute). Run
+  B and C also record `details.retrieval_precision` (entity recall,
+  with hydrated entity names so warm-tier facts contribute; predicate
+  recall was dropped with the registry, ADR-019). Run
   `cli/loom-seed.py --namespace benchmark loom-engine/seed/benchmark/`
   (or click "Seed benchmark data" on the dashboard) and let extraction
   settle before reading the cards; an empty `benchmark` namespace

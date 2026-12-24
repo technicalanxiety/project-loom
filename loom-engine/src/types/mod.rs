@@ -13,5 +13,4 @@ pub mod episode;
 pub mod fact;
 pub mod ingestion;
 pub mod mcp;
-pub mod predicate;
 pub mod summary;
