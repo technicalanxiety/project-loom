@@ -18,6 +18,64 @@ pub struct DataPoint {
     pub v: f64,
 }
 
+/// A model Ollama holds in memory.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct LoadedModel {
+    pub name: String,
+    pub on_gpu: bool,
+    pub vram_mib: Option<u64>,
+}
+
+/// Outcome of the latest `/api/ps` poll. When it is not `Ok`, the model list
+/// is the last one Ollama reported.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OllamaStatus {
+    /// Not polled yet.
+    #[default]
+    Unknown,
+    Ok,
+    /// Connected but not answering. Ollama holds `/api/ps` requests while it
+    /// loads a large model, for up to about a minute.
+    Busy,
+    Unreachable,
+}
+
+/// One reading from the reporter on the LLM host.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct LlmHostSample {
+    pub name: String,
+    pub chip: String,
+    pub cpu_pct: f64,
+    pub mem_used_mib: u64,
+    pub mem_total_mib: u64,
+    pub mem_pressure: MemPressure,
+    pub swap_used_mib: u64,
+    pub gpu_pct: Option<f64>,
+    pub gpu_mem_mib: Option<u64>,
+    pub gpu_cores: Option<u32>,
+}
+
+/// macOS's own verdict on whether memory is short.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemPressure {
+    Normal,
+    Warning,
+    Critical,
+}
+
+/// Load on the machine that runs Ollama, written by `llm_host`.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct LlmHostState {
+    /// The last reading received, which may be old: compare `sampled_at`.
+    pub latest: Option<LlmHostSample>,
+    pub sampled_at: Option<i64>, // unix_ms
+    pub sparkline_gpu: VecDeque<DataPoint>,
+    pub sparkline_mem: VecDeque<DataPoint>,
+    pub sparkline_cpu: VecDeque<DataPoint>,
+}
+
 /// A recent extraction failure, surfaced on the runtime page's error tail.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ExtractionError {
@@ -28,7 +86,8 @@ pub struct ExtractionError {
 }
 
 /// In-memory telemetry state. Shared via `Arc<RwLock<_>>` between the sampler
-/// task and the SSE handler. All fields are written exclusively by the sampler.
+/// tasks and the SSE handler. `llm_host` belongs to its own task; every other
+/// field is written exclusively by the main sampler.
 #[derive(Debug, Default)]
 pub struct TelemetryState {
     // Host resources
@@ -37,9 +96,11 @@ pub struct TelemetryState {
     pub mem_total_mib: u64,
 
     // Ollama model state
-    pub ollama_model: Option<String>,
-    pub ollama_on_gpu: bool,
-    pub ollama_vram_mib: Option<u64>,
+    pub ollama_status: OllamaStatus,
+    pub ollama_models: Vec<LoadedModel>,
+
+    /// `None` when no reporter is configured.
+    pub llm_host: Option<LlmHostState>,
 
     // Pipeline stage latency (p50 over last 60 compilations)
     pub latency_classify_p50_ms: Option<f64>,

@@ -49,6 +49,9 @@ pub struct AppConfig {
     /// Maximum concurrent episode processing tasks (default: 4). Set to 1
     /// when running on an iGPU to avoid memory-bandwidth contention.
     pub worker_concurrency: usize,
+    /// URL of the load reporter on the machine that runs Ollama
+    /// (`ollama/host-metrics.py`), when that is not this machine.
+    pub llm_host_metrics_url: Option<String>,
     /// LLM / embedding service configuration.
     pub llm: LlmConfig,
 }
@@ -86,6 +89,7 @@ impl AppConfig {
     /// `ONLINE_POOL_MAX` (default 10), `OFFLINE_POOL_MAX` (default 5),
     /// `AZURE_OPENAI_URL`, `AZURE_OPENAI_KEY`,
     /// `EXTRACTION_TIMEOUT_SECS` (default 300; 0 disables the timeout),
+    /// `LLM_HOST_METRICS_URL`,
     /// `LOOM_HOST` (default `0.0.0.0`), `LOOM_PORT` (default `8080`)
     pub fn from_env() -> Result<Self, String> {
         let database_url =
@@ -164,6 +168,10 @@ impl AppConfig {
             ));
         }
 
+        let llm_host_metrics_url = env::var("LLM_HOST_METRICS_URL")
+            .ok()
+            .filter(|s| !s.is_empty());
+
         let loom_host = env::var("LOOM_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
         let loom_port = env::var("LOOM_PORT")
             .unwrap_or_else(|_| "8080".to_string())
@@ -208,6 +216,7 @@ impl AppConfig {
             episode_max_attempts,
             episode_backoff_base_secs,
             worker_concurrency,
+            llm_host_metrics_url,
             loom_host,
             loom_port,
             loom_bearer_token,

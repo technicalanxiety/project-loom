@@ -348,6 +348,10 @@ body {
   margin-bottom: var(--space-4);
 }
 
+.panel-grid.thirds {
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+}
+
 .panel {
   background: var(--surface-card);
   border: 1px solid var(--border-1);

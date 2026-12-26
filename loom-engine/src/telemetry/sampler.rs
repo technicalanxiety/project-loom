@@ -6,7 +6,8 @@
 //! that the SSE handler reads.
 //!
 //! Error handling: the sampler never panics. If Ollama or the DB is unreachable
-//! on a given tick, the last-known values remain in state and a single
+//! on a given tick, the last-known values remain in state (with `ollama_status`
+//! saying so for Ollama) and a single
 //! `tracing::warn!` is emitted on the healthy→error transition (and a
 //! `tracing::info!` on recovery) — steady-state failure does not spam the logs.
 
@@ -16,7 +17,9 @@ use sysinfo::System;
 use tokio_util::sync::CancellationToken;
 
 use crate::db::pool::DbPools;
-use crate::telemetry::state::{ExtractionError, SharedTelemetry, TelemetryState};
+use crate::telemetry::state::{
+    ExtractionError, LoadedModel, OllamaStatus, SharedTelemetry, TelemetryState,
+};
 
 /// How often the sampler wakes up. Host resources refresh every tick.
 const TICK: Duration = Duration::from_secs(1);
@@ -87,19 +90,19 @@ pub async fn run_sampler(
 
         let ollama_snapshot = if slow_path {
             match poll_ollama(&http, &ollama_base_url).await {
-                Ok(snap) => {
+                Ok(models) => {
                     if !ollama_healthy {
                         tracing::info!("telemetry: ollama reachable again");
                         ollama_healthy = true;
                     }
-                    Some(snap)
+                    Some((OllamaStatus::Ok, Some(models)))
                 }
                 Err(e) => {
                     if ollama_healthy {
                         tracing::warn!(error = %e, "telemetry: ollama /api/ps poll failed");
                         ollama_healthy = false;
                     }
-                    None
+                    Some((failure_status(&e), None))
                 }
             }
         } else {
@@ -134,10 +137,11 @@ pub async fn run_sampler(
         state.mem_used_mib = mem_used_mib;
         state.mem_total_mib = mem_total_mib;
 
-        if let Some(ollama) = ollama_snapshot {
-            state.ollama_model = ollama.model;
-            state.ollama_on_gpu = ollama.on_gpu;
-            state.ollama_vram_mib = ollama.vram_mib;
+        if let Some((status, models)) = ollama_snapshot {
+            state.ollama_status = status;
+            if let Some(models) = models {
+                state.ollama_models = models;
+            }
         }
 
         if let Some(db) = db_snapshot {
@@ -175,55 +179,36 @@ pub async fn run_sampler(
 // Ollama poll
 // ---------------------------------------------------------------------------
 
-struct OllamaSnapshot {
-    model: Option<String>,
-    on_gpu: bool,
-    vram_mib: Option<u64>,
-}
-
-async fn poll_ollama(http: &reqwest::Client, base_url: &str) -> Result<OllamaSnapshot, String> {
-    let url = format!("{}/api/ps", base_url.trim_end_matches('/'));
-    let resp = http
-        .get(&url)
+async fn poll_ollama(
+    http: &reqwest::Client,
+    base_url: &str,
+) -> Result<Vec<LoadedModel>, reqwest::Error> {
+    let ps: OllamaPsResponse = http
+        .get(format!("{}/api/ps", base_url.trim_end_matches('/')))
         .timeout(OLLAMA_TIMEOUT)
         .send()
-        .await
-        .map_err(|e| format!("request: {e}"))?;
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
 
-    if !resp.status().is_success() {
-        // 5xx / 404 — treat as "no model loaded" without flagging the transport
-        // as broken. The server is reachable, it just has nothing to report.
-        return Ok(OllamaSnapshot {
-            model: None,
-            on_gpu: false,
-            vram_mib: None,
-        });
-    }
+    Ok(ps
+        .models
+        .into_iter()
+        .map(|m| LoadedModel {
+            name: m.name,
+            on_gpu: m.size_vram > 0,
+            vram_mib: (m.size_vram > 0).then_some(m.size_vram / 1024 / 1024),
+        })
+        .collect())
+}
 
-    let ps: OllamaPsResponse = resp.json().await.map_err(|e| format!("decode: {e}"))?;
-
-    if ps.models.is_empty() {
-        return Ok(OllamaSnapshot {
-            model: None,
-            on_gpu: false,
-            vram_mib: None,
-        });
-    }
-
-    // Loom only keeps one model resident at a time; take the first entry.
-    let m = &ps.models[0];
-    let on_gpu = m.size_vram > 0;
-    let vram_mib = if on_gpu {
-        Some(m.size_vram / 1024 / 1024)
+fn failure_status(error: &reqwest::Error) -> OllamaStatus {
+    if error.is_timeout() && !error.is_connect() {
+        OllamaStatus::Busy
     } else {
-        None
-    };
-
-    Ok(OllamaSnapshot {
-        model: Some(m.name.clone()),
-        on_gpu,
-        vram_mib,
-    })
+        OllamaStatus::Unreachable
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -375,111 +360,84 @@ mod tests {
         crate::crypto::ensure_crypto_provider();
     }
 
-    #[tokio::test]
-    async fn poll_ollama_maps_loaded_gpu_model() {
+    async fn serve_ps(response: ResponseTemplate) -> MockServer {
         setup();
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/ps"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "models": [{
-                    "name": "gemma4:26b",
-                    // 8 GiB reported — non-zero means on GPU
-                    "size_vram": 8_u64 * 1024 * 1024 * 1024,
-                }]
-            })))
+            .respond_with(response)
             .mount(&server)
             .await;
-
-        let http = reqwest::Client::new();
-        let snap = poll_ollama(&http, &server.uri()).await.expect("ok");
-
-        assert_eq!(snap.model.as_deref(), Some("gemma4:26b"));
-        assert!(snap.on_gpu);
-        assert_eq!(snap.vram_mib, Some(8192));
+        server
     }
 
     #[tokio::test]
-    async fn poll_ollama_reports_cpu_when_size_vram_zero() {
-        setup();
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/api/ps"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "models": [{ "name": "qwen2.5:14b", "size_vram": 0 }]
-            })))
-            .mount(&server)
-            .await;
+    async fn poll_ollama_lists_every_loaded_model() {
+        let server = serve_ps(ResponseTemplate::new(200).set_body_json(json!({
+            "models": [
+                { "name": "gemma4:26b", "size_vram": 8_u64 * 1024 * 1024 * 1024 },
+                { "name": "nomic-embed-text", "size_vram": 0 },
+            ]
+        })))
+        .await;
 
-        let http = reqwest::Client::new();
-        let snap = poll_ollama(&http, &server.uri()).await.expect("ok");
+        let models = poll_ollama(&reqwest::Client::new(), &server.uri())
+            .await
+            .expect("ok");
 
-        assert_eq!(snap.model.as_deref(), Some("qwen2.5:14b"));
-        assert!(!snap.on_gpu);
-        assert_eq!(snap.vram_mib, None);
+        assert_eq!(
+            models,
+            vec![
+                LoadedModel {
+                    name: "gemma4:26b".into(),
+                    on_gpu: true,
+                    vram_mib: Some(8192),
+                },
+                LoadedModel {
+                    name: "nomic-embed-text".into(),
+                    on_gpu: false,
+                    vram_mib: None,
+                },
+            ]
+        );
     }
 
     #[tokio::test]
-    async fn poll_ollama_empty_models_means_no_model_loaded() {
-        setup();
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/api/ps"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "models": [] })))
-            .mount(&server)
-            .await;
-
-        let http = reqwest::Client::new();
-        let snap = poll_ollama(&http, &server.uri()).await.expect("ok");
-
-        assert!(snap.model.is_none());
-        assert!(!snap.on_gpu);
-        assert!(snap.vram_mib.is_none());
+    async fn poll_ollama_empty_list_means_no_model_loaded() {
+        let server =
+            serve_ps(ResponseTemplate::new(200).set_body_json(json!({ "models": [] }))).await;
+        // A trailing slash on the base URL must not produce //api/ps.
+        let models = poll_ollama(&reqwest::Client::new(), &format!("{}/", server.uri()))
+            .await
+            .expect("ok");
+        assert!(models.is_empty());
     }
 
     #[tokio::test]
-    async fn poll_ollama_non_2xx_returns_no_model_loaded() {
-        // Ollama reachable but returning an error body — treat as
-        // "no model loaded" rather than flagging the transport as broken.
-        setup();
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/api/ps"))
-            .respond_with(ResponseTemplate::new(500))
-            .mount(&server)
-            .await;
-
-        let http = reqwest::Client::new();
-        let snap = poll_ollama(&http, &server.uri()).await.expect("ok");
-
-        assert!(snap.model.is_none());
-        assert!(!snap.on_gpu);
+    async fn slow_answer_is_busy_not_unreachable() {
+        let server = serve_ps(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "models": [] }))
+                .set_delay(OLLAMA_TIMEOUT + Duration::from_secs(1)),
+        )
+        .await;
+        let error = poll_ollama(&reqwest::Client::new(), &server.uri())
+            .await
+            .expect_err("times out");
+        assert_eq!(failure_status(&error), OllamaStatus::Busy);
     }
 
     #[tokio::test]
-    async fn poll_ollama_connection_error_surfaces_as_err() {
-        // A port that cannot accept connections → request layer error.
-        // This is the path that triggers the healthy→unhealthy log
-        // transition in run_sampler.
+    async fn refused_connection_and_error_status_are_unreachable() {
         setup();
         let http = reqwest::Client::new();
-        let res = poll_ollama(&http, "http://127.0.0.1:1").await;
-        assert!(res.is_err());
-    }
+        let refused = poll_ollama(&http, "http://127.0.0.1:1")
+            .await
+            .expect_err("refused");
+        assert_eq!(failure_status(&refused), OllamaStatus::Unreachable);
 
-    #[tokio::test]
-    async fn poll_ollama_trims_trailing_slash_from_base_url() {
-        setup();
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/api/ps"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "models": [] })))
-            .mount(&server)
-            .await;
-
-        // Pass the base URL with a trailing slash — must not produce //api/ps.
-        let http = reqwest::Client::new();
-        let url_with_slash = format!("{}/", server.uri());
-        poll_ollama(&http, &url_with_slash).await.expect("ok");
+        let server = serve_ps(ResponseTemplate::new(500)).await;
+        let failed = poll_ollama(&http, &server.uri()).await.expect_err("500");
+        assert_eq!(failure_status(&failed), OllamaStatus::Unreachable);
     }
 }

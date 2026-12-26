@@ -546,17 +546,57 @@ export interface ActiveEpisode {
   facts_extracted: number | null;
 }
 
+export interface LoadedModel {
+  name: string;
+  on_gpu: boolean;
+  vram_mib: number | null;
+}
+
+/**
+ * Latest `/api/ps` poll. `busy` means Ollama accepted the connection but did
+ * not answer, which it does while loading a large model. Unless `ok`, the
+ * model list is the last one Ollama reported.
+ */
+export type OllamaStatus = 'unknown' | 'ok' | 'busy' | 'unreachable';
+
+export type MemPressure = 'normal' | 'warning' | 'critical';
+
+export interface LlmHostSample {
+  name: string;
+  chip: string;
+  cpu_pct: number;
+  mem_used_mib: number;
+  mem_total_mib: number;
+  mem_pressure: MemPressure;
+  swap_used_mib: number;
+  gpu_pct: number | null;
+  gpu_mem_mib: number | null;
+  gpu_cores: number | null;
+}
+
+/** Load on the machine that runs Ollama. */
+export interface LlmHost {
+  /** Last reading received; may be old, see `sampled_at`. */
+  latest: LlmHostSample | null;
+  /** Unix milliseconds. */
+  sampled_at: number | null;
+  sparkline_gpu: DataPoint[];
+  sparkline_mem: DataPoint[];
+  sparkline_cpu: DataPoint[];
+}
+
 /** Snapshot pushed over SSE once per second. */
 export interface TelemetrySnapshot {
   ts: number;
-  // Host
+  // The machine Loom runs on
   cpu_pct: number;
   mem_used_mib: number;
   mem_total_mib: number;
   // Ollama
-  ollama_model: string | null;
-  ollama_on_gpu: boolean;
-  ollama_vram_mib: number | null;
+  ollama_status: OllamaStatus;
+  ollama_models: LoadedModel[];
+  /** Null when no LLM host reporter is configured. */
+  llm_host: LlmHost | null;
   // Pipeline stage latencies (p50, ms)
   latency_classify_p50_ms: number | null;
   latency_retrieve_p50_ms: number | null;

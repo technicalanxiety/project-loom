@@ -59,6 +59,7 @@ fn app_no_db() -> Router {
         episode_max_attempts: 5,
         episode_backoff_base_secs: 30,
         worker_concurrency: 1,
+        llm_host_metrics_url: None,
         loom_host: "0.0.0.0".into(),
         loom_port: 8080,
         loom_bearer_token: TEST_BEARER_TOKEN.into(),

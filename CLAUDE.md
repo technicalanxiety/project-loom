@@ -235,7 +235,11 @@ burned once by mocked tests passing while a prod migration was broken.
   second from an in-process ring buffer — no time-series store.
   In-flight episodes come from the `ActiveEpisodes` registry, written by
   the processor through an `EpisodeProgress` guard that unregisters on drop;
-  report new pipeline stages through that guard. Prompt/response capture is
+  report new pipeline stages through that guard. The LLM host's CPU, memory and
+  GPU come from `ollama/host-metrics.py` on that machine, polled by
+  `telemetry/llm_host.rs` when `LLM_HOST_METRICS_URL` is set. An `/api/ps`
+  timeout means Ollama is busy (it holds the request while loading a model),
+  not that no model is loaded. Prompt/response capture is
   proposed in [ADR-016](docs/adr/016-llm-call-inspection.md), not built.
 - **Touching predicates or supersession?** Re-read
   [ADR-019](docs/adr/019-open-predicates-and-judged-supersession.md).
