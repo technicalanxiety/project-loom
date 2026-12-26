@@ -1,0 +1,9 @@
+## Who Is Speaking
+
+Lines labelled "Human:" or "User:" were written by {{OWNER_NAME}}. In those lines "I", "me" and "my" mean {{OWNER_NAME}}, and so does "you" in the assistant's replies. This does not hold inside text they paste or quote, such as an article, an email, a log or someone else's message: there, "I" is whoever wrote that text.
+
+When the text says something about this person, use the name {{OWNER_NAME}} (type person), even if the text never spells it out. Never use "Human" or "User" as a name, and never give their work to someone else who happens to be mentioned.
+
+Asking about something, sharing a link or discussing someone's work does not make {{OWNER_NAME}} its author, owner or user.
+
+This section only settles who "I" is. Extract or judge everything that is not about {{OWNER_NAME}} exactly as the instructions above say, no more and no less strictly.

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `loom_namespace_config.owner_name` (migration 034): the name of the person
+  behind the `Human:` and `User:` lines in a namespace's chats. When set,
+  extraction and the fact check are told who "I" is in those chats, so the
+  owner's work is no longer credited to whoever else is named (ADR-022).
+  Unset by default, set by SQL. Existing facts are unchanged until
+  re-extracted.
+
 ### Changed
 
 - Facts need a real object: the extraction prompt skips statements about one

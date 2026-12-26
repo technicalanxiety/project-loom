@@ -16,6 +16,7 @@ use serde::Deserialize;
 use crate::config::LlmConfig;
 use crate::llm::client::{LlmClient, Thinking};
 use crate::llm::extraction::sanitize_schema_for_ollama;
+use crate::llm::owner::with_owner_note;
 use crate::pipeline::offline::supersede::label_index;
 use crate::types::fact::ExtractedFact;
 
@@ -95,24 +96,29 @@ fn rejected_from_response(response: &FactCheckResponse, len: usize) -> HashSet<u
 /// Check facts against the episode they came from.
 ///
 /// Returns the indices into `facts` that the text does not support. A batch
-/// whose call fails or cannot be parsed contributes none.
+/// whose call fails or cannot be parsed contributes none. Without `owner_note`
+/// a correct fact about the owner looks unsupported in a chat that says only
+/// "Human" (ADR-022).
 #[tracing::instrument(skip_all, fields(facts = facts.len()))]
 pub async fn find_unsupported_facts(
     client: &LlmClient,
     config: &LlmConfig,
     episode_content: &str,
     facts: &[&ExtractedFact],
+    owner_note: Option<&str>,
 ) -> HashSet<usize> {
     let mut schema =
         serde_json::to_value(schema_for!(FactCheckResponse)).expect("schema serializes to JSON");
     sanitize_schema_for_ollama(&mut schema);
+
+    let system_prompt = with_owner_note(FACT_CHECK_PROMPT, owner_note);
 
     let mut rejected = HashSet::new();
     for (batch_no, batch) in facts.chunks(FACTS_PER_CALL).enumerate() {
         let response = client
             .call_llm_with_schema(
                 &config.extraction_model,
-                FACT_CHECK_PROMPT,
+                &system_prompt,
                 &format_check_prompt(episode_content, batch),
                 "fact_check",
                 &schema,
@@ -237,7 +243,7 @@ mod tests {
         let facts: Vec<ExtractedFact> = (1..=52).map(fact).collect();
         let refs: Vec<&ExtractedFact> = facts.iter().collect();
         let (client, config) = client_for(&server);
-        let rejected = find_unsupported_facts(&client, &config, "text", &refs).await;
+        let rejected = find_unsupported_facts(&client, &config, "text", &refs, None).await;
         assert_eq!(rejected, HashSet::from([49, 51]));
     }
 
@@ -255,9 +261,11 @@ mod tests {
                 .await;
             let f = fact(1);
             let (client, config) = client_for(&server);
-            assert!(find_unsupported_facts(&client, &config, "text", &[&f])
-                .await
-                .is_empty());
+            assert!(
+                find_unsupported_facts(&client, &config, "text", &[&f], None)
+                    .await
+                    .is_empty()
+            );
         }
     }
 

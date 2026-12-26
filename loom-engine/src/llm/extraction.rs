@@ -17,6 +17,7 @@ use thiserror::Error;
 
 use crate::config::LlmConfig;
 use crate::llm::client::{LlmClient, LlmError, Thinking};
+use crate::llm::owner::with_owner_note;
 use crate::types::entity::ExtractedEntity;
 use crate::types::fact::ExtractedFact;
 
@@ -99,7 +100,8 @@ pub struct FactExtractionResult {
 ///
 /// Sends the episode content to the LLM with the entity extraction system
 /// prompt, deserializes the JSON response into [`ExtractedEntity`] structs,
-/// and validates that each entity has a non-empty name.
+/// and validates that each entity has a non-empty name. `owner_note` says who
+/// the human in a labelled chat is (ADR-022).
 ///
 /// # Errors
 ///
@@ -109,6 +111,7 @@ pub async fn extract_entities(
     client: &LlmClient,
     config: &LlmConfig,
     episode_content: &str,
+    owner_note: Option<&str>,
 ) -> Result<EntityExtractionResult, ExtractionError> {
     let model = &config.extraction_model;
 
@@ -125,7 +128,7 @@ pub async fn extract_entities(
     let response = client
         .call_llm_with_schema(
             model,
-            ENTITY_EXTRACTION_PROMPT,
+            &with_owner_note(ENTITY_EXTRACTION_PROMPT, owner_note),
             episode_content,
             "entity_extraction",
             &schema,
@@ -190,6 +193,7 @@ fn normalize_entity_name(name: &str) -> String {
 /// * `config` — LLM configuration with model names.
 /// * `episode_content` — The raw episode text to extract facts from.
 /// * `entity_names` — Names of entities already extracted from this episode.
+/// * `owner_note` — Who the human in a labelled chat is (ADR-022).
 ///
 /// # Errors
 ///
@@ -200,6 +204,7 @@ pub async fn extract_facts(
     config: &LlmConfig,
     episode_content: &str,
     entity_names: &[String],
+    owner_note: Option<&str>,
 ) -> Result<FactExtractionResult, ExtractionError> {
     let model = &config.extraction_model;
 
@@ -210,7 +215,7 @@ pub async fn extract_facts(
         "starting fact extraction"
     );
 
-    let system_prompt = assemble_fact_prompt(entity_names);
+    let system_prompt = with_owner_note(&assemble_fact_prompt(entity_names), owner_note);
 
     let mut schema = serde_json::to_value(schema_for!(FactExtractionResponse))
         .map_err(|e| ExtractionError::Deserialization(format!("fact schema build: {e}")))?;
@@ -817,9 +822,14 @@ mod tests {
             .await;
 
         let (client, config) = test_config(&server.uri());
-        let result = extract_entities(&client, &config, "Alice uses Rust for systems programming")
-            .await
-            .expect("should extract entities");
+        let result = extract_entities(
+            &client,
+            &config,
+            "Alice uses Rust for systems programming",
+            None,
+        )
+        .await
+        .expect("should extract entities");
 
         assert_eq!(result.entities.len(), 2);
         assert_eq!(result.entities[0].name, "Rust");
@@ -846,7 +856,7 @@ mod tests {
             .await;
 
         let (client, config) = test_config(&server.uri());
-        let err = extract_entities(&client, &config, "some episode content")
+        let err = extract_entities(&client, &config, "some episode content", None)
             .await
             .unwrap_err();
 
@@ -883,7 +893,7 @@ mod tests {
             .await;
 
         let (client, config) = test_config(&server.uri());
-        let err = extract_entities(&client, &config, "some episode content")
+        let err = extract_entities(&client, &config, "some episode content", None)
             .await
             .unwrap_err();
 
@@ -928,6 +938,7 @@ mod tests {
             &config,
             "Project Sentinel uses Rust",
             &["Project Sentinel".to_string(), "Rust".to_string()],
+            None,
         )
         .await
         .expect("should extract facts");
@@ -969,9 +980,15 @@ mod tests {
             .await;
 
         let (client, config) = test_config(&server.uri());
-        let err = extract_facts(&client, &config, "some content", &["Rust".to_string()])
-            .await
-            .unwrap_err();
+        let err = extract_facts(
+            &client,
+            &config,
+            "some content",
+            &["Rust".to_string()],
+            None,
+        )
+        .await
+        .unwrap_err();
 
         assert!(matches!(err, ExtractionError::Validation(_)));
         assert!(err.to_string().contains("empty subject"));
@@ -1012,6 +1029,7 @@ mod tests {
             &config,
             "some content",
             &["Alice".to_string(), "Rust".to_string()],
+            None,
         )
         .await
         .unwrap_err();
@@ -1103,6 +1121,7 @@ mod tests {
                 "Rust".to_string(),
                 "Design Doc".to_string(),
             ],
+            None,
         )
         .await
         .expect("should extract multiple facts");

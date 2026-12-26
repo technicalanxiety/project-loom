@@ -229,3 +229,47 @@ async fn a_failed_check_keeps_the_facts_and_completes_the_episode() {
             .expect("status");
     assert_eq!(status, "completed");
 }
+
+/// System prompts sent for one episode, by schema name.
+async fn system_prompts(server: &MockServer) -> Vec<(String, String)> {
+    server
+        .received_requests()
+        .await
+        .expect("recording is on")
+        .iter()
+        .filter(|r| r.url.path() == "/v1/chat/completions")
+        .map(|r| {
+            let body: Value = r.body_json().expect("JSON body");
+            let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+            (
+                text(&body["response_format"]["json_schema"]["name"]),
+                text(&body["messages"][0]["content"]),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_owner_is_named_to_extraction_and_check_in_labelled_chats_only() {
+    let pool = setup_test_pool().await;
+    let ns = format!("test-ns-{}", Uuid::new_v4());
+    let chat_ep = episode(&pool, &ns, "Human: Loom is written in Rust.").await;
+    let essay = episode(&pool, &ns, "Loom is written in Rust.").await;
+    sqlx::query(
+        "UPDATE loom_namespace_config SET owner_name = 'Ada Lovelace' WHERE namespace = $1",
+    )
+    .bind(&ns)
+    .execute(&pool)
+    .await
+    .expect("set owner");
+
+    for (ep, named) in [(&chat_ep, true), (&essay, false)] {
+        let (server, client, config) = mock_llm(rejects_bundler()).await;
+        run(&pool, &client, &config, ep).await;
+        let prompts = system_prompts(&server).await;
+        for schema in ["entity_extraction", "fact_extraction", "fact_check"] {
+            let (_, prompt) = prompts.iter().find(|(n, _)| n == schema).expect(schema);
+            assert_eq!(prompt.contains("Ada Lovelace"), named, "{schema}");
+        }
+    }
+}

@@ -264,6 +264,14 @@ burned once by mocked tests passing while a prod migration was broken.
   episode. Rejected facts are listed as `rejected_facts` in the episode's
   `extraction_metrics`, and `forget_episode` removes them. Measure prompt
   changes against labelled facts before shipping them.
+- **Touching speaker labels or the owner setting?** Re-read
+  [ADR-022](docs/adr/022-owner-name-in-extraction.md). When
+  `loom_namespace_config.owner_name` is set and the episode has `Human:` or
+  `User:` lines, `prompts/owner_note.txt` is appended to the entity, fact and
+  fact-check prompts; all three must get it. Never rewrite the labels in the
+  content (ADR-005). The name must match the owner's existing entity. Keep the
+  note narrow: a broader wording cost good facts that had nothing to do with
+  the owner.
 - **Touching the consolidation pipeline or summaries?** Re-read
   [ADR-012](docs/adr/012-consolidation-and-active-forgetting.md). Key
   invariants: summaries are derived artifacts (not episode content — ADR-005
