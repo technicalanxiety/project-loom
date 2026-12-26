@@ -4,3 +4,4 @@ pub mod classification;
 pub mod client;
 pub mod embeddings;
 pub mod extraction;
+pub mod owner;

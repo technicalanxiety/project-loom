@@ -20,6 +20,7 @@ use crate::db::facts::NewFact;
 use crate::llm::client::LlmClient;
 use crate::llm::embeddings::{self, EmbeddingError, EmbeddingRole};
 use crate::llm::extraction::{self, EntityExtractionResult, ExtractionError, FactExtractionResult};
+use crate::llm::owner;
 use crate::pipeline::offline::fact_check;
 use crate::pipeline::offline::resolve::{self, ResolveError};
 use crate::pipeline::offline::state;
@@ -343,7 +344,13 @@ pub async fn run_full_extraction_pipeline(
     tracing::debug!(episode_id = %episode_id, "step 2: extracting entities");
     progress.stage(Stage::ExtractEntities);
 
-    let entity_result = extract_entities_from_episode(client, config, &episode.content).await?;
+    let owner_name = namespace_owner(pool, namespace)
+        .await
+        .map_err(|e| PipelineError::Database(e.to_string()))?;
+    let owner_note = owner::owner_note(owner_name.as_deref(), &episode.content);
+    let entity_result =
+        extract_entities_from_episode(client, config, &episode.content, owner_note.as_deref())
+            .await?;
 
     let extraction_model = entity_result.model.clone();
     let extracted_entities = entity_result.entities;
@@ -407,10 +414,9 @@ pub async fn run_full_extraction_pipeline(
         client,
         config,
         pool,
-        namespace,
-        &episode.content,
-        episode_id,
+        episode,
         &entity_map,
+        owner_note.as_deref(),
         progress,
     )
     .await?;
@@ -550,6 +556,16 @@ fn count_conflict_flagged(_results: &[ResolutionResult]) -> usize {
 // Public API
 // ---------------------------------------------------------------------------
 
+/// The namespace's `owner_name`, `None` if it is unset (ADR-022).
+async fn namespace_owner(pool: &PgPool, namespace: &str) -> Result<Option<String>, sqlx::Error> {
+    let owner: Option<Option<String>> =
+        sqlx::query_scalar("SELECT owner_name FROM loom_namespace_config WHERE namespace = $1")
+            .bind(namespace)
+            .fetch_optional(pool)
+            .await?;
+    Ok(owner.flatten())
+}
+
 /// Extract entities from episode content, validate entity types, and return
 /// only those with valid [`EntityType`] values.
 ///
@@ -569,8 +585,10 @@ pub async fn extract_entities_from_episode(
     client: &LlmClient,
     config: &LlmConfig,
     episode_content: &str,
+    owner_note: Option<&str>,
 ) -> Result<ValidatedExtractionResult, ExtractionError> {
-    let raw_result = extraction::extract_entities(client, config, episode_content).await?;
+    let raw_result =
+        extraction::extract_entities(client, config, episode_content, owner_note).await?;
 
     let validated = validate_entity_types(raw_result);
 
@@ -621,8 +639,11 @@ pub async fn extract_facts_from_episode(
     namespace: &str,
     episode_content: &str,
     entity_names: &[String],
+    owner_note: Option<&str>,
 ) -> Result<FactExtractionResult, FactExtractionPipelineError> {
-    let result = extraction::extract_facts(client, config, episode_content, entity_names).await?;
+    let result =
+        extraction::extract_facts(client, config, episode_content, entity_names, owner_note)
+            .await?;
 
     tracing::info!(
         fact_count = result.facts.len(),
@@ -686,10 +707,10 @@ pub struct FactOrchestrationResult {
 /// inserts, or supersession's database writes fail. A failed fact check or
 /// supersession judge call is logged, not returned.
 #[tracing::instrument(
-    skip(client, config, pool, episode_content, entity_map, progress),
+    skip(client, config, pool, episode, entity_map, owner_note, progress),
     fields(
-        namespace,
-        episode_id = %episode_id,
+        namespace = %episode.namespace,
+        episode_id = %episode.id,
         entity_count = entity_map.len(),
     )
 )]
@@ -697,18 +718,25 @@ pub async fn orchestrate_fact_extraction(
     client: &LlmClient,
     config: &LlmConfig,
     pool: &PgPool,
-    namespace: &str,
-    episode_content: &str,
-    episode_id: Uuid,
+    episode: &Episode,
     entity_map: &HashMap<String, Uuid>,
+    owner_note: Option<&str>,
     progress: &EpisodeProgress,
 ) -> Result<FactOrchestrationResult, FactExtractionPipelineError> {
+    let (episode_id, namespace) = (episode.id, episode.namespace.as_str());
+
     // Step 1: Extract raw facts from the LLM.
     let entity_names: Vec<String> = entity_map.keys().cloned().collect();
 
-    let extraction_result =
-        extract_facts_from_episode(client, config, namespace, episode_content, &entity_names)
-            .await?;
+    let extraction_result = extract_facts_from_episode(
+        client,
+        config,
+        namespace,
+        &episode.content,
+        &entity_names,
+        owner_note,
+    )
+    .await?;
 
     let model = extraction_result.model.clone();
     let facts = extraction_result.facts;
@@ -780,7 +808,8 @@ pub async fn orchestrate_fact_extraction(
     progress.stage(Stage::CheckFacts);
     let to_check: Vec<&ExtractedFact> = resolved.iter().map(|(fact, _, _)| *fact).collect();
     let unsupported =
-        fact_check::find_unsupported_facts(client, config, episode_content, &to_check).await;
+        fact_check::find_unsupported_facts(client, config, &episode.content, &to_check, owner_note)
+            .await;
 
     // Step 4: Insert the supported facts with provenance.
     progress.stage(Stage::WriteFacts);
@@ -1194,10 +1223,14 @@ mod tests {
 
         let client = crate::llm::client::LlmClient::new(&config).expect("should build client");
 
-        let result =
-            extract_entities_from_episode(&client, &config, "Alice uses Rust for programming")
-                .await
-                .expect("should extract entities");
+        let result = extract_entities_from_episode(
+            &client,
+            &config,
+            "Alice uses Rust for programming",
+            None,
+        )
+        .await
+        .expect("should extract entities");
 
         // "alien" type should be rejected.
         assert_eq!(result.entities.len(), 2);
@@ -1239,7 +1272,7 @@ mod tests {
 
         let client = crate::llm::client::LlmClient::new(&config).expect("should build client");
 
-        let err = extract_entities_from_episode(&client, &config, "some content")
+        let err = extract_entities_from_episode(&client, &config, "some content", None)
             .await
             .unwrap_err();
 
