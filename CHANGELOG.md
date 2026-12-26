@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- GitHub runs the engine and dashboard checks, including the database tests, on
+  pull requests and on `main`. Images are published only if they all pass.
+
 - `loom_namespace_config.owner_name` (migration 034): the name of the person
   behind the `Human:` and `User:` lines in a namespace's chats. When set,
   extraction and the fact check are told who "I" is in those chats, so the
