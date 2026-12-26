@@ -3,8 +3,9 @@
  *
  * Subscribes to /dashboard/api/stream/telemetry via EventSource and renders:
  *   - Page header with a `.pulse` ring while connected, `.pill-error` when not
- *   - KPI strip with the headline numbers (CPU, memory, total p50, queue, model)
- *   - System resources panel-grid (CPU + memory) with `.gauge` + sparkline
+ *   - KPI strip with the headline numbers (CPU, memory, total p50, queue, models)
+ *   - LLM host panel-grid (GPU, memory, CPU, loaded models), when configured
+ *   - Loom host panel-grid (CPU + memory) with `.gauge` + sparkline
  *   - Pipeline panel-grid (stage latency + ingestion queue) with `.stage-row`
  *     and `.queue-grid`
  *   - In-flight episodes `.tbl` with a per-episode `.stage-steps` tracker
@@ -16,6 +17,8 @@
  */
 import { useState } from 'react';
 import { requeueAllFailedEpisodes } from '../api/client';
+import { LlmHostSection, ModelStatus } from '../components/LlmHost';
+import { Gauge, Sparkline } from '../components/Meters';
 import { useTelemetryStream } from '../hooks/useTelemetryStream';
 import {
   cpuTone,
@@ -28,41 +31,7 @@ import {
   TONE_CLASS,
   type Tone,
 } from '../lib/thresholds';
-import type { ActiveEpisode, DataPoint, EpisodeStage, ExtractionError } from '../types';
-
-// ── Inline SVG sparkline ─────────────────────────────────────────────────────
-
-function Sparkline({ data, color = 'var(--indigo-500)' }: { data: DataPoint[]; color?: string }) {
-  if (data.length < 2) {
-    return <svg viewBox="0 0 240 40" preserveAspectRatio="none" aria-hidden="true" />;
-  }
-
-  const values = data.map((d) => d.v);
-  const min = Math.min(...values);
-  const max = Math.max(...values);
-  const range = max - min || 1;
-
-  const width = 240;
-  const height = 40;
-  const xStep = width / (data.length - 1);
-  const yScale = (v: number) => height - ((v - min) / range) * (height - 4) - 2;
-
-  const points = data.map((d, i) => `${i * xStep},${yScale(d.v)}`).join(' ');
-  const areaPoints = `0,${height} ${points} ${(data.length - 1) * xStep},${height}`;
-
-  return (
-    <svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" aria-hidden="true">
-      <polygon points={areaPoints} fill={color} fillOpacity={0.15} />
-      <polyline
-        points={points}
-        fill="none"
-        stroke={color}
-        strokeWidth={1.5}
-        strokeLinejoin="round"
-      />
-    </svg>
-  );
-}
+import type { ActiveEpisode, EpisodeStage, ExtractionError } from '../types';
 
 // ── Pipeline stage row ───────────────────────────────────────────────────────
 
@@ -102,35 +71,6 @@ function StageLatency({
         <span style={{ width: `${pct}%` }} />
       </div>
       <span className="stage-value">{ms.toFixed(0)} ms</span>
-    </div>
-  );
-}
-
-// ── Bar gauge (CPU / memory) ─────────────────────────────────────────────────
-
-function Gauge({
-  value,
-  label,
-  tone,
-  foot,
-}: {
-  value: number;
-  label: string;
-  tone: Tone;
-  foot?: string;
-}) {
-  const pct = Math.min(value, 100);
-  const className = tone === 'ok' ? 'gauge' : `gauge ${TONE_CLASS[tone]}`;
-  return (
-    <div className={className}>
-      <div className="gauge-head">
-        <span className="gauge-label">{label}</span>
-        <span className="gauge-value">{value.toFixed(0)}%</span>
-      </div>
-      <div className="gauge-track">
-        <div className="gauge-fill" style={{ width: `${pct}%` }} />
-      </div>
-      {foot && <div className="gauge-foot">{foot}</div>}
     </div>
   );
 }
@@ -329,14 +269,14 @@ export function RuntimePage() {
       {/* Headline numbers up top */}
       <div className="kpi-grid">
         <div className="kpi accent">
-          <div className="kpi-eyebrow">CPU</div>
+          <div className="kpi-eyebrow">Loom CPU</div>
           <div className="kpi-value numeric" style={kpiToneStyle(cpuToneValue)}>
             {snap.cpu_pct.toFixed(0)}
             <span className="kpi-unit">%</span>
           </div>
         </div>
         <div className="kpi">
-          <div className="kpi-eyebrow">Memory</div>
+          <div className="kpi-eyebrow">Loom memory</div>
           <div className="kpi-value numeric" style={kpiToneStyle(memToneValue)}>
             {memPct.toFixed(0)}
             <span className="kpi-unit">%</span>
@@ -364,35 +304,17 @@ export function RuntimePage() {
           </div>
         </div>
         <div className="kpi">
-          <div className="kpi-eyebrow">Active model</div>
-          {snap.ollama_model ? (
-            <>
-              <div className="kpi-value model">{snap.ollama_model}</div>
-              <div className="kpi-sub" style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                <span className={`pill ${snap.ollama_on_gpu ? 'pill-success' : 'pill-neutral'}`}>
-                  <span className="dot" />
-                  {snap.ollama_on_gpu ? 'GPU' : 'CPU'}
-                </span>
-                {snap.ollama_vram_mib !== null && (
-                  <span>VRAM {snap.ollama_vram_mib.toLocaleString()} MiB</span>
-                )}
-              </div>
-            </>
-          ) : (
-            <>
-              <div className="kpi-value model" style={{ color: 'var(--fg-disabled)' }}>
-                no model loaded
-              </div>
-              <div className="kpi-sub">Ollama may be starting up</div>
-            </>
-          )}
+          <div className="kpi-eyebrow">Loaded models</div>
+          <ModelStatus status={snap.ollama_status} models={snap.ollama_models} />
         </div>
       </div>
 
-      {/* System resources */}
+      {snap.llm_host && <LlmHostSection host={snap.llm_host} now={snap.ts} />}
+
+      {/* Loom host */}
       <div className="section-head">
         <h3>
-          System resources <span className="count-pill">live</span>
+          Loom host <span className="count-pill">live</span>
         </h3>
       </div>
       <div className="panel-grid">

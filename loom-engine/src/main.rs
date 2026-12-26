@@ -362,6 +362,14 @@ async fn main() {
         cancel_token.clone(),
     ));
 
+    if let Some(url) = state.config.llm_host_metrics_url.clone() {
+        tokio::spawn(telemetry::llm_host::run_llm_host_sampler(
+            state.telemetry.clone(),
+            url,
+            cancel_token.clone(),
+        ));
+    }
+
     let _scheduler_handles = scheduler::start_scheduler(
         state.pools.offline.clone(),
         state.llm_client.clone(),

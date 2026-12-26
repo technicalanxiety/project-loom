@@ -7,6 +7,8 @@
  * become wrong in production more than twice, promote them to a config.
  */
 
+import type { MemPressure } from '../types';
+
 export type Tone = 'ok' | 'warn' | 'crit';
 
 /**
@@ -35,6 +37,16 @@ export function memTone(usedMib: number, totalMib: number): Tone {
   if (pct >= 75) return 'warn';
   return 'ok';
 }
+
+/**
+ * macOS memory pressure. Used% is the wrong signal on a Mac that holds a
+ * large model: it sits near full while nothing is short of memory.
+ */
+export const PRESSURE_TONE: Record<MemPressure, Tone> = {
+  normal: 'ok',
+  warning: 'warn',
+  critical: 'crit',
+};
 
 /** Total p50 compilation latency (ms) — warn ≥ 500, crit ≥ 1000. */
 export function latencyTone(ms: number | null | undefined): Tone {

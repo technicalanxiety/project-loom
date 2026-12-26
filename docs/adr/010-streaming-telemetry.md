@@ -187,3 +187,37 @@ that was in flight at the restart shows up again when it is re-claimed.
 The registry carries only small, fixed-size fields. Prompts and model output
 are out of scope for the stream; recording them is proposed in
 [ADR-016](016-llm-call-inspection.md), which attaches to the same guard.
+
+## Amendment (2026-12): LLM host readings and Ollama status
+
+Loom moved to a Linux server while Ollama stayed on a Mac, so the page's CPU and
+memory no longer described the machine doing the work, and `sysinfo` cannot see
+another host. The page also showed "no model loaded" for a minute at a time
+while Ollama was loading a 20 GB model.
+
+**A small reporter runs on the LLM host.** `ollama/host-metrics.py` answers
+`GET /metrics` with CPU, memory, memory pressure, swap and GPU load. It uses only
+the standard library and needs no root. It listens on 127.0.0.1, because like
+Ollama it has no authentication, and the engine reaches it through the same SSH
+tunnel. Alternatives considered:
+
+- `powermetrics` adds power draw but needs a root service. Not worth it here.
+- `node_exporter` has no Apple GPU data and brings a metrics format we don't use.
+- Running commands over SSH from the engine would give Loom a login on the Mac.
+
+**The engine pulls it in its own task** (`telemetry/llm_host.rs`), every 2.5 s
+when `LLM_HOST_METRICS_URL` is set, with every second reading going on 5-minute
+in-memory rings. A separate task keeps an unreachable Mac from delaying the main
+sampler. A failed poll keeps the last reading and its `sampled_at`; the page
+hides readings older than 10 s rather than showing them as live.
+
+**`/api/ps` results carry a status.** Ollama holds `/api/ps` requests while it
+loads a large model, so the 2 s timeout says nothing about which models are
+loaded. A timeout is now `busy`, a refused connection or error status is
+`unreachable`, and only a successful empty answer means "no model loaded". This
+replaces the behavior described under "GPU / model state" above. The snapshot
+lists every loaded model instead of the first, since the extractor and the
+embedding model are resident together.
+
+Memory on the LLM host is coloured by macOS's pressure level, not by percent
+used, and GPU load is never a warning: both sit near 100% in normal operation.

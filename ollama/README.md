@@ -158,11 +158,20 @@ Preview the changes, using the model folder Ollama uses today:
 ollama/headless-mac.sh install --models /path/to/ollama/models --dry-run
 ```
 
+The service doesn't read the desktop app's settings. Carry over any that matter
+with `--env`, once per setting, for example `--env OLLAMA_CONTEXT_LENGTH=4096`.
+The app's current values are on the last `server config` line of
+`~/.ollama/logs/server.log`.
+
 Then turn off Ollama's launch at login, quit the app, and install:
 
 ```bash
 sudo ollama/headless-mac.sh install --models /path/to/ollama/models
 ```
+
+Test it with a real restart and nobody logged in, not just after installing:
+some failures, such as the external drive block below, don't show while someone
+is logged in.
 
 `sudo ollama/headless-mac.sh uninstall` removes the service and restores the
 previous settings.
@@ -172,9 +181,11 @@ previous settings.
   password unlocks it (`man apple_ssh_and_filevault`); SSH keys don't work
   until then. For a planned reboot, `sudo fdesetup authrestart` skips the
   unlock once. After a power cut, someone has to unlock it.
-- **External model drive.** macOS may block a service from an external drive.
-  If the log (`~/.ollama/logs/headless.log`) says "operation not permitted",
-  give the `ollama` binary Full Disk Access.
+- **External model drive.** macOS may block a service from an external drive
+  once nobody is logged in. If the log (`~/.ollama/logs/headless.log`) says
+  "operation not permitted", give
+  `/Applications/Ollama.app/Contents/Resources/ollama` Full Disk Access in
+  System Settings, or move the models to the internal disk.
 - **Updates.** The desktop app no longer runs, so it no longer updates
   itself. Update the app by hand, then rerun `install`.
 
@@ -182,22 +193,45 @@ previous settings.
 
 Ollama has no authentication, so the service listens on 127.0.0.1 only. A
 Loom host reaches it through an SSH tunnel, which also encrypts the traffic.
-On the Mac, limit that host's key to this one port in
-`~/.ssh/authorized_keys`:
+On the Mac, limit that host's key to the ports it needs in
+`~/.ssh/authorized_keys`. `restrict` alone still allows commands, hence
+`command`; `permitlisten` blocks tunnels in the other direction. Leave out port
+11435 if you don't use the load reporter.
 
 ```text
-restrict,port-forwarding,permitopen="127.0.0.1:11434" ssh-ed25519 AAAA... loom-host
+restrict,port-forwarding,permitopen="127.0.0.1:11434",permitopen="127.0.0.1:11435",permitlisten="127.0.0.1:1",command="/usr/bin/false" ssh-ed25519 AAAA... loom-host
 ```
 
 On a Linux Loom host, bind the tunnel to Docker's bridge address, so
 `OLLAMA_URL=http://host.docker.internal:11434` works unchanged:
 
 ```bash
-ssh -N -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes -L 172.17.0.1:11434:127.0.0.1:11434 user@mac
+ssh -N -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes -L 172.17.0.1:11434:127.0.0.1:11434 -L 172.17.0.1:11435:127.0.0.1:11435 user@mac
 ```
 
-Run it as a systemd service with `Restart=always`. The tunnel setup has not
-been tested yet.
+Run it as a systemd service with `Restart=always`.
+
+### The Mac's load on the Runtime page
+
+Loom can only measure the machine it runs on. To see the Mac's GPU, memory and
+CPU as well, install the load reporter on it (`--dry-run` previews):
+
+```bash
+sudo ollama/headless-mac.sh install-metrics
+```
+
+It runs `host-metrics.py`, copied to `/Library/Application Support/loom-headless`,
+as your user on 127.0.0.1:11435; rerun the command after changing the script.
+Then set this in Loom's `.env` and recreate the engine:
+
+```text
+LLM_HOST_METRICS_URL=http://host.docker.internal:11435/metrics
+```
+
+Memory use is counted as Activity Monitor does, without the file cache, and the
+page colours it by macOS's memory pressure: a Mac holding a large model sits near
+full without being short of memory. Power draw is left out because macOS only
+reports it to root.
 
 ## Verify
 
