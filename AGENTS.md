@@ -148,6 +148,9 @@ cd loom-engine && cargo clippy -- -D warnings && cargo fmt --check
 cd loom-dashboard && npx biome check src/
 ```
 
+GitHub runs all of these on pull requests and on `main`; images are published
+only from `main`, after both test jobs pass.
+
 Integration tests hit a real PostgreSQL — do not mock the DB. We got
 burned once by mocked tests passing while a prod migration was broken.
 

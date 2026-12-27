@@ -1,15 +1,77 @@
-name: Build and publish Docker images
+name: Test and publish Docker images
 
 on:
   push:
     branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
 
 env:
   ENGINE_IMAGE: ghcr.io/technicalanxiety/project-loom/engine
   DASHBOARD_IMAGE: ghcr.io/technicalanxiety/project-loom/dashboard
 
 jobs:
+  test-engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: loom-engine
+    env:
+      DATABASE_URL_TEST: postgres://loom_test:loom_test@localhost:5433/loom_test
+    steps:
+      - uses: actions/checkout@v5
+
+      # Same Rust version as loom-engine/Dockerfile.
+      - run: |
+          rustup toolchain install 1.97 --profile minimal --component clippy,rustfmt
+          rustup default 1.97
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: loom-engine
+
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          tool: nextest@0.9.154
+
+      - run: cargo fmt --check
+
+      - run: cargo clippy --locked -- -D warnings
+
+      - run: docker compose -f ../docker-compose.test.yml up -d --wait postgres-test
+
+      - run: cargo nextest run --locked --profile integration --no-fail-fast
+
+  test-dashboard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: loom-dashboard
+    steps:
+      - uses: actions/checkout@v5
+
+      # Same Node version as loom-dashboard/Dockerfile.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22.23"
+          cache: npm
+          cache-dependency-path: loom-dashboard/package-lock.json
+
+      - run: npm ci
+
+      - run: npx --no-install biome check src/
+
+      - run: npm test
+
+      - run: npm run build
+
   build-engine:
+    needs: [test-engine, test-dashboard]
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -36,6 +98,8 @@ jobs:
           cache-to: type=gha,mode=max,scope=engine
 
   build-dashboard:
+    needs: [test-engine, test-dashboard]
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
