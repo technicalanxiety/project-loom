@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `loom_definitions` (migration 035): what a thing is and who created it, per
+  namespace, as `draft` or `approved`. The fact check gets the approved
+  definitions of the things its facts name, and can reject a fact that
+  contradicts one; a definition never supports a fact, and the extractor never
+  sees them (ADR-023). The table starts empty, which changes nothing.
+
 - GitHub runs the engine and dashboard checks, including the database tests, on
   pull requests and on `main`. Images are published only if they all pass.
 

@@ -279,6 +279,14 @@ burned once by mocked tests passing while a prod migration was broken.
   content (ADR-005). The name must match the owner's existing entity. Keep the
   note narrow: a broader wording cost good facts that had nothing to do with
   the owner.
+- **Touching definitions?** Re-read
+  [ADR-023](docs/adr/023-definitions-in-the-fact-check.md).
+  `loom_definitions` says what a thing is and who created it, in the user's
+  words. Only `approved` rows have any effect, and only the user approves
+  them. They go to the fact check alone, as a reason to reject a fact and
+  never as support for one; the extractor must never see them, or it uses
+  them as filler. With no matching definition the fact-check prompts must stay
+  exactly as they are without the feature.
 - **Touching the consolidation pipeline or summaries?** Re-read
   [ADR-012](docs/adr/012-consolidation-and-active-forgetting.md). Key
   invariants: summaries are derived artifacts (not episode content — ADR-005

@@ -273,3 +273,74 @@ async fn the_owner_is_named_to_extraction_and_check_in_labelled_chats_only() {
         }
     }
 }
+
+#[tokio::test]
+async fn only_approved_definitions_of_this_namespace_reach_the_check() {
+    let pool = setup_test_pool().await;
+    let ns = format!("test-ns-{}", Uuid::new_v4());
+    let other_ns = format!("test-ns-{}", Uuid::new_v4());
+    let ep = episode(&pool, &ns, "Loom is written in Rust.").await;
+    let define = async |ns: &str, name: &str, text: &str, status: &str| {
+        sqlx::query(
+            "INSERT INTO loom_definitions
+               (namespace, name, entity_type, definition, origin, aliases, status)
+             VALUES ($1, $2, 'project', $3, 'Ada Lovelace', '{loom}', $4)",
+        )
+        .bind(ns)
+        .bind(name)
+        .bind(text)
+        .bind(status)
+        .execute(&pool)
+        .await
+        .expect("insert definition");
+    };
+    define(&ns, "Draft Loom", "DRAFT-TEXT", "draft").await;
+    define(&other_ns, "Project Loom", "OTHER-TEXT", "approved").await;
+
+    let (server, client, config) = mock_llm(rejects_bundler()).await;
+    run(&pool, &client, &config, &ep).await;
+    let before = bodies(&server).await;
+    for (schema, body) in &before {
+        for text in ["DRAFT-TEXT", "OTHER-TEXT", "## Definitions"] {
+            assert!(!body.contains(text), "{schema} got {text}");
+        }
+    }
+
+    define(&ns, "Project Loom", "APPROVED-TEXT", "approved").await;
+    let (server, client, config) = mock_llm(rejects_bundler()).await;
+    run(&pool, &client, &config, &ep).await;
+    for (schema, body) in bodies(&server).await {
+        // The extractor must never see one: it would use it as filler.
+        let check = schema == "fact_check";
+        for text in ["APPROVED-TEXT", "Origin: Ada Lovelace", "## Definitions"] {
+            assert_eq!(body.contains(text), check, "{schema}: {text}");
+        }
+        assert!(!body.contains("DRAFT-TEXT"), "{schema}");
+    }
+}
+
+/// All message text sent for one episode, by schema name.
+async fn bodies(server: &MockServer) -> Vec<(String, String)> {
+    server
+        .received_requests()
+        .await
+        .expect("recording is on")
+        .iter()
+        .filter(|r| r.url.path() == "/v1/chat/completions")
+        .map(|r| {
+            let body: Value = r.body_json().expect("JSON body");
+            let name = body["response_format"]["json_schema"]["name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let text = body["messages"]
+                .as_array()
+                .expect("messages")
+                .iter()
+                .filter_map(|m| m["content"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            (name, text)
+        })
+        .collect()
+}

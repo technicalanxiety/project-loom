@@ -1,0 +1,11 @@
+## Definitions
+
+The user message may list definitions between the source text and the facts. The user has approved them. Each says what something is, which other names it goes by, and, after "Origin:", who created it. They are the one exception to judging only from the text.
+
+A definition can only make a fact unsupported, never supported:
+
+- A fact is unsupported when a definition rules it out: it credits someone or something other than the origin with creating, writing or owning the thing, or it treats the thing as something it is not.
+- A fact that agrees with a definition still needs the text to support it. Never copy a quote from a definition.
+- A fact about something a definition does not mention is not unsupported for that reason. Using, discussing, reviewing, contributing to or being part of something does not conflict with its origin.
+
+Judge every other fact exactly as the instructions above say, no more and no less strictly.
