@@ -115,12 +115,12 @@ pub async fn forget_episode(
         ..Default::default()
     };
 
-    report.passages_deleted =
-        sqlx::query("DELETE FROM loom_episode_passages WHERE episode_id = $1")
+    let deleted_passages: Vec<Uuid> =
+        sqlx::query_scalar("DELETE FROM loom_episode_passages WHERE episode_id = $1 RETURNING id")
             .bind(episode_id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
+            .fetch_all(&mut *tx)
+            .await?;
+    report.passages_deleted = deleted_passages.len() as u64;
 
     let deleted_facts: Vec<Uuid> = sqlx::query_scalar(
         "UPDATE loom_facts
@@ -218,6 +218,7 @@ pub async fn forget_episode(
 
     let forgotten = Forgotten {
         episodes: &[episode_id],
+        passages: &deleted_passages,
         facts: &deleted_facts,
         procedures: &deleted_procedures,
         entities: &deleted_entities,
@@ -363,6 +364,7 @@ async fn restore_predecessors(
 #[derive(Default)]
 struct Forgotten<'a> {
     episodes: &'a [Uuid],
+    passages: &'a [Uuid],
     facts: &'a [Uuid],
     procedures: &'a [Uuid],
     entities: &'a [Uuid],
@@ -370,7 +372,14 @@ struct Forgotten<'a> {
 
 impl Forgotten<'_> {
     fn all(&self) -> Vec<Uuid> {
-        [self.episodes, self.facts, self.procedures, self.entities].concat()
+        [
+            self.episodes,
+            self.passages,
+            self.facts,
+            self.procedures,
+            self.entities,
+        ]
+        .concat()
     }
 }
 
