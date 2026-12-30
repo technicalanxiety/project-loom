@@ -250,3 +250,57 @@ async fn forgetting_an_episode_deletes_its_passages() {
             .expect("count passages");
     assert_eq!(left, 0);
 }
+
+/// The audit log records a passage by its own id, so a query that reached the
+/// episode only through passages names nothing else that is forgotten.
+#[tokio::test]
+async fn forgetting_an_episode_clears_queries_that_surfaced_only_its_passages() {
+    let pool = setup_test_pool().await;
+    let ns = unique_ns();
+    let text = format!("{}\n\nLast words.", "Secret detail. ".repeat(200));
+    let gone = episode(&pool, &ns, &text).await;
+    let kept = episode(&pool, &ns, "Unrelated.").await;
+    store_passages(&pool, &ns, gone, &text, 41).await;
+    store_passages(&pool, &ns, kept, "Unrelated.", 42).await;
+
+    let mut audits = Vec::new();
+    for ep in [gone, kept] {
+        let passages: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM loom_episode_passages WHERE episode_id = $1")
+                .bind(ep)
+                .fetch_all(&pool)
+                .await
+                .expect("passage ids");
+        for passage in passages {
+            let audit: Uuid = sqlx::query_scalar(
+                "INSERT INTO loom_audit_log (task_class, namespace, query_text, primary_class,
+                                             retrieval_profile, selected_items)
+                 VALUES ('chat', $1, 'a question', 'chat', 'passage_search', $2) RETURNING id",
+            )
+            .bind(&ns)
+            .bind(serde_json::json!([{"id": passage, "memory_type": "episodic"}]))
+            .fetch_one(&pool)
+            .await
+            .expect("insert audit");
+            audits.push((audit, ep));
+        }
+    }
+    let surfaced = audits.iter().filter(|(_, ep)| *ep == gone).count() as u64;
+    assert!(surfaced >= 2, "every passage must count, not just one");
+
+    let report = forget_episode(&pool, &ns, gone, "test")
+        .await
+        .expect("forget episode");
+    assert_eq!(report.passages_deleted, surfaced);
+    assert_eq!(report.audit_queries_cleared, surfaced);
+
+    for (audit, ep) in audits {
+        let query: Option<String> =
+            sqlx::query_scalar("SELECT query_text FROM loom_audit_log WHERE id = $1")
+                .bind(audit)
+                .fetch_one(&pool)
+                .await
+                .expect("audit row");
+        assert_eq!(query.is_none(), ep == gone, "audit row {audit}");
+    }
+}

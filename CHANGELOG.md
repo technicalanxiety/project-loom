@@ -74,6 +74,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Forgetting an episode clears the audit log's text of queries that surfaced it
+  only through its passages. The log names a passage by its own id, which
+  forget did not look for.
+
 - Caddy runs under an init process. Its health check left a dead process behind
   every 10 seconds, so on hosts that cap processes per container it turned
   unhealthy within two days.
