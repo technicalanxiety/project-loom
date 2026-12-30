@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 use crate::config::AppConfig;
 use crate::db::audit;
+use crate::db::entities::{self, EntityError};
 use crate::db::episodes::{self, NewEpisode};
 use crate::db::facts;
 use crate::db::pool::DbPools;
@@ -599,23 +600,24 @@ pub async fn handle_loom_recall(
 // ---------------------------------------------------------------------------
 
 /// Resolve entity UUIDs from a list of entity names within a namespace.
+///
+/// A live entity's own name wins over an alias, as in entity resolution. An
+/// alias that several entities carry returns all of them.
 async fn resolve_entity_ids(
     pool: &sqlx::PgPool,
     names: &[String],
     namespace: &str,
-) -> Result<Vec<Uuid>, sqlx::Error> {
+) -> Result<Vec<Uuid>, EntityError> {
     let mut ids = Vec::new();
     for name in names {
-        let row: Option<(Uuid,)> = sqlx::query_as(
-            "SELECT id FROM loom_entities WHERE LOWER(name) = LOWER($1) AND namespace = $2 AND deleted_at IS NULL LIMIT 1",
-        )
-        .bind(name)
-        .bind(namespace)
-        .fetch_optional(pool)
-        .await?;
-
-        if let Some((id,)) = row {
-            ids.push(id);
+        match entities::get_entity_by_name_namespace(pool, name, namespace).await? {
+            Some(entity) => ids.push(entity.id),
+            None => ids.extend(
+                entities::query_entities_by_alias(pool, name, namespace)
+                    .await?
+                    .into_iter()
+                    .map(|entity| entity.id),
+            ),
         }
     }
     Ok(ids)

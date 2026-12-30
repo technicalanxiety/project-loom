@@ -707,7 +707,7 @@ const GRAPH_MIN_RESULTS: usize = 3;
 /// Execute the `graph_neighborhood` retrieval profile.
 ///
 /// Identifies entities mentioned in the query by keyword matching against
-/// entity names, then traverses the knowledge graph via `loom_traverse`.
+/// entity names and by whole aliases, then traverses the knowledge graph via `loom_traverse`.
 /// Starts with `max_hops=1`; if fewer than 3 results are found, retries
 /// with `max_hops=2`. Filters to current facts (`valid_until IS NULL`,
 /// `deleted_at IS NULL`) within the namespace.
@@ -716,10 +716,16 @@ const GRAPH_MIN_RESULTS: usize = 3;
 pub async fn execute_graph_neighborhood(
     pool: &PgPool,
     namespace: &str,
+    query: &str,
     query_terms: &[String],
 ) -> Result<Vec<RetrievalCandidate>, RetrievalError> {
-    // Step 1: Identify entities mentioned in the query via keyword matching.
-    let entity_ids = find_entities_by_query_terms(pool, namespace, query_terms).await?;
+    // Step 1: Identify entities mentioned in the query, by name or alias.
+    let mut entity_ids = find_entities_by_query_terms(pool, namespace, query_terms).await?;
+    for id in find_entities_by_alias_in_query(pool, namespace, query).await? {
+        if !entity_ids.contains(&id) {
+            entity_ids.push(id);
+        }
+    }
 
     if entity_ids.is_empty() {
         tracing::debug!(
@@ -859,6 +865,40 @@ async fn find_entities_by_query_terms(
     }
 
     Ok(ids)
+}
+
+/// Find entity UUIDs with an alias that appears in the query as whole words.
+///
+/// Aliases are matched whole, not per term: terms drop words under three
+/// letters and split on spaces, which loses "CE" and "Super Loom".
+async fn find_entities_by_alias_in_query(
+    pool: &PgPool,
+    namespace: &str,
+    query: &str,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        r#"
+        SELECT id
+        FROM loom_entities
+        WHERE namespace = $1
+          AND deleted_at IS NULL
+          AND jsonb_typeof(properties->'aliases') = 'array'
+          AND EXISTS (
+              SELECT 1
+              FROM jsonb_array_elements_text(properties->'aliases') AS a(alias),
+                   regexp_replace(lower(a.alias), '[^[:alnum:]]+', ' ', 'g') AS words
+              WHERE length(btrim(words)) >= 2
+                AND strpos(
+                    ' ' || regexp_replace(lower($2), '[^[:alnum:]]+', ' ', 'g') || ' ',
+                    ' ' || btrim(words) || ' '
+                ) > 0
+          )
+        "#,
+    )
+    .bind(namespace)
+    .bind(query)
+    .fetch_all(pool)
+    .await
 }
 
 /// Minimal row type for entity ID lookups.
@@ -1062,7 +1102,7 @@ pub async fn execute_profiles(
                 let t = std::time::Instant::now();
                 let res = tokio::time::timeout(
                     PROFILE_TIMEOUT,
-                    execute_graph_neighborhood(pool, namespace, query_terms),
+                    execute_graph_neighborhood(pool, namespace, query, query_terms),
                 )
                 .await;
                 let res = match res {

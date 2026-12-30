@@ -1412,7 +1412,7 @@ mod conflict_merge {
 
 mod lifecycle_state {
     use super::*;
-    use loom_engine::db::entities::update_entity_state;
+    use loom_engine::db::entities::{update_entity_aliases, update_entity_state};
     use loom_engine::db::facts::update_fact_state;
     use loom_engine::pipeline::offline::state::{
         decay_salience, record_selection, reinforce_facts,
@@ -1673,7 +1673,7 @@ mod lifecycle_state {
         assert_eq!(tier(&pool, f).await, "archived");
 
         // Naming the entity still reaches the fact.
-        let graph = execute_graph_neighborhood(&pool, &ns, &["archivist".to_string()])
+        let graph = execute_graph_neighborhood(&pool, &ns, "archivist", &["archivist".to_string()])
             .await
             .expect("graph");
         assert!(
@@ -1690,6 +1690,36 @@ mod lifecycle_state {
         // And it is not re-archived on the next run.
         run_tier_management(&pool).await.expect("tier management");
         assert_eq!(tier(&pool, f).await, "warm");
+    }
+
+    /// After a merge the old name is only an alias, and a question may still
+    /// use it: two words, two letters, or next to punctuation.
+    #[tokio::test]
+    async fn graph_lookup_finds_an_entity_by_an_alias_in_the_question() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let a = entity(&pool, &ns, "Project Crucible").await;
+        let b = entity(&pool, &ns, "Receipt").await;
+        let f = embedded_fact(&pool, &ns, a, b).await;
+        let aliases = ["Super Loom", "PC", "crucible.example"].map(String::from);
+        update_entity_aliases(&pool, a, &aliases)
+            .await
+            .expect("aliases");
+
+        let reaches = async |ns: &str, question: &str| {
+            execute_graph_neighborhood(&pool, ns, question, &[])
+                .await
+                .expect("graph")
+                .iter()
+                .any(|c| c.id == f)
+        };
+        assert!(reaches(&ns, "What does super loom produce?").await);
+        assert!(reaches(&ns, "Is PC, the new one, finished?").await);
+        assert!(reaches(&ns, "Where is crucible.example hosted").await);
+
+        assert!(!reaches(&ns, "Which loom is super?").await, "whole alias");
+        assert!(!reaches(&ns, "Did the PCs arrive?").await, "whole words");
+        assert!(!reaches(&unique_ns(), "What does super loom produce?").await);
     }
 
     #[tokio::test]
