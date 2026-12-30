@@ -1868,6 +1868,66 @@ mod cross_cutting {
         assert_eq!(facts[0]["object_id"], pg.id.to_string());
     }
 
+    /// loom_recall accepts an alias, but a live entity's own name comes first.
+    #[tokio::test]
+    async fn loom_recall_finds_entities_by_alias() {
+        use loom_engine::db::entities::{insert_entity, NewEntity};
+        use loom_engine::db::facts::{insert_fact, NewFact};
+
+        let app = build_full_test_app().await;
+        let pools = DbPools::init(&test_config()).await.expect("test DB pools");
+        let ns = format!("recall-alias-{}", Uuid::new_v4());
+        let mut ids = Vec::new();
+        for (name, aliases) in [
+            (
+                "Project Crucible",
+                serde_json::json!(["Super Loom", "Loom"]),
+            ),
+            ("Loom", serde_json::json!([])),
+            ("Receipt", serde_json::json!([])),
+        ] {
+            let entity = NewEntity {
+                name: name.to_string(),
+                entity_type: "project".to_string(),
+                namespace: ns.clone(),
+                properties: Some(serde_json::json!({ "aliases": aliases })),
+                source_episodes: None,
+            };
+            ids.push(insert_entity(&pools.online, &entity).await.unwrap().id);
+        }
+        for subject_id in [ids[0], ids[1]] {
+            let fact = NewFact {
+                subject_id,
+                predicate: "produces".to_string(),
+                object_id: ids[2],
+                namespace: ns.clone(),
+                source_episodes: vec![Uuid::new_v4()],
+                evidence_status: "extracted".to_string(),
+                evidence_strength: Some("explicit".to_string()),
+                properties: None,
+            };
+            insert_fact(&pools.online, &fact).await.unwrap();
+        }
+
+        for (name, namespace, expected) in [
+            ("super loom", ns.as_str(), vec!["Project Crucible"]),
+            ("Loom", ns.as_str(), vec!["Loom"]),
+            ("super loom", "recall-alias-elsewhere", vec![]),
+        ] {
+            let body = serde_json::json!({ "entity_names": [name], "namespace": namespace });
+            let resp = post_authed(app.clone(), "/mcp/loom_recall", body).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json = body_json(resp).await;
+            let subjects: Vec<&str> = json["facts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["subject"].as_str().unwrap())
+                .collect();
+            assert_eq!(subjects, expected, "{name} in {namespace}");
+        }
+    }
+
     /// Health check endpoint is unauthenticated and returns 200.
     #[tokio::test]
     async fn health_check_unauthenticated() {

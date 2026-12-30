@@ -242,7 +242,7 @@ fn tools_catalog() -> Value {
                         "entity_names": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "Entity names to look up. Matched case-insensitively within the namespace."
+                            "description": "Entity names or aliases to look up. Matched case-insensitively within the namespace."
                         },
                         "namespace": {
                             "type": "string",

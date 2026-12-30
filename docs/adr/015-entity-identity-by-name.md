@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted. Amended 2026-12-20 (alias matching is case-insensitive).
+Accepted. Amended 2026-12-20 (alias matching is case-insensitive) and
+2026-12-30 (reads check aliases).
 
 ## Context
 
@@ -87,3 +88,17 @@ as entity names already are compared. The GIN index on
 `properties->'aliases'` no longer serves this query; at this scale a scan of
 one namespace's entities is cheap. Duplicates created before the fix are
 merged with `loom_merge_entities`; they are not merged automatically.
+
+## Amendment 2026-12-30: reads check aliases
+
+Only extraction looked at aliases. Merging `Super Loom` into `Project
+Crucible` therefore made `loom_recall` return nothing for `Super Loom`,
+although the alias was stored, and `loom_think` no longer reached the entity
+through the graph when a question used the old name.
+
+- `loom_recall` tries the entity's name, then aliases. A live entity's own name
+  wins, as in resolution. If several entities share the alias, all are returned.
+- The graph lookup in `loom_think` also starts from entities with an alias that
+  appears whole in the question, ignoring case and punctuation. Matching each
+  word of the question instead would miss short aliases (`CE`) and ones of
+  several words. Name matching is unchanged.

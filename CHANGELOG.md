@@ -82,6 +82,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every 10 seconds, so on hosts that cap processes per container it turned
   unhealthy within two days.
 
+- `loom_recall` and the graph lookup in `loom_think` find an entity by its
+  aliases, not only its current name. After a merge or rename, the old name
+  returned nothing (ADR-015 amendment).
+
 - Entity alias resolution is case-insensitive, as names are (ADR-015
   amendment). An extracted `Loom` no longer misses an alias `loom` and
   becomes a duplicate entity.
