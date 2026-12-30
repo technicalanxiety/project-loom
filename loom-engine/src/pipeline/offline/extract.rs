@@ -14,6 +14,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::config::LlmConfig;
+use crate::db::definitions::approved_definitions;
 use crate::db::episodes as episodes_db;
 use crate::db::facts as facts_db;
 use crate::db::facts::NewFact;
@@ -695,7 +696,8 @@ pub struct FactOrchestrationResult {
 ///    object names exist in the provided `entity_map`. Skip facts with
 ///    invalid references.
 /// 3. Drop the facts [`fact_check::find_unsupported_facts`] finds no support
-///    for in the episode text (ADR-020).
+///    for in the episode text (ADR-020), or that an approved definition rules
+///    out (ADR-023).
 /// 4. Insert the rest into `loom_facts` via [`facts_db::insert_fact`].
 /// 5. Call [`supersede::resolve_supersessions`] to judge which existing
 ///    facts the inserted ones supersede.
@@ -807,9 +809,18 @@ pub async fn orchestrate_fact_extraction(
     // Step 3: Drop facts the episode text does not support.
     progress.stage(Stage::CheckFacts);
     let to_check: Vec<&ExtractedFact> = resolved.iter().map(|(fact, _, _)| *fact).collect();
-    let unsupported =
-        fact_check::find_unsupported_facts(client, config, &episode.content, &to_check, owner_note)
-            .await;
+    let definitions = approved_definitions(pool, namespace)
+        .await
+        .map_err(|e| FactExtractionPipelineError::Database(e.to_string()))?;
+    let unsupported = fact_check::find_unsupported_facts(
+        client,
+        config,
+        &episode.content,
+        &to_check,
+        owner_note,
+        &definitions,
+    )
+    .await;
 
     // Step 4: Insert the supported facts with provenance.
     progress.stage(Stage::WriteFacts);
@@ -825,7 +836,7 @@ pub async fn orchestrate_fact_extraction(
                 predicate = %fact.predicate,
                 object = %fact.object,
                 episode_id = %episode_id,
-                "fact rejected: not supported by the episode text"
+                "fact rejected by the fact check"
             );
             rejected_facts.push(RejectedFact {
                 subject: fact.subject.clone(),

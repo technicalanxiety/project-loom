@@ -3,6 +3,7 @@
 pub mod audit;
 pub mod consolidation;
 pub mod dashboard;
+pub mod definitions;
 pub mod entities;
 pub mod entity_merge;
 pub mod episodes;
