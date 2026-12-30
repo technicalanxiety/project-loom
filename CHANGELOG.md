@@ -74,6 +74,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Caddy runs under an init process. Its health check left a dead process behind
+  every 10 seconds, so on hosts that cap processes per container it turned
+  unhealthy within two days.
+
 - Entity alias resolution is case-insensitive, as names are (ADR-015
   amendment). An extracted `Loom` no longer misses an alias `loom` and
   becomes a duplicate entity.
