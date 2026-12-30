@@ -105,6 +105,9 @@ services:
   # ─── Caddy (Reverse Proxy + TLS + Static Files) ───────────
   caddy:
     image: caddy:2-alpine
+    # The health check's wget leaves a zombie each run; without an init to reap
+    # them the container hits its process limit within two days.
+    init: true
     ports:
       - "443:443"
       - "80:80"
