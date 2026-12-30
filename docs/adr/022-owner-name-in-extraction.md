@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed (2026-12-25). Tested, not yet deployed.
+Accepted (2026-12-30). Proposed 2026-12-25; deployed and in use.
 
 ## Context
 
