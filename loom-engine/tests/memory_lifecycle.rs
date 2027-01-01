@@ -1168,6 +1168,115 @@ mod entity_resolution {
         assert_eq!(access, 7);
         assert!(episodes.contains(&second));
     }
+
+    async fn insert(pool: &PgPool, ns: &str, name: &str, aliases: &[&str]) -> Uuid {
+        insert_entity(
+            pool,
+            &NewEntity {
+                name: name.to_string(),
+                entity_type: "project".to_string(),
+                namespace: ns.to_string(),
+                properties: Some(serde_json::json!({ "aliases": aliases })),
+                source_episodes: None,
+            },
+        )
+        .await
+        .expect("insert entity")
+        .id
+    }
+
+    /// Regression: "Loom" is on file as an alias of Project Loom, but the
+    /// extractor also called it "loom-engine", another entity's name. The two
+    /// counted as an ambiguous match and "Loom" became a third entity.
+    #[tokio::test]
+    async fn an_alias_on_file_beats_the_extractors_aliases() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let (_server, client, config) = constant_embedder().await;
+        let project = insert(&pool, &ns, "Project Loom", &["Loom"]).await;
+        insert(&pool, &ns, "loom-engine", &[]).await;
+
+        let mut loom = extracted("Loom");
+        loom.aliases = vec!["loom-engine".to_string()];
+        let resolved = resolve_entity(&pool, &client, &config, &loom, Uuid::new_v4(), &ns)
+            .await
+            .expect("resolve Loom");
+
+        assert_eq!(resolved.method, "alias");
+        assert_eq!(resolved.entity_id, project);
+    }
+
+    /// Regression: a new entity stored every alias the extractor gave it, so
+    /// "Super Loom" ended up on two entities and the next mention of it
+    /// matched both and became a third.
+    #[tokio::test]
+    async fn a_new_entity_does_not_take_names_already_on_file() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let (_server, client, config) = constant_embedder().await;
+        let crucible = insert(&pool, &ns, "Project Crucible", &["Super Loom"]).await;
+        insert(&pool, &ns, "Borg", &[]).await;
+        insert(&pool, &ns, "loom-engine", &[]).await;
+
+        let mut enterprise = extracted("Enterprise Loom");
+        enterprise.aliases = ["super loom", "borg", "Loom-Engine", "Loom for Teams"]
+            .map(String::from)
+            .to_vec();
+        let created = resolve_entity(&pool, &client, &config, &enterprise, Uuid::new_v4(), &ns)
+            .await
+            .expect("resolve Enterprise Loom");
+        assert_eq!(created.method, "new");
+        let aliases: serde_json::Value =
+            sqlx::query_scalar("SELECT properties->'aliases' FROM loom_entities WHERE id = $1")
+                .bind(created.entity_id)
+                .fetch_one(&pool)
+                .await
+                .expect("aliases");
+        assert_eq!(aliases, serde_json::json!(["Loom for Teams"]));
+
+        let again = resolve_entity(
+            &pool,
+            &client,
+            &config,
+            &extracted("Super Loom"),
+            Uuid::new_v4(),
+            &ns,
+        )
+        .await
+        .expect("resolve Super Loom");
+        assert_eq!(again.entity_id, crucible);
+    }
+
+    /// An alias on file for two entities names neither of them, and the
+    /// extractor's own aliases still resolve a name nobody has on file.
+    #[tokio::test]
+    async fn shared_aliases_stay_ambiguous_and_reverse_matches_still_work() {
+        let pool = setup_test_pool().await;
+        let ns = unique_ns();
+        let (_server, client, config) = constant_embedder().await;
+        insert(&pool, &ns, "Part 3: Memory", &["Part 3"]).await;
+        insert(&pool, &ns, "Part 3: Adoption", &["Part 3"]).await;
+        let k8s = insert(&pool, &ns, "K8s", &[]).await;
+
+        let part = resolve_entity(
+            &pool,
+            &client,
+            &config,
+            &extracted("Part 3"),
+            Uuid::new_v4(),
+            &ns,
+        )
+        .await
+        .expect("resolve Part 3");
+        assert_eq!(part.method, "new");
+
+        let mut kubernetes = extracted("Kubernetes");
+        kubernetes.aliases = vec!["K8s".to_string()];
+        let resolved = resolve_entity(&pool, &client, &config, &kubernetes, Uuid::new_v4(), &ns)
+            .await
+            .expect("resolve Kubernetes");
+        assert_eq!(resolved.entity_id, k8s);
+    }
 }
 
 // ---------------------------------------------------------------------------

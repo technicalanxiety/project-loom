@@ -155,17 +155,20 @@ pub async fn pass1_exact_match(
 // Pass 2 — Alias match
 // ---------------------------------------------------------------------------
 
-/// Attempt alias-based resolution by checking both directions:
+/// Attempt alias-based resolution in two directions, in order:
 ///
-/// 1. **Forward**: the extracted entity's name appears in an existing
-///    entity's `properties->'aliases'` JSONB array (GIN-indexed).
-/// 2. **Reverse**: one of the extracted entity's aliases matches an
-///    existing entity's canonical name (case-insensitive).
+/// 1. **Forward**: the extracted entity's name is on file as an alias of an
+///    existing entity (case-insensitive).
+/// 2. **Reverse**, only when no entity has the name on file: one of the
+///    extracted entity's aliases matches an existing entity's canonical name
+///    (case-insensitive).
 ///
-/// If exactly one unique candidate is found across both directions, the
-/// function merges with confidence `0.95` and appends the new name to
-/// the matched entity's aliases array (case-insensitive dedup handled
-/// by the database layer).
+/// The extractor's aliases are guesses made from one episode, so they never
+/// make an alias on file ambiguous.
+///
+/// If exactly one unique candidate is found, the function merges with
+/// confidence `0.95` and appends the new name to the matched entity's aliases
+/// array (case-insensitive dedup handled by the database layer).
 ///
 /// If multiple distinct candidates are found, returns `None` so the
 /// caller falls through to Pass 3 (semantic matching).
@@ -200,16 +203,19 @@ pub async fn pass2_alias_match(
     }
 
     // Direction 2: extracted aliases match an existing entity's canonical name.
-    for alias in aliases {
-        if let Some(entity) = entities::get_entity_by_name_namespace(pool, alias, namespace).await?
-        {
-            tracing::debug!(
-                entity_id = %entity.id,
-                entity_name = %entity.name,
-                extracted_alias = %alias,
-                "pass 2 reverse: extracted alias matches existing name"
-            );
-            candidates.entry(entity.id).or_insert(entity);
+    if candidates.is_empty() {
+        for alias in aliases {
+            if let Some(entity) =
+                entities::get_entity_by_name_namespace(pool, alias, namespace).await?
+            {
+                tracing::debug!(
+                    entity_id = %entity.id,
+                    entity_name = %entity.name,
+                    extracted_alias = %alias,
+                    "pass 2 reverse: extracted alias matches existing name"
+                );
+                candidates.entry(entity.id).or_insert(entity);
+            }
         }
     }
 
@@ -685,6 +691,10 @@ pub async fn resolve_entity(
 /// Builds the `properties` JSONB with the aliases array and inserts via
 /// [`entities::insert_entity`]. The `source_episodes` array is initialised
 /// with the originating episode.
+///
+/// Aliases that are already another entity's name or alias are left out: with
+/// one alias on two entities, the next mention of it would match both and
+/// become a third.
 async fn create_new_entity(
     pool: &PgPool,
     extracted: &ExtractedEntity,
@@ -697,8 +707,20 @@ async fn create_new_entity(
     } else {
         serde_json::json!({})
     };
-    if !extracted.aliases.is_empty() {
-        properties["aliases"] = serde_json::json!(extracted.aliases);
+    let mut aliases = Vec::new();
+    for alias in &extracted.aliases {
+        let on_file = entities::get_entity_by_name_namespace(pool, alias, namespace)
+            .await?
+            .is_some()
+            || !entities::query_entities_by_alias(pool, alias, namespace)
+                .await?
+                .is_empty();
+        if !on_file {
+            aliases.push(alias);
+        }
+    }
+    if !aliases.is_empty() {
+        properties["aliases"] = serde_json::json!(aliases);
     }
 
     let new_entity = NewEntity {

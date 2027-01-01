@@ -80,6 +80,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An alias on file decides which entity a name belongs to. An alias suggested by
+  the extractor could make the match look ambiguous, so `Loom` became a separate
+  entity from `Project Loom`. New entities also no longer store an alias that
+  already belongs to another entity (ADR-015 amendment). Names already split
+  need `loom_merge_entities`.
+
 - Forgetting an episode clears the audit log's text of queries that surfaced it
   only through its passages. The log names a passage by its own id, which
   forget did not look for.
