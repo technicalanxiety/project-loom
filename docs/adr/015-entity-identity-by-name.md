@@ -2,8 +2,8 @@
 
 ## Status
 
-Accepted. Amended 2026-12-20 (alias matching is case-insensitive) and
-2026-12-30 (reads check aliases).
+Accepted. Amended 2026-12-20 (alias matching is case-insensitive),
+2026-12-30 (reads check aliases) and 2027-01-01 (an alias on file wins).
 
 ## Context
 
@@ -102,3 +102,26 @@ through the graph when a question used the old name.
   appears whole in the question, ignoring case and punctuation. Matching each
   word of the question instead would miss short aliases (`CE`) and ones of
   several words. Name matching is unchanged.
+
+## Amendment 2027-01-01: an alias on file wins
+
+Pass 2 pooled two kinds of match: the extracted name on file as an entity's
+alias, and the extractor's own aliases matching an entity's name. More than one
+candidate meant ambiguous, so a new entity was created. An extracted `Loom` with
+the alias `loom-engine` therefore matched both `Project Loom`, where `Loom` was
+on file, and `loom-engine`, and became a third entity. From then on pass 1
+matched it exactly. The full re-extract of 2026-12-30 created 19 entities whose
+name was already on file as an alias, holding about 400 facts.
+
+- An alias on file is checked first, and the extractor's aliases are used only
+  when no entity has the name on file. Those aliases are guesses from one
+  episode; the ones on file include the user's.
+- A new entity does not store an alias that is already another live entity's
+  name or alias. Otherwise the alias is on two entities and its next mention is
+  ambiguous, which is how `Super Loom` split.
+- An alias on file for several entities is still ambiguous and still creates a
+  new entity.
+
+A wrong alias on file now always wins, where the extractor's aliases could
+sometimes block it. Of those 19, one was a wrong alias on file. The fix for that
+is to correct the alias.
